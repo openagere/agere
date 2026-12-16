@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import threading
+import tomllib
 from typing import Any, cast
 
 import pytest
@@ -19,11 +20,14 @@ from agere.app_server._runtime import (
 )
 from agere.app_server.protocol import SessionOptions
 from agere.core.agents.manager import AgentManager
-from agere.core.config import AgereConfigSchema
+from agere.core.config import AgereConfigSchema, MissingAPIKeyError
 from agere.core.config.orchestrator import ConfigOrchestrator
 from agere.core.system_prompt import ProjectContextProvider
+from agere.utils.api_keys import process_keyring_reads
+from agere.utils.keyring import clear_api_key_keyring_cache
 from tests.conftest import build_test_agere_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
+from tests.stubs.slow_keyring import SlowKeyring
 
 
 def _snapshot(config: AgereConfigSchema, *, auto_approve: bool = False):
@@ -135,3 +139,53 @@ async def test_opening_a_session_reads_git_and_skills_off_the_event_loop(
         call for call, threads in ran_on.items() if threading.get_ident() in threads
     ]
     assert on_loop == []
+
+
+@pytest.mark.asyncio
+async def test_opening_a_session_waits_for_a_cold_keyring_read_before_the_key_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    # Prepare: the key lives only in a keyring the loop leaves to a thread.
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    clear_api_key_keyring_cache()
+    SlowKeyring("MISTRAL_API_KEY", "keyring-key", delay_s=0.2).install(monkeypatch)
+    process = HarnessProcess(services=process_services)
+
+    # Do: the gate must not read the cold cache as a missing key.
+    try:
+        with process_keyring_reads().off_loop(on_read=lambda: None):
+            await process.build_unified_session_context(
+                SessionOptions(cwd=str(tmp_path))
+            )
+    finally:
+        await process.close()
+        clear_api_key_keyring_cache()
+
+
+@pytest.mark.asyncio
+async def test_opening_a_session_writes_the_credentials_manifest_before_the_key_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    config_dir: Path,
+) -> None:
+    # Prepare: no key anywhere, so the gate refuses the session.
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("AGERE_TEST_DISABLE_KEYRING", "1")
+    clear_api_key_keyring_cache()
+    process = HarnessProcess(services=process_services)
+
+    # Do
+    try:
+        with pytest.raises(MissingAPIKeyError):
+            await process.build_unified_session_context(
+                SessionOptions(cwd=str(tmp_path))
+            )
+    finally:
+        await process.close()
+
+    # Assert: the next launch can tell at once that onboarding is owed.
+    manifest = tomllib.loads(
+        (config_dir / "credentials-manifest.toml").read_text(encoding="utf-8")
+    )
+    assert manifest["api_key_env_var"] == "MISTRAL_API_KEY"

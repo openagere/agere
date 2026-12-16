@@ -56,6 +56,7 @@ from agere.app_server._connection_protocol import (
     AgentPlugin,
     ClientToolDefinitionParams,
 )
+from agere.app_server._credentials_manifest import write_credentials_manifest
 from agere.app_server._host import HostRequestHandler
 from agere.app_server._host_hooks import (
     SESSION_START_CONTEXT_BINDING_ID,
@@ -191,6 +192,7 @@ from agere.utils.http import (
     mcp_user_agent,
     with_user_agent,
 )
+from agere.utils.keyring_reads import after_keyring_reads
 from agere.utils.paths import is_dangerous_directory
 from agere.utils.platform import (
     CommandEnvironmentMode as _CommandEnvironmentMode,
@@ -1607,9 +1609,16 @@ class HarnessProcess:
         del session_id
         session_config = await self._build_session_config(options)
         effective_runtime: RuntimeType = runtime_type or "local"
+        # Before the key gate, so a launch that lacks the key opens onboarding at once next time.
+        await asyncio.to_thread(
+            write_credentials_manifest, session_config.config_orchestrator.config
+        )
         if require_api_key:
-            _check_active_provider_key(
-                session_config.config_orchestrator, self._credentials
+            # A cold keyring cache must not read as a missing key: wait for the read.
+            await after_keyring_reads(
+                lambda: _check_active_provider_key(
+                    session_config.config_orchestrator, self._credentials
+                )
             )
         return await self._build_unified_session_context_once(
             options,

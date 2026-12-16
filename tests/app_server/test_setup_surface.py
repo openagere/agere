@@ -25,9 +25,11 @@ from agere.app_server.protocol import (
 from agere.app_server.provider_auth import ProviderCredentialSourceKind
 from agere.core.config import load_dotenv_values
 from agere.core.paths import GLOBAL_ENV_FILE
+from agere.utils.api_keys import process_keyring_reads
 from agere.utils.keyring import clear_api_key_keyring_cache
 from tests.app_server._helpers import setup_client
 from tests.conftest import get_base_config
+from tests.stubs.slow_keyring import SlowKeyring
 
 
 async def _status(client: AppServerClient) -> SetupStatusResponse:
@@ -55,6 +57,31 @@ async def test_setup_status_has_api_key_true_from_keyring_only(
         await client_transport.close()
         await server_transport.close()
 
+    assert response.has_api_key is True
+
+
+@pytest.mark.asyncio
+async def test_setup_status_waits_for_a_cold_keyring_read_off_the_loop(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    # Prepare: the key lives only in a keyring the loop leaves to a thread.
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    clear_api_key_keyring_cache()
+    SlowKeyring("MISTRAL_API_KEY", "keyring-key", delay_s=0.2).install(monkeypatch)
+
+    # Do
+    with process_keyring_reads().off_loop(on_read=lambda: None):
+        client, client_transport, server_transport = await setup_client(
+            process_services=process_services
+        )
+        try:
+            response = await _status(client)
+        finally:
+            await client_transport.close()
+            await server_transport.close()
+            clear_api_key_keyring_cache()
+
+    # Assert: a cold cache never reads as a missing key.
     assert response.has_api_key is True
 
 

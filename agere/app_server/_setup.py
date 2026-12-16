@@ -33,6 +33,7 @@ from agere.core.config.orchestrator import ConfigOrchestrator
 from agere.observability.logging import logger
 from agere.setup.auth.api_key_persistence import load_api_key, persist_api_key
 from agere.utils.api_keys import has_provider_credential
+from agere.utils.keyring_reads import after_keyring_reads
 
 if TYPE_CHECKING:
     from agere.app_server._connection_protocol import ClientInfo
@@ -105,7 +106,9 @@ class SetupRequestHandler:
             active_model=_active_model(config),
             theme=config.theme,
             supports_browser_sign_in=False,
-            has_api_key=has_provider_credential(provider),
+            has_api_key=await after_keyring_reads(
+                lambda: has_provider_credential(provider)
+            ),
             enable_system_trust_store=config.enable_system_trust_store,
             pinned_console_url=None,
             sign_in_urls_derived=False,

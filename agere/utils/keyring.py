@@ -21,6 +21,8 @@ from agere.observability.logging import logger
 
 _KEYRING_SERVICE = "ai.agere.app"
 _LEGACY_KEYRING_SERVICES = ("agere",)
+# Every service an API key is read from, in order (the Rust TUI reads them too).
+API_KEY_KEYRING_SERVICES = (_KEYRING_SERVICE, *_LEGACY_KEYRING_SERVICES)
 _DISABLE_KEYRING_ENV_VAR = "AGERE_TEST_DISABLE_KEYRING"
 # Long enough to type a password into the unlock dialog, short enough that an
 # unattended run fails instead of waiting on a dialog nobody sees.
