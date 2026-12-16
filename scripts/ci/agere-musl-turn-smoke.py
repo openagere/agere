@@ -83,7 +83,8 @@ def _cleanup_owned(process: subprocess.Popen[str], owned: dict[int, int]) -> Non
             break
         time.sleep(0.05)
         _signal_owned(owned, signal.SIGTERM)
-    _signal_owned(owned, signal.SIGKILL)
+    if sys.platform != "win32":
+        _signal_owned(owned, signal.SIGKILL)
     process.wait(timeout=5)
 
 
@@ -256,6 +257,8 @@ def _run_turn(root: Path, url: str, stack_size: str | None) -> None:
         "NO_PROXY": "127.0.0.1,localhost",
         "no_proxy": "127.0.0.1,localhost",
     }
+    if tui_bin := os.environ.get("AGERE_TUI_BIN"):
+        env["AGERE_TUI_BIN"] = tui_bin
     if stack_size is not None:
         env[_STACK_ENV] = stack_size
     _CompletionStub.requests.clear()

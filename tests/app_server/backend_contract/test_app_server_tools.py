@@ -548,6 +548,7 @@ async def test_a_subagent_calls_a_client_tool_as_itself(
 _REVIEWER = """\
 description = "Reviews a diff and reports what it found"
 agent_type = "subagent"
+active_model = "devstral-latest"
 enabled_tools = ["read_file"]
 """
 
@@ -565,6 +566,7 @@ async def test_a_subagent_of_a_declared_agent_type_is_not_offered_client_tools(
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     tmp_path: Path,
+    config_dir: Path,
     process_services: ProcessServices,
 ) -> None:
     """*Prepare*: A process an embedding host gives ``sandbox.echo``, a project
@@ -578,6 +580,9 @@ async def test_a_subagent_of_a_declared_agent_type_is_not_offered_client_tools(
     agents = tmp_path / ".agere" / "agents"
     agents.mkdir(parents=True)
     (agents / "reviewer.toml").write_text(_REVIEWER, encoding="utf-8")
+    (agents.parent / "config.toml").write_text(
+        (config_dir / "config.toml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
     offered: dict[str, set[str]] = {}
 
     def respond(request: httpx.Request) -> httpx.Response:

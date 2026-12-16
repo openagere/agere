@@ -2274,7 +2274,11 @@ class HarnessProcess:
             session_plugins = plugins if settings.plugins is None else settings.plugins
             # The path the session opened on, not the live switch: a context a
             # move rebuilds must place client plugin tools where it did.
-            session_api = bool(settings.session_api)
+            session_api = (
+                config.experimental_local_runtime_session_api
+                if settings.session_api is None
+                else settings.session_api
+            )
             plugin_provider.pin_client_tools_in_core(not session_api)
             if capabilities.skills:
                 skill_issues, skills = discover_session_skills(
@@ -3068,7 +3072,7 @@ class HarnessProcess:
             # The Session API path declares them in ``AgentConfig.tools``: a
             # plugin group of the same name would clash with the declaration.
             # Each derivation pins it to the session's path.
-            client_tools_in_core=True,
+            client_tools_in_core=not config.experimental_local_runtime_session_api,
             supported_parts=supported_parts,
             installed_definitions=requested_plugin_definitions(plugins),
             scanned_config_inputs=scanned_config_inputs,

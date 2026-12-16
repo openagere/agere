@@ -115,9 +115,9 @@ class TestFragmentsMerge:
 
         orch = await build_default_orchestrator()
 
-        assert {p.name for p in orch.config.providers} >= {"openai", "ollama"}
+        assert {p.name for p in orch.config.providers} >= {"mistral", "ollama"}
         assert orch.config.models["qwen-local"].provider == "ollama"
-        assert "gpt-4.1" in orch.config.models
+        assert get_base_config()["active_model"] in orch.config.models
 
     @pytest.mark.asyncio
     async def test_config_toml_overrides_fragment(self, config_dir: Path) -> None:

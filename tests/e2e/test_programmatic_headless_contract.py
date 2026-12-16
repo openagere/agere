@@ -13,12 +13,12 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 from typing import Any
 
 import pytest
 
-from agere import __version__
 from agere.app_server.run_export import RunUsage
 from agere.core.config._defaults import DEFAULT_OUTPUT_LIMIT_RETRIES
 from tests.e2e.agent_loop_characterization.support import (
@@ -39,6 +39,18 @@ pytestmark = [pytest.mark.timeout(90), pytest.mark.usefixtures("setup_e2e_env")]
 
 # Counts from process start: on a loaded machine it can land before the tool starts.
 _TIME_LIMIT_S = 8
+
+
+@pytest.fixture(scope="session")
+def tui_version(rust_cli_executable: Path) -> str:
+    result = subprocess.run(
+        [str(rust_cli_executable), "--version"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    return result.stdout.strip().removeprefix("agere ")
 
 
 def _text_reply(
@@ -67,7 +79,10 @@ def _user_texts(payload: ChatCompletionsRequestPayload) -> list[str]:
 
 @pytest.mark.parametrize("streaming_mock_server", [_text_reply], indirect=True)
 def test_finished_run_exports_usage_config_and_journal_and_exits_zero(
-    streaming_mock_server: StreamingMockServer, e2e_workdir: Path, tmp_path: Path
+    streaming_mock_server: StreamingMockServer,
+    e2e_workdir: Path,
+    tmp_path: Path,
+    tui_version: str,
 ) -> None:
     """*Prepare*: A prompt file and a model that answers in one message.
     *Do*: Run `agere -p` with the prompt file and an output directory.
@@ -93,7 +108,7 @@ def test_finished_run_exports_usage_config_and_journal_and_exits_zero(
         for text in _user_texts(streaming_mock_server.requests[0])
     )
     export = read_export(output_dir)
-    assert export.agere_version == __version__
+    assert export.agere_version == tui_version
     assert export.outcome == "finished"
     assert export.exit_code == 0
     assert export.stop_reason is None
@@ -372,7 +387,7 @@ def test_invalid_price_limit_is_a_usage_error(
 
 
 def test_missing_prompt_file_is_a_usage_error(
-    e2e_workdir: Path, tmp_path: Path
+    e2e_workdir: Path, tmp_path: Path, tui_version: str
 ) -> None:
     """*Prepare*: A prompt file path that does not exist.
     *Do*: Run `agere` with it.
@@ -398,7 +413,7 @@ def test_missing_prompt_file_is_a_usage_error(
     assert export.outcome == "usage_error"
     assert export.exit_code == 1
     assert export.error is not None and "missing.md" in export.error.message
-    assert export.agere_version == __version__
+    assert export.agere_version == tui_version
 
 
 def test_missing_workdir_is_a_usage_error(tmp_path: Path) -> None:
@@ -572,6 +587,8 @@ def test_stop_signal_stops_the_turn_and_its_tool_and_exits_three(
     *Assert*: Exit 3 within the grace period, outcome `terminated`, the tool
     process is gone, and the session resumes.
     """
+    if sys.platform == "win32":
+        pytest.skip("POSIX process groups and signals are required")
     # Prepare
     output_dir = tmp_path / "out"
     process = subprocess.Popen(

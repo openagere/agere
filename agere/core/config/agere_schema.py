@@ -1028,6 +1028,9 @@ class AgereConfigSchema(ConfigSchema):
             " allow auto-merge keeps it off. Needs experimental_enable_pr_auto_fix."
         ),
     )
+    experimental_local_runtime_session_api: Annotated[bool, WithReplaceMerge()] = Field(
+        default=True, description="Use the Session API for newly opened local sessions."
+    )
     experimental_shared_app_server: Annotated[bool, WithReplaceMerge()] = Field(
         default=False,
         description=(

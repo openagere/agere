@@ -231,6 +231,7 @@ enable_update_checks = true       # Daily update check (uv or PyPI); prompts on 
 enable_notifications = true
 keep_awake = false                # Prevent idle sleep while a turn runs or waits for an approval/question (caffeinate, systemd-inhibit idle lock, SetThreadExecutionState); display sleep and lid close still apply; applies at once, mid-turn too; Agere Desktop sessions follow Desktop's own setting
 enable_system_trust_store = true   # Trust OS and bundled certificates for outbound HTTPS and update-time uv; false uses bundled only
+experimental_local_runtime_session_api = true  # Use the Session API for new local sessions. Set false to call the local runtime directly.
 experimental_shared_app_server = false  # Experimental, not active yet, CLI only: the interactive agere terminals of one install share one app server instead of starting one each. Only ~/.agere/config.toml (or a ~/.agere/config.d fragment) or the organization's config sets it (a project config or agent profile is ignored, with a warning); the CLI picks up a change one launch late. AGERE_EXPERIMENTAL_SHARED_APP_SERVER=1 or 0 wins over config.toml for one launch, never over the organization's config
 # client_cert = "~/certs/agere.pem"     # mTLS: PEM client certificate presented to servers that require one (model providers, MCP servers, Mistral services); may also hold the key; env AGERE_CLIENT_CERT
 # client_key = "~/certs/agere.key"      # PEM private key of client_cert, when client_cert does not hold it; env AGERE_CLIENT_KEY

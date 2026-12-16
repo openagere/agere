@@ -162,7 +162,9 @@ jobs:
         run: |
           set -euo pipefail
           required=false
-          if [[ -z "$BASE_SHA" || "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+          # A force push can leave the previous tip outside the fetched history.
+          if [[ -z "$BASE_SHA" ]] || ! git rev-parse --verify --quiet "${BASE_SHA}^{commit}" >/dev/null; then
+            echo "No usable base commit. Running the full musllinux smoke test."
             required=true
           else
             git diff --no-renames --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/musl-changes"
@@ -177,7 +179,7 @@ jobs:
                 harness/runtimes/python/pyproject.toml | harness/runtimes/python/build_backend/* | \
                 harness/runtimes/python/python/* | agere_local_harness/*.py | \
                 agere/_thread_stack.py | agere/app_server/stdio.py | agere/acp/entrypoint.py | \
-                scripts/ci/agere-musl-turn-smoke.py | scripts/ci/build-musl-wheel.sh | \
+                scripts/ci/tui.lock | scripts/ci/agere-musl-turn-smoke.py | scripts/ci/build-musl-wheel.sh | \
                 scripts/ci/validate-combined-wheel.py | .github/workflows/ci.yml)
                   required=true ;;
               esac
@@ -202,9 +204,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
         run: |
-          # This gate builds the real wheel (non-editable, so
-          # the combined build backend bundles both native components), installs
-          # it, then launches the installed `agere-app-server` console script.
+          # Build a non-editable wheel with the native Harness, install it,
+          # then launch the installed `agere-app-server` console script.
           # Sdist legs: build the wheel from the sdist the way release.yml's
           # check-sdist does, so a packaging change that only breaks the sdist
           # path fails PR CI instead of the release publish. Keep the build
@@ -307,4 +308,4 @@ jobs:
           else
             python=".smoke/bin/python"
           fi
-          "$python" scripts/ci/validate-combined-wheel.py
+          "$python" -I scripts/ci/validate-combined-wheel.py

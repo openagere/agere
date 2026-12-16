@@ -223,16 +223,23 @@ def _disable_os_keyring(_fixture_dirs: Path) -> Generator[None]:
 
 def get_base_config() -> dict[str, Any]:
     return {
-        "active_model": "gpt-4.1",
+        "active_model": "devstral-latest",
         "providers": [
             {
-                "name": "openai",
-                "api_base": "https://api.openai.com/v1",
-                "api_key_env_var": "OPENAI_API_KEY",
-                "api_style": "openai-responses",
+                "name": "mistral",
+                "api_base": "https://api.mistral.ai/v1",
+                "api_key_env_var": "MISTRAL_API_KEY",
+                "api_style": "openai",
             }
         ],
-        "models": [{"name": "gpt-4.1", "provider": "openai", "alias": "gpt-4.1"}],
+        "models": [
+            {
+                "name": "mistral-vibe-cli-latest",
+                "provider": "mistral",
+                "alias": "devstral-latest",
+            }
+        ],
+        "enable_telemetry": False,
     }
 
 

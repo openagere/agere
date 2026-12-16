@@ -608,9 +608,9 @@ def _assert_popen_finalizer_disarmed(proc: subprocess.Popen[Any]) -> None:
     ("mode", "platform_name", "expected_signals"),
     [
         ("active_term", "linux", [signal.SIGTERM]),
-        ("active_force", "linux", [signal.SIGKILL]),
-        ("active_force", "darwin", [signal.SIGKILL]),
-        ("closed_force", "linux", [signal.SIGKILL]),
+        ("active_force", "linux", [getattr(signal, "SIGKILL", 9)]),
+        ("active_force", "darwin", [getattr(signal, "SIGKILL", 9)]),
+        ("closed_force", "linux", [getattr(signal, "SIGKILL", 9)]),
         ("wait", "linux", []),
     ],
 )

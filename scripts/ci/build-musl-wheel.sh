@@ -62,6 +62,13 @@ export CARGO_BUILD_FLAGS='--no-default-features'
 export MATURIN_PEP517_ARGS='--target x86_64-unknown-linux-musl --compatibility musllinux_1_2'
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$PWD=. --remap-path-prefix=/root/.cargo=.cargo"
 if [[ -z "$QUALIFICATION" ]]; then
+  tui_commit=$(awk '$1 == "commit" {print $2}' scripts/ci/tui.lock)
+  [[ "$tui_commit" =~ ^[a-f0-9]{40}$ ]]
+  git init "$tools/agere-tui"
+  git -C "$tools/agere-tui" fetch --depth=1 https://github.com/openagere/agere-tui.git "$tui_commit"
+  git -C "$tools/agere-tui" checkout --detach FETCH_HEAD
+  (cd "$tools/agere-tui" && cargo build --release --locked --bin agere-tui)
+  export AGERE_TUI_BIN="$tools/agere-tui/target/release/agere-tui"
   uv build --wheel --python /opt/python/cp312-cp312/bin/python --out-dir /output
   wheels=(/output/*-cp312-abi3-musllinux_1_2_x86_64.whl)
   [[ ${#wheels[@]} -eq 1 && -f "${wheels[0]}" ]]

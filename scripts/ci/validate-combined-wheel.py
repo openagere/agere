@@ -1,71 +1,51 @@
-"""Validate an installed Agere wheel owns both native delivery components.
-
-It also checks that the target runtime dependency installed with it loads its
-native extension in the same process as the bundled Harness.
-"""
+"""Validate the installed Agere wheel and its bundled Unified Harness."""
 
 from __future__ import annotations
 
 from importlib import metadata
-import os
 from pathlib import Path
 import subprocess
 import sys
 
-import agere.harness.core._native as target_runtime_native
-
 import agere_local_harness._native as harness_native
 import agere_local_harness.protocol as harness_protocol
-import agere
 
 
 def main() -> None:
-    agere_version = metadata.version("agere")
-    installed_distributions = {
-        distribution.metadata["Name"] for distribution in metadata.distributions()
-    }
-    if "agere-local-harness" in installed_distributions:
+    distribution = metadata.distribution("agere")
+    try:
+        metadata.distribution("agere-local-harness")
+    except metadata.PackageNotFoundError:
+        pass
+    else:
         raise RuntimeError("standalone Harness distribution is installed")
 
-    license_files = {
-        file.name
-        for file in metadata.distribution("agere").files or []
-        if file.parent.name == "licenses"
-    }
+    files = distribution.files or []
+    license_files = {file.name for file in files if file.parent.name == "licenses"}
     if not {"LICENSE", "NOTICE"} <= license_files:
         raise RuntimeError(f"license files are missing: {sorted(license_files)}")
 
-    native_path = Path(harness_native.__file__ or "")
-    if not native_path.is_file():
-        raise RuntimeError("Harness native extension is missing")
+    print(f"agere {distribution.version}")
+    owned = {Path(file.locate()) for file in files}
+    for name, module in (
+        ("Harness extension", harness_native),
+        ("Harness protocol", harness_protocol),
+    ):
+        path = Path(module.__file__ or "")
+        if not path.is_file() or path not in owned:
+            raise RuntimeError(f"{name} is not installed by the Agere wheel: {path}")
+        print(f"{name}: {path.name}")
 
-    protocol_path = Path(harness_protocol.__file__ or "")
-    if not protocol_path.is_file():
-        raise RuntimeError("Harness Python runtime is missing")
-
-    target_native_path = Path(target_runtime_native.__file__ or "")
-    if not target_native_path.is_file():
-        raise RuntimeError("Target runtime native extension is missing")
-
-    agere_module_path = agere.__file__
-    if agere_module_path is None:
-        raise RuntimeError("Agere package location is unavailable")
-
-    rust_cli_name = "agere-tui.exe" if os.name == "nt" else "agere-tui"
-    rust_cli_path = Path(agere_module_path).parent / "_bin" / rust_cli_name
-    if not rust_cli_path.is_file():
-        raise RuntimeError("Rust CLI is missing")
-    if os.name != "nt" and not os.access(rust_cli_path, os.X_OK):
-        raise RuntimeError("Rust CLI is not executable")
-
-    print(f"agere {agere_version}")
-    print(f"Harness extension: {native_path.name}")
-    print(f"Harness runtime: {protocol_path.name}")
-    print(
-        f"Target runtime {metadata.version('agere-harness')}: "
-        f"{target_native_path.name}"
-    )
-    print(f"Rust CLI: {rust_cli_path.name}")
+    # The wheel supplies the launcher. The Rust TUI ships separately.
+    scripts = {
+        entry.name: entry
+        for entry in distribution.entry_points
+        if entry.group == "console_scripts"
+    }
+    for command in ("agere", "agere-app-server"):
+        if command not in scripts or not callable(scripts[command].load()):
+            raise RuntimeError(f"Missing or invalid entry point: {command}")
+        print(f"{command}: {scripts[command].value}")
 
     from agere._thread_stack import interpreter_uses_musl
 

@@ -16,7 +16,7 @@ jobs:
       - name: Set matrix
         id: set-matrix
         run: |
-          # One wheel per OS/arch (the bundled agere-tui makes it platform-specific); Linux uses digest-pinned manylinux_2_28 containers.
+          # One wheel per OS/arch (the native Harness makes it platform-specific); Linux uses digest-pinned manylinux_2_28 containers.
           matrix='{
             "include": [
               {"runner": "ubuntu-22.04", "os": "linux", "arch": "x86_64", "container": "quay.io/pypa/manylinux_2_28_x86_64@sha256:65140ef21cef92d0c13d001708afd7d304d7a154f7120d039df99dac708f3ffb"},
@@ -88,14 +88,14 @@ jobs:
           wheel=$(find dist -name '*.whl')
           if [ "$RUNNER_OS" = "Windows" ]; then
             python=".release-smoke/Scripts/python.exe"
-            agere=".release-smoke/Scripts/agere"
+            server=".release-smoke/Scripts/agere-app-server"
           else
             python=".release-smoke/bin/python"
-            agere=".release-smoke/bin/agere"
+            server=".release-smoke/bin/agere-app-server"
           fi
           uv pip install --python "$python" "$wheel"
           "$python" scripts/ci/validate-combined-wheel.py
-          "$agere" --version
+          "$server" --help
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -199,7 +199,7 @@ jobs:
           uv venv --python 3.12 "$RUNNER_TEMP/smoke"
           uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "$RUNNER_TEMP"/wheel/*.whl
           "$RUNNER_TEMP/smoke/bin/python" scripts/ci/validate-combined-wheel.py
-          "$RUNNER_TEMP/smoke/bin/agere" --version
+          "$RUNNER_TEMP/smoke/bin/agere-app-server" --help
 
   release-pypi:
     name: Release to PyPI
@@ -207,7 +207,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://www.npmjs.com/package/@openagere/agere
+      url: https://pypi.org/project/agere/
     permissions:
       id-token: write
       contents: read

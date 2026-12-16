@@ -6,7 +6,6 @@ import io
 import os
 from pathlib import Path
 from typing import cast
-import zipfile
 
 import pexpect
 import pytest
@@ -116,27 +115,22 @@ def spawned_agere_process(request: pytest.FixtureRequest) -> SpawnedAgereFactory
     return spawn
 
 
-# CI's e2e lane has no cargo, but the combined wheel it assembles bundles the CLI.
-_PREBUILT_WHEEL_ENV = "AGERE_PREBUILT_WHEEL"
 _RUST_CLI_NAME = "agere-tui.exe" if os.name == "nt" else "agere-tui"
 _RELEASE_RUST_CLI = (
-    TESTS_ROOT.parent / "agere" / "cli-rust" / "target" / "release" / _RUST_CLI_NAME
+    TESTS_ROOT.parent.parent / "agere-tui" / "target" / "release" / _RUST_CLI_NAME
 )
 
 
 @pytest.fixture(scope="session")
-def rust_cli_executable(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The Rust CLI: the one the combined wheel bundles, else a local release build."""
-    if prebuilt := os.environ.get(_PREBUILT_WHEEL_ENV):
-        member = f"agere/_bin/{_RUST_CLI_NAME}"
-        executable = tmp_path_factory.mktemp("rust-cli") / _RUST_CLI_NAME
-        with zipfile.ZipFile(prebuilt) as wheel:
-            executable.write_bytes(wheel.read(member))
-        executable.chmod(0o755)
+def rust_cli_executable() -> Path:
+    if configured := os.environ.get("AGERE_TUI_BIN"):
+        executable = Path(configured).resolve()
+        if not executable.is_file():
+            pytest.fail(f"AGERE_TUI_BIN does not exist: {executable}")
         return executable
-    if _RELEASE_RUST_CLI.exists():
+    if _RELEASE_RUST_CLI.is_file():
         return _RELEASE_RUST_CLI
-    pytest.skip(f"No Rust CLI: set {_PREBUILT_WHEEL_ENV} or run `make build`")
+    pytest.skip("Set AGERE_TUI_BIN or run make tui")
 
 
 @pytest.fixture
