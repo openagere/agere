@@ -11,17 +11,13 @@ from contextlib import contextmanager
 from pathlib import Path
 import sys
 
-from dotenv import set_key
 import pytest
 
 from agere.app_server._channel_host import ChannelHost
-from agere.app_server._config_changes import ConfigChanges
 from agere.app_server._process_services import ProcessServices
 from agere.app_server.client import AppServerClient
 from agere.app_server.protocol import Notification
 from agere.app_server.transport import memory_transport_pair
-from agere.core.config import agere_schema, load_dotenv_values
-from agere.core.paths import GLOBAL_ENV_FILE
 from agere.utils.api_keys import resolve_api_key
 
 _ENVIRONMENT_EVENTS = frozenset({"os.putenv", "os.unsetenv"})
@@ -175,48 +171,20 @@ async def test_a_key_loaded_on_one_connection_reaches_every_connection(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("fake_model_config")
-async def test_a_sign_out_on_one_connection_reaches_every_connection(
+async def test_legacy_logout_preserves_a_configured_provider_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # An API-key-only sign-out: no OIDC session, the key only in .env.
-    monkeypatch.setenv("AGERE_TEST_DISABLE_KEYRING", "1")
-    # load_dotenv_values sets it and sign-out never writes the environment
-    # back: registered so teardown removes it.
-    monkeypatch.setenv("MISTRAL_API_KEY", "")
-    monkeypatch.delenv("MISTRAL_API_KEY")
-    GLOBAL_ENV_FILE.path.parent.mkdir(parents=True, exist_ok=True)
-    set_key(GLOBAL_ENV_FILE.path, "MISTRAL_API_KEY", "sk-stored")
-    agere_schema._ENV_VALUE_ORIGINS.clear()
-    load_dotenv_values(env_path=GLOBAL_ENV_FILE.path)
-    # The key each connection would re-read at each announcement: the clear
-    # of the OIDC sign-in announces before the API key is removed.
-    seen_at_announce: list[str | None] = []
-    publish = ConfigChanges.publish
-
-    def recording_publish(self: ConfigChanges) -> None:
-        seen_at_announce.append(resolve_api_key("MISTRAL_API_KEY"))
-        publish(self)
-
-    monkeypatch.setattr(ConfigChanges, "publish", recording_publish)
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
     services = ProcessServices.create()
     try:
         async with ChannelHost(services, additional_builtin_plugin_roots=()) as host:
-            signing_out = await _connect(host, "1")
-            other = await _connect(host, "2")
-            incoming = other.incoming()
+            client = await _connect(host, "1")
             try:
-                await other.request("config/subscribe", {})
-                assert resolve_api_key("MISTRAL_API_KEY") == "sk-stored"
-
-                logout = await signing_out.request("setup/logout", {})
-
-                assert logout["clearedApiKey"] is True
-                await _next_config_changed(incoming)
-                assert seen_at_announce[-1] is None
+                response = await client.request("setup/logout", {})
+                assert response["signedOut"] is False
+                assert response["clearedApiKey"] is False
+                assert resolve_api_key("MISTRAL_API_KEY") == "test-key"
             finally:
-                await incoming.aclose()
-                await other.close()
-                await signing_out.close()
+                await client.close()
     finally:
         await services.close()
-        agere_schema._ENV_VALUE_ORIGINS.clear()

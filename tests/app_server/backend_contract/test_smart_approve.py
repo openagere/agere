@@ -13,6 +13,7 @@ import asyncio
 from collections.abc import Callable
 import json
 from pathlib import Path
+import sys
 import tomllib
 from typing import Any
 from uuid import uuid4
@@ -269,6 +270,8 @@ async def test_only_a_redirect_outside_the_roots_asks_on_both_runtimes(
     *Assert*: Only the write outside the writable roots and the temporary
         directories asks the user, the same on both runtimes.
     """
+    if sys.platform == "win32":
+        pytest.skip("This case uses POSIX shell syntax and absolute POSIX paths")
     # Prepare
     if runtime == "target":
         monkeypatch.setenv("AGERE_EXPERIMENTAL_TARGET_RUNTIME", "true")

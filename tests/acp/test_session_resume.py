@@ -113,3 +113,6 @@ async def test_resume_session_restores_saved_session_without_replaying_history(
     assert _history_updates(client) == []
     assert response.modes is not None
     assert response.config_options
+
+
+pytestmark = pytest.mark.usefixtures("openai_model_config")

@@ -559,3 +559,6 @@ async def test_a_prompt_waits_for_the_loop_turn_to_settle_before_it_starts(
     assert settled
     assert response["result"]["stopReason"] == "end_turn"
     assert response["result"]["usage"]["outputTokens"] == 50
+
+
+pytestmark = pytest.mark.usefixtures("openai_model_config")

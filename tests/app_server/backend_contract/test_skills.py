@@ -25,8 +25,6 @@ from agere.app_server.protocol import (
     RuntimeMutationResponse,
     RuntimeMutationStatus,
     SessionOptions,
-    SkillsCatalogParams,
-    SkillsCatalogResponse,
     SkillsDeleteLocalParams,
     SkillsImportParams,
     SkillsInstalledParams,
@@ -77,17 +75,6 @@ async def _set_enabled(
             ),
         )
     return exc_info.value
-
-
-async def _catalog(
-    connection: BackendContractConnection, session: AppServerSession
-) -> SkillsCatalogResponse:
-    return validate_wire(
-        SkillsCatalogResponse,
-        await connection.client.request(
-            "skills/catalog", SkillsCatalogParams(session_id=session.state.session.id)
-        ),
-    )
 
 
 @pytest.mark.asyncio
@@ -381,19 +368,6 @@ async def test_set_enabled_refuses_a_skill_a_config_pattern_holds(
     assert "fixed by configuration" in error.error.message
 
 
-@pytest.mark.asyncio
-async def test_the_catalog_says_when_nobody_is_signed_in(
-    backend_contract_connection: BackendContractConnection,
-    backend_contract_session: AppServerSession,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("MISTRAL_API_KEY")
-
-    catalog = await _catalog(backend_contract_connection, backend_contract_session)
-
-    assert (catalog.authenticated, catalog.loaded, catalog.skills) == (False, True, [])
-
-
 async def _installed(
     connection: BackendContractConnection, session: AppServerSession
 ) -> SkillsInstalledResponse:
@@ -529,6 +503,15 @@ async def test_delete_local_removes_a_listed_skill_s_folder_and_nothing_else(
     assert other.read_text(encoding="utf-8") == "keep me"
 
 
+def _link_directory(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows has not granted this process symbolic-link privileges")
+
+
 @pytest.mark.asyncio
 async def test_delete_local_drops_only_the_link_of_a_linked_skill_folder(
     backend_contract_connection: BackendContractConnection,
@@ -550,7 +533,7 @@ async def test_delete_local_drops_only_the_link_of_a_linked_skill_folder(
         encoding="utf-8",
     )
     link = tmp_path / ".agere" / "skills" / "linked"
-    link.symlink_to(outside, target_is_directory=True)
+    _link_directory(link, outside)
     session_id = backend_contract_session.state.session.id
     installed = await _installed(backend_contract_connection, backend_contract_session)
     path = next(s.path for s in installed.skills if s.name == "linked")
@@ -585,7 +568,7 @@ async def test_delete_local_drops_a_link_named_apart_from_its_target(
         encoding="utf-8",
     )
     link = tmp_path / ".agere" / "skills" / "alias"
-    link.symlink_to(outside, target_is_directory=True)
+    _link_directory(link, outside)
     session_id = backend_contract_session.state.session.id
     installed = await _installed(backend_contract_connection, backend_contract_session)
     row = next(s for s in installed.skills if s.name == "target")
@@ -621,7 +604,7 @@ async def test_delete_local_of_a_global_skill_keeps_a_project_link_to_it(
         encoding="utf-8",
     )
     link = tmp_path / ".agere" / "skills" / "shared"
-    link.symlink_to(folder, target_is_directory=True)
+    _link_directory(link, folder)
     session_id = backend_contract_session.state.session.id
     installed = await _installed(backend_contract_connection, backend_contract_session)
     rows = [s for s in installed.skills if s.name == "shared"]

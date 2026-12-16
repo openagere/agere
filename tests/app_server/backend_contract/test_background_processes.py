@@ -195,7 +195,7 @@ async def test_a_client_lists_follows_and_stops_a_process(started: Started) -> N
     assert (listed.command, listed.status) == (_COMMAND, "running")
     # As the runtime writes it, on both paths.
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", listed.created_at)
-    assert output.startswith(b"ready")
+    assert b"ready" in output
     assert stopped.status == "stopped"
     assert [
         (process.process_id, process.status, process.created_at)
@@ -226,7 +226,16 @@ async def test_a_read_from_the_end_gets_the_newest_output_and_a_read_how_far_beh
     first = await _read_output(started)
 
     # Assert
-    assert (latest.next_cursor, latest.bytes_available) == (200_003, 200_003)
+    first_page = base64.b64decode(first.output_base64)
+    # ConPTY may prepend CSI sequences before the first application byte.
+    prefix = re.match(rb"(?:\x1b\[[0-?]*[ -/]*[@-~])*", first_page)
+    assert prefix is not None
+    assert first_page[prefix.end() :] == b"a" * (64_000 - prefix.end())
+    expected_bytes = 200_003 + prefix.end()
+    assert (latest.next_cursor, latest.bytes_available) == (
+        expected_bytes,
+        expected_bytes,
+    )
     assert latest.output_start_cursor == 0
     assert len(base64.b64decode(latest.output_base64)) == 64_000
     assert latest.has_more

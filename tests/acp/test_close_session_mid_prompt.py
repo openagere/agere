@@ -226,3 +226,6 @@ async def test_a_prompt_sent_while_a_turn_runs_is_refused_without_reporting(
 
     assert response["error"]["code"] == TURN_ALREADY_RUNNING
     assert "already running" in response["error"]["message"]
+
+
+pytestmark = pytest.mark.usefixtures("openai_model_config")

@@ -6,9 +6,29 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import tomli_w
 
 from agere.acp.agent import AgereAcpAgent, SessionStarter
 from tests.stubs.fake_client import FakeClient
+
+
+@pytest.fixture
+def openai_model_config(config_dir: Path) -> None:
+    (config_dir / "config.toml").write_text(
+        tomli_w.dumps({
+            "active_model": "gpt-4.1",
+            "providers": [
+                {
+                    "name": "openai",
+                    "api_base": "https://api.openai.com/v1",
+                    "api_key_env_var": "OPENAI_API_KEY",
+                    "api_style": "openai-responses",
+                }
+            ],
+            "models": [{"name": "gpt-4.1", "provider": "openai", "alias": "gpt-4.1"}],
+        }),
+        encoding="utf-8",
+    )
 
 
 @pytest.fixture(autouse=True)

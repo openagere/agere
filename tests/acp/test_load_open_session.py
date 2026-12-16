@@ -200,3 +200,6 @@ async def test_loading_a_session_another_window_holds_says_so_without_reporting(
     assert response["error"]["message"] == (
         "This session is open in another Agere window. Close it there, then try again."
     )
+
+
+pytestmark = pytest.mark.usefixtures("openai_model_config")

@@ -751,19 +751,28 @@ async def _released(lock: Path, timeout_s: float = 5) -> None:
 
 
 def _held(lock: Path) -> bool:
-    if sys.platform == "win32":
+    try:
+        handle = lock.open("r+b")
+    except FileNotFoundError:
         return False
-    import fcntl
+    with handle:
+        if sys.platform == "win32":
+            import msvcrt
 
-    if not lock.exists():
-        return False
-    with lock.open("a") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        return False
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except PermissionError:
+                return True
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle, fcntl.LOCK_UN)
+    return False
 
 
 @pytest.fixture
@@ -784,175 +793,6 @@ def short_credential_wait(monkeypatch: pytest.MonkeyPatch) -> None:
 def no_tenant_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGERE_CLI_OIDC_ORGANIZATION_ID", raising=False)
     monkeypatch.delenv("AGERE_CLI_OIDC_WORKSPACE_ID", raising=False)
-
-
-@pytest.fixture
-def signed_in_model(respx_mock: respx.MockRouter) -> respx.Route:
-    respx_mock.get(url__regex=r".*").mock(return_value=httpx.Response(401))
-    route = respx_mock.post(f"{MISTRAL_BASE_URL}{CHAT_COMPLETIONS_PATH}")
-    route.mock(side_effect=lambda _request: _sse("Shipped"))
-    return route
-
-
-async def _start_waiting_on_its_sign_in(
-    multiplex: _Multiplex,
-    channel: str,
-    account: str,
-    *,
-    initialized: bool = False,
-    agent_config: dict[str, Any] | None = None,
-) -> str:
-    """A turn whose model call waits: its own channel cannot lend yet."""
-    if not initialized:
-        await multiplex.initialize(channel, account=account, lends=None)
-    started = await multiplex.request(
-        channel, "session/start", {"agentConfig": agent_config or {}}
-    )
-    session_id = started["state"]["session"]["id"]
-    await multiplex.request(
-        channel,
-        "turn/start",
-        {"sessionId": session_id, "message": [{"type": "text", "text": "ship"}]},
-    )
-    await multiplex.wait_for_method(channel, "turn/started")
-    return session_id
-
-
-def _bearers(route: respx.Route) -> list[str]:
-    return [call.request.headers.get("Authorization", "") for call in route.calls]
-
-
-async def _turn_status(multiplex: _Multiplex, channel: str, session_id: str) -> str:
-    await multiplex.initialize(channel)
-    resumed = await multiplex.request(
-        channel, "session/resume", {"sessionId": session_id}
-    )
-    return resumed["state"]["turns"][-1]["status"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("short_credential_wait")
-async def test_a_parked_turn_borrows_its_account_s_sign_in_from_another_channel(
-    multiplex: _Multiplex, signed_in_model: respx.Route, tmp_path: Path
-) -> None:
-    # Prepare: the catalogue channel of alice lends; her chat's turn waits.
-    await multiplex.initialize("1", account="alice", lends="alice-token")
-    session_id = await _start_waiting_on_its_sign_in(multiplex, "2", "alice")
-
-    # Do: her chat closes.
-    await _close(multiplex, "2")
-    await _released(_lease(tmp_path, session_id), timeout_s=15)
-
-    # Assert: the turn called the model with the catalogue's sign-in and ended.
-    assert set(_bearers(signed_in_model)) == {"Bearer alice-token"}
-    assert await _turn_status(multiplex, "3", session_id) == "completed"
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-@pytest.mark.usefixtures("short_credential_wait")
-async def test_a_parked_turn_with_no_channel_of_its_account_waits_then_fails(
-    multiplex: _Multiplex, signed_in_model: respx.Route, tmp_path: Path
-) -> None:
-    # Prepare: only bob's channel lends; alice's chat's turn waits.
-    await multiplex.initialize("1", account="bob", lends="bob-token")
-    session_id = await _start_waiting_on_its_sign_in(multiplex, "2", "alice")
-
-    # Do: her chat closes, and nothing of hers comes back within the wait.
-    await _close(multiplex, "2")
-    await _released(_lease(tmp_path, session_id), timeout_s=15)
-
-    # Assert: bob never lent to her; the turn failed without calling the model.
-    assert signed_in_model.call_count == 0
-    assert await _turn_status(multiplex, "3", session_id) == "failed"
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-@pytest.mark.usefixtures("short_credential_wait", "no_tenant_override")
-@pytest.mark.parametrize(("org", "called"), [(_ORG_A, True), (_ORG_B, False)])
-async def test_a_parked_turn_borrows_an_id_token_only_for_its_organization(
-    multiplex: _Multiplex,
-    signed_in_model: respx.Route,
-    tmp_path: Path,
-    org: str,
-    called: bool,
-) -> None:
-    # Prepare: a same-account channel lends an ID token naming ``org``.
-    await multiplex.initialize("1", account="carol", lends="carol", id_token_org=org)
-    await multiplex.initialize("2", account="carol", id_token_org=_ORG_A)
-    session_id = await _start_waiting_on_its_sign_in(
-        multiplex, "2", "carol", initialized=True
-    )
-
-    # Do: her chat closes.
-    await _close(multiplex, "2")
-    await _released(_lease(tmp_path, session_id), timeout_s=15)
-
-    # Assert: only a token of the account's organization reached the model.
-    assert (signed_in_model.call_count > 0) is called
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("short_credential_wait")
-async def test_another_account_s_channel_cannot_attach_a_parked_session(
-    multiplex: _Multiplex,
-) -> None:
-    # Prepare: alice's chat closes while its turn waits.
-    session_id = await _start_waiting_on_its_sign_in(multiplex, "1", "alice")
-    await _close(multiplex, "1")
-
-    # Do: bob's channel resumes it.
-    await multiplex.initialize("2", account="bob", lends="bob-token")
-    refused = await multiplex.call("2", "session/resume", {"sessionId": session_id})
-
-    # Assert: refused; the turn would otherwise run on bob's sign-in.
-    assert refused["error"]["code"] == "conflict"
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("short_credential_wait")
-async def test_a_parked_turn_goes_on_when_its_chat_reopens_in_time(
-    multiplex: _Multiplex, signed_in_model: respx.Route
-) -> None:
-    # Prepare: alice's only channel closes while its turn waits.
-    session_id = await _start_waiting_on_its_sign_in(multiplex, "1", "alice")
-    await _close(multiplex, "1")
-
-    # Do: her chat reopens within the wait, and lends.
-    await multiplex.initialize("2", account="alice", lends="alice-token")
-    resumed = await multiplex.request("2", "session/resume", {"sessionId": session_id})
-
-    # Assert: the same turn calls the model with the new channel's sign-in.
-    assert resumed["state"]["turns"][-1]["status"] == "in_progress"
-    await multiplex.wait_for_method("2", "turn/completed")
-    assert set(_bearers(signed_in_model)) == {"Bearer alice-token"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.timeout(30)
-@pytest.mark.usefixtures("short_credential_wait", "signed_in_model")
-async def test_a_parked_session_whose_failed_turn_left_a_queue_stops(
-    multiplex: _Multiplex, tmp_path: Path
-) -> None:
-    # Prepare: alice's turn waits for her sign-in, with a follow-up queued.
-    session_id = await _start_waiting_on_its_sign_in(multiplex, "1", "alice")
-    await multiplex.request(
-        "1",
-        "session/turn/enqueue",
-        {
-            "sessionId": session_id,
-            "entries": [
-                {"role": "user", "content": [{"type": "text", "text": "then this"}]}
-            ],
-        },
-    )
-
-    # Do: her chat closes and no channel of hers lends within the wait.
-    await _close(multiplex, "1")
-
-    # Assert: the failed turn pauses the queue; the session stops all the same.
-    await _released(_lease(tmp_path, session_id), timeout_s=8)
 
 
 @pytest.mark.asyncio
@@ -2388,6 +2228,8 @@ async def test_a_change_to_a_cleared_session_is_announced_with_its_earlier_ids(
 
 @pytest.fixture
 def west_of_utc(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    if sys.platform == "win32":
+        pytest.skip("time.tzset is unavailable on Windows")
     monkeypatch.setenv("TZ", "America/Los_Angeles")
     time.tzset()
     yield

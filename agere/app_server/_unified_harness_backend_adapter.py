@@ -5831,10 +5831,6 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
             return SessionPinResponse(pinned_at=metadata_pinned_at_ms(metadata))
 
         session_dir = unified_session_dir(context.storage_root, params.session_id)
-        host = await self._stored_session_host(context.storage_root, params.session_id)
-        snapshot = await host.read_closed(
-            HarnessSessionReadParams(session_id=params.session_id, history_limit=1)
-        )
         async with self._closed_metadata_lock(params.session_id):
             lease = SessionLease(Path(context.storage_root), params.session_id)
             try:
@@ -5842,6 +5838,14 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
             except HarnessSessionBusyError as exc:
                 raise _held_elsewhere("Another process has the session open.") from exc
             try:
+                host = await self._stored_session_host(
+                    context.storage_root, params.session_id
+                )
+                snapshot = await host.read_closed(
+                    HarnessSessionReadParams(
+                        session_id=params.session_id, history_limit=1
+                    )
+                )
                 metadata = await _persist_unified_session_metadata(
                     session_dir,
                     snapshot.snapshot.state.session,

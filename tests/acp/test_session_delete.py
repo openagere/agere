@@ -247,3 +247,6 @@ async def test_session_delete_request_on_the_wire_removes_a_saved_session(
 
     assert json.loads(line) == {"jsonrpc": "2.0", "id": 1, "result": {}}
     assert not session_path.exists()
+
+
+pytestmark = pytest.mark.usefixtures("openai_model_config")

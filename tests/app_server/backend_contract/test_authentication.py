@@ -35,8 +35,8 @@ def _invalid_api_key_message(api_key_origin: ApiKeyOrigin | None = None) -> str:
 async def unauthenticated_client(
     monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> AsyncIterator[AppServerClient]:
-    """A connected client for a user with no resolvable OpenAI key."""
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    """A connected client for a user with no resolvable provider key."""
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     client = await connect_backend_contract_client(
         session_options=SessionOptions(),
         capabilities=ClientCapabilities(),
@@ -68,8 +68,8 @@ async def test_session_start_without_a_key_is_unauthorized(
     # Assert
     assert exc_info.value.error.code is ProtocolErrorCode.UNAUTHORIZED
     assert exc_info.value.error.data == {
-        "provider": "openai",
-        "env_key": "OPENAI_API_KEY",
+        "provider": "mistral",
+        "env_key": "MISTRAL_API_KEY",
     }
 
 
@@ -112,7 +112,7 @@ async def test_a_provider_401_mid_turn_yields_the_legacy_message(
 
     # Assert
     expected = _invalid_api_key_message(
-        ApiKeyOrigin(ApiKeySource.ENVIRONMENT, "OPENAI_API_KEY")
+        ApiKeyOrigin(ApiKeySource.ENVIRONMENT, "MISTRAL_API_KEY")
     )
     assert expected in exc_info.value.error.message
     # Its own code, not BACKEND_ERROR: the CLI offers /retry on that one, and

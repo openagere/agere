@@ -86,3 +86,6 @@ async def test_a_call_to_a_tool_agere_lacks_reaches_the_client_as_a_failed_tool_
     assert isinstance(error, dict)
     assert error["code"] == "invalid_tool_call"
     assert error["message"] in texts
+
+
+pytestmark = pytest.mark.usefixtures("openai_model_config")

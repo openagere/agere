@@ -143,3 +143,6 @@ def test_acp_runtime_adapter_has_no_direct_core_dependency() -> None:
     assert "AgentLoop" not in contents
     assert ".agent_loop" not in contents
     assert "agere.acp.tools" not in contents
+
+
+pytestmark = pytest.mark.usefixtures("openai_model_config")

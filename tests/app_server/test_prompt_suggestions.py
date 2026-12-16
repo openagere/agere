@@ -105,7 +105,7 @@ def _effect() -> PublicEffectEntry:
 def _suggester(config: AgereConfigSchema | None = None) -> PromptSuggester:
     return PromptSuggester(
         lambda: PromptSuggestionContext(
-            config=config or build_test_agere_config(),
+            config=config or _no_fast_model_config({"prompt_suggestion": "active"}),
             session_id="s1",
             credentials=None,
         )

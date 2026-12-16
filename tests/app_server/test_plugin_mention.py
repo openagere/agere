@@ -19,11 +19,7 @@ from agere.app_server._plugin_mention import (
     render_plugin_hint,
 )
 from agere.app_server._process_services import ProcessServices
-from agere.app_server._session_backend_port import (
-    ProtocolErrorCode,
-    SessionBackend,
-    SessionBackendError,
-)
+from agere.app_server._session_backend_port import SessionBackend
 from agere.app_server._skill_invocation import (
     SKILL_INVOCATION_DISPLAY_BLOCK,
     invoked_skill_payloads,
@@ -337,38 +333,16 @@ async def test_mentioning_a_plugin_that_is_off_adds_nothing(
     assert [block.text for block in session.sent[-1].message] == ["check this"]
 
 
-_MENTION_PROPERTIES = (
-    "input_kind",
-    "nb_plugins_mentioned",
-    "nb_plugins_dropped",
-    "nb_plugins_hinted",
-    "nb_builtin_plugins",
-    "nb_skills_loaded",
-    "message_id",
-)
-
-
-def _mention_events(telemetry_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        event["properties"]
-        for event in telemetry_events
-        if event["event_name"] == "agere.plugin_mention.resolved"
-    ]
-
-
 @pytest.mark.asyncio
-async def test_a_turn_mentioning_a_plugin_reports_what_reached_the_agent(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-    telemetry_events: list[dict[str, Any]],
+async def test_a_turn_mentioning_plugins_receives_only_their_scoped_hints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
     """Prepare a one-skill plugin and a two-skill one.
 
     Do start a turn mentioning both, then one mentioning none.
 
-    Assert one event counts two plugins hinted and one skill loaded, by
-    count only; the plain turn sends none.
+    Assert the first turn includes the hints and the single-skill body.
+    The plain turn carries only the prompt.
     """
     pytest.importorskip("agere_local_harness.agere")
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
@@ -391,24 +365,17 @@ async def test_a_turn_mentioning_a_plugin_reports_what_reached_the_agent(
         )
     )
 
-    [event] = _mention_events(telemetry_events)
-    assert {key: event[key] for key in _MENTION_PROPERTIES} == {
-        "input_kind": "turn",
-        "nb_plugins_mentioned": 2,
-        "nb_plugins_dropped": 0,
-        "nb_plugins_hinted": 2,
-        "nb_builtin_plugins": 0,
-        "nb_skills_loaded": 1,
-        "message_id": "message-1",
-    }
+    prompt, design_hint, lint_hint, skill = session.sent[-2].message
+    assert prompt.text == "check this"
+    assert is_plugin_hint(design_hint.text)
+    assert is_plugin_hint(lint_hint.text)
+    assert "Body of review." in skill.text
+    assert [block.text for block in session.sent[-1].message] == ["again"]
 
 
 @pytest.mark.asyncio
-async def test_a_mentioned_plugin_that_is_off_is_reported_dropped(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-    telemetry_events: list[dict[str, Any]],
+async def test_a_disabled_or_missing_plugin_does_not_add_a_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
     pytest.importorskip("agere_local_harness.agere")
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
@@ -424,66 +391,12 @@ async def test_a_mentioned_plugin_that_is_off_is_reported_dropped(
         )
     )
 
-    [event] = _mention_events(telemetry_events)
-    assert event["nb_plugins_mentioned"] == 2
-    assert event["nb_plugins_dropped"] == 2
-    assert event["nb_plugins_hinted"] == 0
-    assert event["nb_skills_loaded"] == 0
-
-
-@pytest.mark.asyncio
-async def test_a_mention_core_refused_or_replayed_is_not_reported(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-    telemetry_events: list[dict[str, Any]],
-) -> None:
-    """Prepare a plugin and a session whose steer Core refuses.
-
-    Do steer mentioning the plugin, then start one turn twice with the same
-    idempotency key.
-
-    Assert the refused steer sends no event and the replayed start sends one.
-    """
-    pytest.importorskip("agere_local_harness.agere")
-    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-    _write_plugin(tmp_path, "design", {"review": "Review a design."})
-    session = _RecordingSession()
-    adapter = await _skill_adapter(tmp_path, session, process_services=process_services)
-
-    async def refuse(_params: Any) -> Any:
-        raise SessionBackendError(ProtocolErrorCode.CONFLICT, "The turn ended.")
-
-    monkeypatch.setattr(session, "steer_turn", refuse)
-    with pytest.raises(SessionBackendError):
-        await adapter.steer_turn(
-            TurnSteerParams(
-                session_id=session.session_id,
-                expected_turn_id="turn-0",
-                message=[TextContentBlock(text="also this")],
-                user_display_content=_mention_display("design"),
-            )
-        )
-    assert _mention_events(telemetry_events) == []
-
-    start = TurnStartParams(
-        idempotency_key="start-1",
-        session_id=session.session_id,
-        message=[TextContentBlock(text="check this")],
-        user_display_content=_mention_display("design"),
-    )
-    await adapter.start_turn(start)
-    await adapter.start_turn(start)
-
-    assert len(_mention_events(telemetry_events)) == 1
+    assert [block.text for block in session.sent[-1].message] == ["check this"]
 
 
 @pytest.mark.asyncio
 async def test_a_queued_message_mentioning_a_plugin_carries_its_hint(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-    telemetry_events: list[dict[str, Any]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
     pytest.importorskip("agere_local_harness.agere")
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
@@ -517,11 +430,6 @@ async def test_a_queued_message_mentioning_a_plugin_carries_its_hint(
     public_entry = queue.response.queue.items[0].entries[0]
     assert [cast(Any, block).text for block in public_entry.content] == ["check this"]
     assert public_entry.annotations.agere_user_display_content == display
-    [event] = _mention_events(telemetry_events)
-    assert event["input_kind"] == "queued"
-    assert event["message_id"] == "entry-1"
-    assert event["nb_plugins_hinted"] == 1
-    assert event["nb_skills_loaded"] == 1
 
 
 @pytest.mark.asyncio

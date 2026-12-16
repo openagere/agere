@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import shlex
 import tempfile
 from typing import Any
 
@@ -12,6 +13,7 @@ import pytest
 from agere.core.config.harness_files import HarnessFilesManager
 from agere.core.tools.manager import ToolManager
 from agere.core.tools.permissions import PermissionStore
+from agere.utils.platform import is_windows
 from tests.conftest import build_test_agere_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 
@@ -34,6 +36,8 @@ def _rules(
     tmp_path: Path,
     profile_answer: PermissionOutcome | None = None,
     workspace: SessionWorkspace | None = None,
+    *,
+    host_shell: bool = False,
 ) -> ResolverApprovalRules:
     orchestrator = FakeConfigOrchestrator(build_test_agere_config())
     store = PermissionStore()
@@ -44,7 +48,12 @@ def _rules(
         harness_files=HarnessFilesManager().for_session(tmp_path),
         permission_getter=store.get_tool_permission,
     )
-    resolver = UnifiedPermissionResolver(manager, store, orchestrator)
+    resolver = UnifiedPermissionResolver(
+        manager,
+        store,
+        orchestrator,
+        command_environment="powershell" if host_shell and is_windows() else "unix",
+    )
 
     async def profile_resolver(route: str, arguments: Any) -> PermissionOutcome:
         assert profile_answer is not None
@@ -187,11 +196,18 @@ async def test_the_rules_keep_only_shell_writes_outside_the_workspace_and_temp_d
     a folder outside both.
     *Assert*: Only the write outside both is left for Smart Approve to hold.
     """
-    rules = _rules(tmp_path, workspace=SessionWorkspace(cwd=_ROOTS[0]))
+    rules = _rules(tmp_path, workspace=SessionWorkspace(cwd=_ROOTS[0]), host_shell=True)
 
+    def quote_path(path: Path) -> str:
+        resolved = str(path.resolve())
+        return f'"{resolved}"' if is_windows() else shlex.quote(resolved)
+
+    workspace = quote_path(_ROOTS[0] / "in")
+    temporary = quote_path(Path(tempfile.gettempdir()) / "t")
+    outside = quote_path(_OUTSIDE)
     answer = await rules.decide(
         "file_system.bash",
-        {"command": f"echo a > {_ROOTS[0]}/in; echo b > /tmp/t; echo c > {_OUTSIDE}"},
+        {"command": f"echo a > {workspace}; echo b > {temporary}; echo c > {outside}"},
         profile=None,
     )
 
