@@ -1,0 +1,38 @@
+{
+  "name": "@openagere/agere",
+  "version": "{{VERSION}}",
+  "description": "Agere - a CLI coding assistant",
+  "type": "module",
+  "bin": {
+    "agere": "bin/agere.js"
+  },
+  "preferUnplugged": true,
+  "optionalDependencies": {
+    "@openagere/agere-linux-x64": "npm:@openagere/agere@{{VERSION}}-linux-x64",
+    "@openagere/agere-linux-arm64": "npm:@openagere/agere@{{VERSION}}-linux-arm64",
+    "@openagere/agere-darwin-x64": "npm:@openagere/agere@{{VERSION}}-darwin-x64",
+    "@openagere/agere-darwin-arm64": "npm:@openagere/agere@{{VERSION}}-darwin-arm64",
+    "@openagere/agere-win32-x64": "npm:@openagere/agere@{{VERSION}}-win32-x64",
+    "@openagere/agere-win32-arm64": "npm:@openagere/agere@{{VERSION}}-win32-arm64"
+  },
+  "files": [
+    "bin/agere.js",
+    "bin/platform.js",
+    "bin/postinstall.js",
+    "bin/update.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/openagere/agere.git"
+  },
+  "homepage": "https://github.com/openagere/agere",
+  "license": "Apache-2.0",
+  "scripts": {
+    "postinstall": "node bin/postinstall.js"
+  }
+}

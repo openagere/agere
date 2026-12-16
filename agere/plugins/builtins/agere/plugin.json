@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "agere",
+  "version": "1.0.0",
+  "description": "Skills and capabilities shipped with Agere",
+  "author": {
+    "name": "Agere"
+  },
+  "extensions": {
+    "ai.agere.app": {
+      "schemaVersion": 1,
+      "displayName": "Agere",
+      "toolNamespace": "agere"
+    }
+  }
+}

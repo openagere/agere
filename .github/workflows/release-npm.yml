@@ -1,0 +1,272 @@
+name: Release to npm
+
+# Builds the standalone Agere (agere-tui + a PyInstaller agere-app-server) for
+# every platform and publishes it as the npm package @openagere/agere:
+#   - one platform package per target, published as
+#     @openagere/agere@<version>-<platform> under the dist-tag <platform>;
+#   - the main package @openagere/agere@<version> under `latest`, whose
+#     aliased optionalDependencies install only the matching platform package.
+#
+# Publishing needs the repository secret NPM_TOKEN: an npm automation token
+# allowed to publish under the @openagere scope.
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/release-npm.yml"
+      - "agere-app-server.spec"
+      - "pyinstaller/**"
+      - "scripts/build_npm_package.py"
+      - "scripts/npm/**"
+      - "scripts/ci/**"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to npm (otherwise build and smoke only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: "Build ${{ matrix.platform }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds in manylinux_2_28 (glibc >= 2.28: RHEL 8+, Ubuntu 20.04+).
+          - platform: linux-x64
+            runner: ubuntu-22.04
+            container: quay.io/pypa/manylinux_2_28_x86_64@sha256:65140ef21cef92d0c13d001708afd7d304d7a154f7120d039df99dac708f3ffb
+          - platform: linux-arm64
+            runner: ubuntu-22.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64@sha256:360bf4ec4349372e9bcfb123bf11bcc4f085072bfa4f3b946d98f5a28f9c03b0
+          - platform: darwin-x64
+            runner: macos-15-intel
+          - platform: darwin-arm64
+            runner: macos-15
+          - platform: win32-x64
+            runner: windows-2022
+          - platform: win32-arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container || '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout agere
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          version: "latest"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python
+        if: ${{ !matrix.container }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools (Linux)
+        if: ${{ matrix.container }}
+        run: bash ./scripts/ci/setup-linux-pyinstaller-build.sh
+
+      # The native harness builds with agere's pinned toolchain; rustup picks
+      # agere-tui's own pin from agere-tui/rust-toolchain.toml when building there.
+      - name: Read the pinned Rust toolchain
+        id: rust
+        run: |
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+
+      - name: Version
+        id: version
+        run: |
+          version="$(uv version --short)"
+          if [ "${{ github.event_name }}" = "release" ] && [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "Release tag ${GITHUB_REF_NAME} does not match pyproject version ${version}" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Read pinned TUI release
+        id: tui
+        run: |
+          commit=$(awk '$1 == "commit" {print $2}' scripts/ci/tui.lock | tr -d '\r')
+          version=$(awk '$1 == "version" {print $2}' scripts/ci/tui.lock | tr -d '\r')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout pinned TUI source for missing archives or older glibc
+        if: matrix.platform != 'win32-x64' && matrix.platform != 'darwin-arm64'
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: openagere/agere-tui
+          ref: ${{ steps.tui.outputs.commit }}
+          path: agere-tui
+
+      - name: Build agere-tui
+        run: |
+          exe=""
+          if [ "$RUNNER_OS" = "Windows" ]; then exe=".exe"; fi
+          tui="$PWD/dist/tui/agere-tui$exe"
+          case "${{ matrix.platform }}" in
+            win32-x64|darwin-arm64|linux-x64)
+              bash scripts/ci/download-tui.sh "${{ matrix.platform }}" "$tui" ;;
+          esac
+          # Ubuntu release binaries can require newer glibc than manylinux 2.28.
+          if [[ ! -f "$tui" ]] || { [[ "${{ matrix.platform }}" == linux-x64 ]] && ! "$tui" --version; }; then
+            (cd agere-tui && cargo build --release --locked --bin agere-tui)
+            tui="$PWD/agere-tui/target/release/agere-tui$exe"
+          fi
+          echo "TUI_BIN=$tui" >> "$GITHUB_ENV"
+
+      - name: Build agere-app-server
+        run: bash ./scripts/ci/build-pyinstaller-binaries.sh agere-app-server.spec
+
+      - name: Clear executable stack on bundled libraries
+        if: ${{ matrix.container }}
+        run: bash ./scripts/ci/clear-linux-execstack.sh dist/agere-app-server-dir
+
+      - name: Smoke binaries
+        run: |
+          "$TUI_BIN" --version | tr -d '\r' | grep -Fx "agere ${{ steps.tui.outputs.version }}"
+          server="dist/agere-app-server-dir/agere-app-server"
+          if [ "$RUNNER_OS" = "Windows" ]; then server="$server.exe"; fi
+          "$server" --help
+          # The TUI finds the server next to itself and reads the config schema through it.
+          stage="$RUNNER_TEMP/agere-smoke"
+          mkdir -p "$stage"
+          cp "$TUI_BIN" "$stage/"
+          cp -R dist/agere-app-server-dir "$stage/"
+          AGERE_HOME="$RUNNER_TEMP/agere-home" "$stage/$(basename "$TUI_BIN")" config schema > "$RUNNER_TEMP/schema.json"
+          grep -q '"properties"' "$RUNNER_TEMP/schema.json"
+
+      - name: Test npm update checks
+        if: matrix.platform == 'win32-x64'
+        run: node --test scripts/npm/update.test.mjs
+
+      - name: Pack platform package
+        run: >
+          uv run --no-project python -I scripts/build_npm_package.py platform
+          --version "${{ steps.version.outputs.version }}"
+          --platform "${{ matrix.platform }}"
+          --tui "$TUI_BIN"
+          --app-server-dir dist/agere-app-server-dir
+          --out dist/npm
+
+      - name: Upload platform package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: npm-${{ matrix.platform }}
+          path: dist/npm/*.tgz
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm
+    needs: build
+    if: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+    runs-on: ubuntu-latest
+    environment: npm
+    steps:
+      - name: Checkout agere
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Download platform packages
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: npm-*
+          merge-multiple: true
+          path: dist/npm
+
+      - name: Pack main package
+        run: |
+          version="$(uv version --short)"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          uv run --no-project python -I scripts/build_npm_package.py main --version "$version" --out dist/npm
+          ls -la dist/npm
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64; do
+            test -s "dist/npm/openagere-agere-${version}-${platform}.tgz"
+          done
+
+      # Platform packages first, each under its own dist-tag so `latest` keeps
+      # pointing at the main package; a rerun skips versions already published.
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          publish() {
+            local tarball="$1" tag="$2" spec="$3"
+            if npm view "$spec" version >/dev/null 2>&1; then
+              echo "$spec is already published"
+              return
+            fi
+            npm publish "$tarball" --access public --tag "$tag"
+          }
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64; do
+            publish "dist/npm/openagere-agere-${VERSION}-${platform}.tgz" "$platform" "@openagere/agere@${VERSION}-${platform}"
+          done
+          publish "dist/npm/openagere-agere-${VERSION}.tgz" latest "@openagere/agere@${VERSION}"
+
+  verify:
+    name: "Verify npm install: ${{ matrix.runner }}"
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout agere
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+
+      - name: Install and run agere
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)"
+          for attempt in 1 2 3 4 5; do
+            npm install -g "@openagere/agere@${version}" && break
+            if [ "$attempt" = 5 ]; then exit 1; fi
+            sleep 30
+          done
+          agere --version | tr -d '\r' | grep -Fx "agere $version"
+          AGERE_HOME="$RUNNER_TEMP/agere-home" agere config schema > "$RUNNER_TEMP/schema.json"
+          grep -q '"properties"' "$RUNNER_TEMP/schema.json"
+          test -d "$RUNNER_TEMP/agere-home"
+          tui_version=$(awk '$1 == "version" {print $2}' scripts/ci/tui.lock | tr -d '\r')
+          agere --tui-version | tr -d '\r' | grep -Fx "agere $tui_version"

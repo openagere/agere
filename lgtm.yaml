@@ -1,0 +1,9 @@
+version: 2
+# Agere Code owns the agere/ tree for notification only: no review gates it. Its
+# CODEOWNERS file stays owned and gated by the CLI team so it can be edited
+# (and ownership restored) later.
+defaults:
+  owners: '@mistralai/engineering-agere-code'
+  blocking: false
+rules:
+  - '.github/CODEOWNERS': {owners: '@mistralai/engineering-agere-code-local', blocking: true}

@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+_SESSION_START_MODULES = (
+    "agere.app_server.stdio",
+    "agere.app_server._mcp_auth",
+    "agere.app_server.mcp_catalog",
+    "agere.app_server._unified_harness_backend_adapter",
+    "agere.core.tools.mcp.registry",
+    "agere_local_harness.agere",
+)
+
+
+@pytest.mark.timeout(60)
+def test_session_start_modules_do_not_import_the_mcp_sdk() -> None:
+    imports = "; ".join(f"import {module}" for module in _SESSION_START_MODULES)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys; {imports}; "
+            "assert 'mcp' not in sys.modules, 'MCP SDK imported at startup'",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, (
+        f"{result.stderr}\nIf harness sources changed, run `uv sync` to restage them."
+    )
+
+
+@pytest.mark.timeout(60)
+def test_session_start_modules_do_not_import_the_session_api() -> None:
+    imports = "; ".join(f"import {module}" for module in _SESSION_START_MODULES)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys; {imports}; "
+            "loaded = sorted(m for m in sys.modules if 'session_api' in m); "
+            "assert not loaded, f'Session API modules imported at startup: {loaded}'",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, (
+        f"{result.stderr}\nIf harness sources changed, run `uv sync` to restage them."
+    )
+
+
+@pytest.mark.timeout(60)
+def test_real_initialize_and_interval_first_use_do_not_import_croniter(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "agere"
+    home.mkdir(mode=0o700)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import asyncio
+import json
+import sys
+from agere.app_server.stdio import serve_stdio
+
+class Reader:
+    def __init__(self):
+        self.lines = [json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "test", "version": "1"}, "capabilities": {}}}).encode() + b"\\n", b""]
+    def readline(self):
+        return self.lines.pop(0)
+
+class Writer:
+    def write(self, data):
+        assert "result" in json.loads(data)
+        assert "croniter" not in sys.modules
+    def flush(self):
+        pass
+
+asyncio.run(serve_stdio(reader=Reader(), writer=Writer()))
+from agere.app_server._loop_schedule import ScheduledLoopSchedule
+from agere.app_server._unified_scheduled_loops import UnifiedScheduledLoops
+from pathlib import Path
+async def first_use():
+    loops = UnifiedScheduledLoops(Path("unused.json"), persistent=lambda: False)
+    interval = await loops.create_schedule(ScheduledLoopSchedule(interval_seconds=30, cron=None), "fixture interval")
+    assert interval.interval_seconds == 30
+    assert "croniter" not in sys.modules
+    cron = await loops.create_schedule(ScheduledLoopSchedule(interval_seconds=None, cron="0 9 * * *"), "fixture calendar")
+    assert cron.cron == "0 9 * * *"
+    assert "croniter" in sys.modules
+asyncio.run(first_use())
+""",
+        ],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "HOME": str(tmp_path),
+            "AGERE_HOME": str(home),
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+            "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+            "AGERE_TEST_DISABLE_KEYRING": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr

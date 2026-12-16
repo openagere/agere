@@ -1,0 +1,23 @@
+from __future__ import annotations
+
+import sys
+
+if sys.argv[1:2] == ["--internal-posix-pty-helper"]:
+    from agere_local_harness.agere._processes._posix_helper import (
+        main as _pty_helper_main,
+    )
+
+    raise SystemExit(_pty_helper_main(sys.argv[2:]))
+
+if sys.argv[1:2] == ["--internal-background-worker"]:
+    from agere.app_server._background_worker_process import (
+        main as _background_worker_main,
+    )
+
+    _background_worker_main(sys.argv[1:])
+    raise SystemExit(0)
+
+from agere.app_server.stdio import main
+
+if __name__ == "__main__":
+    main()

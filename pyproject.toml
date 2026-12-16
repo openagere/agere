@@ -1,0 +1,311 @@
+[project]
+name = "agere"
+version = "0.0.1"
+description = "CLI coding agent with external agere-tui host"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Agere" }]
+keywords = [
+    "ai",
+    "cli",
+    "coding-assistant",
+    "agere",
+    "llm",
+    "developer-tools",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "agent-client-protocol==1.0.0",
+    "annotated-types==0.7.0",
+    "anyio==4.15.1",
+    "attrs==26.1.0",
+    "authlib==1.9.1",
+    "beautifulsoup4==4.14.3",
+    "brotli==1.2.1 ; platform_python_implementation == 'CPython'",
+    "brotlicffi==1.2.1.0 ; platform_python_implementation != 'CPython'",
+    "cachetools==7.0.6",
+    "certifi==2026.10.19",
+    "cffi==2.1.1",
+    "charset-normalizer==3.4.7",
+    "click==8.3.3 ; sys_platform != 'emscripten'",
+    "colorama==0.4.6 ; sys_platform == 'win32'",
+    "croniter==6.2.4",
+    "cryptography==51.0.0",
+    "eval-type-backport==0.3.1",
+    "filelock==4.2.1",
+    "gitdb==4.0.12",
+    "gitpython==3.2.1",
+    "giturlparse==0.15.0",
+    "google-auth==2.62.0",
+    "googleapis-common-protos==1.74.0",
+    "h11==0.16.0",
+    "httpcore==1.0.9",
+    "httpcore2==2.16.0 ; sys_platform != 'emscripten'",
+    "httpx==0.28.1",
+    "httpx2==2.16.0",
+    "httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'",
+    "humanize==4.16.0",
+    "idna==3.18",
+    "jaraco-classes==3.4.0",
+    "jaraco-context==6.1.2",
+    "jaraco-functools==4.4.0",
+    "jeepney==0.9.0 ; sys_platform == 'linux'",
+    "joserfc==1.7.7",
+    "jsonpatch==1.48",
+    "jsonpath-python==1.1.5",
+    "jsonpointer==3.12",
+    "jsonschema==4.26.0",
+    "jsonschema-specifications==2025.9.1",
+    "keyring==25.7.0",
+    "markdownify==1.2.3",
+    "mcp==2.3.0",
+    "mcp-types==2.3.0",
+    "more-itertools==11.0.2",
+    "opentelemetry-api==1.45.1",
+    "opentelemetry-exporter-http-transport==0.66b1",
+    "opentelemetry-exporter-otlp-common==0.66b1",
+    "opentelemetry-exporter-otlp-proto-common==1.45.1",
+    "opentelemetry-exporter-otlp-proto-http==1.45.1",
+    "opentelemetry-proto==1.45.1",
+    "opentelemetry-sdk==1.45.1",
+    "opentelemetry-semantic-conventions==0.66b1",
+    "packaging==26.3",
+    "pexpect==4.9.0",
+    "protobuf==6.33.6",
+    "ptyprocess==0.7.0",
+    "pyasn1==0.6.5",
+    "pyasn1-modules==0.4.2",
+    "pycparser==3.0 ; implementation_name != 'PyPy'",
+    "pydantic==2.14.3",
+    "pydantic-core==2.50.4",
+    "pydantic-settings==2.14.2",
+    "pyjwt==2.15.1",
+    "python-dateutil==2.9.0.post0",
+    "python-dotenv==1.2.2",
+    "python-multipart==0.0.32",
+    "pywin32==312 ; sys_platform == 'win32'",
+    "pywin32-ctypes==0.2.3 ; sys_platform == 'win32'",
+    "pywinpty==3.1.2 ; sys_platform == 'win32'",
+    "pyyaml==6.0.3",
+    "referencing==0.37.0",
+    "requests==2.34.2",
+    "rfc8785==0.1.4",
+    "rpds-py==2026.9.1",
+    "secretstorage==3.5.0 ; sys_platform == 'linux'",
+    "setproctitle==1.3.8",
+    "six==1.17.0",
+    "smmap==5.0.3",
+    "socksio==1.0.0",
+    "soupsieve==4.0",
+    "sse-starlette==3.4.1",
+    "starlette==1.3.1",
+    "structlog==26.1.0",
+    "tenacity==9.2.1",
+    "tomlkit==0.15.2",
+    "tree-sitter==0.26.0",
+    "tree-sitter-bash==0.25.1",
+    "truststore==0.10.4",
+    "typing-extensions==4.16.0",
+    "typing-inspection==0.4.5",
+    "urllib3==2.8.0",
+    "uuid-utils==1.2.0",
+    "uvicorn==0.46.0 ; sys_platform != 'emscripten'",
+    "watchfiles==1.3.0",
+    "websockets==16.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/openagere/agere"
+Repository = "https://github.com/openagere/agere"
+Issues = "https://github.com/openagere/agere/issues"
+Documentation = "https://github.com/openagere/agere#readme"
+
+[build-system]
+requires = ["maturin==1.14.1"]
+build-backend = "maturin_backend"
+backend-path = ["build_backend"]
+
+[tool.maturin]
+manifest-path = ".native-build/harness-core/Cargo.toml"
+module-name = "agere_local_harness._native"
+python-source = "."
+python-packages = ["agere", "agere_local_harness"]
+include = [
+    # The runtime is staged during the build and ignored by Git. Include it
+    # explicitly so Maturin does not filter its Python sources out.
+    { path = "agere_local_harness/*", format = "wheel" },
+    { path = "agere_local_harness/**/*", format = "wheel" },
+]
+exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
+]
+features = ["extension-module"]
+
+[project.scripts]
+agere = "agere.cli.launcher:main"
+agere-acp = "agere.acp.entrypoint:main"
+agere-app-server = "agere.app_server.stdio:main"
+
+[tool.uv]
+constraint-dependencies = [
+  "filelock>=4.2.1",
+  "setuptools>=84.1.0",
+  "virtualenv>=21.14.13",
+]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "build_backend/**/*.py" },
+    { file = "harness/core/Cargo.toml" },
+    { file = "harness/core/Cargo.lock" },
+    { file = "harness/core/src/**/*.rs" },
+    { file = "harness/runtimes/python/python/agere_local_harness/**/*" },
+    # Selects which editable build the backend produces; see build_backend.
+    { env = "AGERE_EXTERNAL_HARNESS" },
+]
+package = true
+required-version = ">=0.8.0"
+
+[tool.uv.build-backend]
+# Read only by the builds the backend hands to uv_build: the sdist (the backend
+# appends the Harness sources) and an editable install with AGERE_EXTERNAL_HARNESS=1.
+# Wheels go through Maturin and ignore this table.
+module-name = "agere"
+module-root = ""
+source-include = ["build_backend/**", "LICENSE", "rust-toolchain.toml", "scripts/ci/agere-musl-turn-smoke.py"]
+source-exclude = ["agere/_bin"]
+
+[dependency-groups]
+dev = [
+    "cryptography>=48.0.0",
+    "maturin==1.14.1",
+    "pre-commit-uv>=4.3.0",
+    "pre-commit>=4.2.0",
+    "pyinstrument>=5.1.2",
+    "pyright>=1.1.403",
+    "pytest>=9.0.3",
+    "pytest-asyncio>=1.2.0",
+    "pytest-timeout>=2.4.0",
+    "pytest-xdist>=3.8.0",
+    "pyte>=0.8.2",
+    # respx models its routes on HTTPX; Agere's clients are HTTPX2 (see
+    # tests/stubs/respx_httpx2.py).
+    "httpx>=0.28.1,<1",
+    "respx>=0.22.0",
+    "rich>=14.0.0",
+    "ruff>=0.15.18",
+    "tomli-w>=1.2.0",
+    "twine>=5.0.0",
+    "typos>=1.34.0",
+    "vulture>=2.14",
+]
+
+build = [
+    "altgraph==0.17.5",
+    "macholib==1.16.4 ; sys_platform == 'darwin'",
+    "packaging==26.3",
+    "pefile==2024.8.26 ; sys_platform == 'win32'",
+    "pyinstaller==6.20.0",
+    "pyinstaller-hooks-contrib==2026.4",
+    "pywin32-ctypes==0.2.3 ; sys_platform == 'win32'",
+    "setuptools==84.2.1",
+]
+
+[tool.pyright]
+pythonVersion = "3.12"
+# Pydantic 2.14 types TypeAdapter and FieldInfo.annotation with PEP 747
+# TypeForm, which pyright accepts only behind this flag.
+enableExperimentalFeatures = true
+reportMissingTypeStubs = false
+reportPrivateImportUsage = false
+
+include = ["build_backend/**/*.py", "agere/**/*.py", "tests/**/*.py"]
+venvPath = "."
+venv = ".venv"
+
+[tool.ruff]
+include = ["build_backend/**/*.py", "agere/**/*.py", "tests/**/*.py"]
+line-length = 88
+target-version = "py312"
+preview = true
+
+[tool.ruff.format]
+skip-magic-trailing-comma = true
+
+[tool.ruff.lint]
+select = [
+    "F",
+    "I",
+    "D2",
+    "UP",
+    "TID",
+    "ANN",
+    "PLR",
+    "B0",
+    "B905",
+    "RUF022",
+    "RUF010",
+    "RUF012",
+    "RUF019",
+    "RUF100",
+    "TC004",
+]
+ignore = ["D203", "D205", "D213", "ANN401", "PLR6301", "UP052"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ANN", "PLR"]
+
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.isort]
+known-first-party = ["agere", "agere_local_harness"]
+force-sort-within-sections = true
+split-on-trailing-comma = false
+combine-as-imports = true
+force-wrap-aliases = false
+order-by-type = true
+required-imports = ["from __future__ import annotations"]
+
+[tool.ruff.lint.pylint]
+max-public-methods = 26
+max-positional-args = 10
+max-statements = 50
+max-branches = 15
+max-locals = 15
+max-args = 10
+max-returns = 6
+max-nested-blocks = 5
+
+[tool.vulture]
+ignore_decorators = ["@*"]
+
+[tool.pytest.ini_options]
+addopts = "-p pytest_agere -vvvv -q -n auto --dist=loadgroup --durations=10 --import-mode=importlib --maxschedchunk=1"
+timeout = 10
+markers = [
+    "unified_supported: backend contract behavior implemented by the Unified Harness",
+    "unified_default: e2e test spawning the unflagged unified-default binary",
+    "both_paths: backend contract test run with the Session API switch off and on",
+    "one_path: backend contract test run with the Session API switch on only",
+    "target_tail_reads: needs a harness that reopens a Session with only its newest history loaded",
+    "online_setup: e2e test that reaches the network to build or install, then goes offline itself",
+]
+filterwarnings = [
+    # (e2e) streaming mock server is started in a thread; and the cli is spawn in a fork
+    "ignore:This process \\(pid=.*\\) is multi-threaded, use of forkpty\\(\\) may lead to deadlocks in the child\\.:DeprecationWarning",
+]

@@ -1,0 +1,63 @@
+---
+# client-e2e is a standalone harness; generated golden artifacts are not linted.
+# vendor/ holds third-party sources kept byte-identical to upstream, except the patches a AGERE.md lists.
+exclude: ^(agere/)?(client-e2e/(?!.*\.py$)|agere/cli-rust/vendor/)
+repos:
+  - repo: https://github.com/mpalmer/action-validator
+    rev: 7fa61514fb806fc9afd664b909e83584aca84f78 # v0.7.0
+    hooks:
+      - id: action-validator
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: cef0300fd0fc4d2a87a85fa2093c6b283ea36f4b # v5.0.0
+    hooks:
+      - id: check-toml
+      - id: check-yaml
+      - id: end-of-file-fixer
+        exclude: |
+          (?x)^(
+            client-e2e/goldens/.*\.svg$
+          )
+      - id: trailing-whitespace
+        exclude: |
+          (?x)^(
+            client-e2e/goldens/.*\.svg$
+          )
+
+  - repo: https://github.com/fsouza/mirrors-pyright
+    rev: 35d1c990dba50abf6fabe1becfa0c289042b2073 # v1.1.407
+    hooks:
+      - id: pyright
+        # The synced harness/ is type-checked in dashboard CI against its own project.
+        exclude: ^((agere/)?client-e2e/|harness/).*\.py$
+        # One process, not one per CPU: each loads the whole import graph
+        # (~2 GB), and a CI pod sees its node's CPUs, not its own limit.
+        require_serial: true
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 5e2fb545eba1ea9dc051f6f962d52fe8f76a9794 # v0.15.13
+    hooks:
+      - id: ruff-check
+        args: [--fix, --unsafe-fixes]
+      - id: ruff-format
+        args: [--check]
+
+  - repo: https://github.com/crate-ci/typos
+    rev: 392b78fe18a52790c53f42456e46124f77346842 # v1.34.0
+    hooks:
+      - id: typos
+        args: [--write-changes]
+        exclude: |
+          (?x)^(
+            client-e2e/goldens/.*\.svg$
+          )
+
+  - repo: local
+    hooks:
+      # Dashboard only: Buildkite runs this check in its own step, and the public repo lacks the script.
+      - id: agere-changelog-fragment-content-policy
+        name: agere changelog fragment content policy
+        language: system
+        entry: sh -c '[ -z "$BUILDKITE" ] || exit 0; if [ -f agere/Makefile ]; then s=.github/scripts; else s=../.github/scripts; fi; [ -f "$s/validate_agere_release_terms.py" ] || exit 0; uv run --frozen --project "$s" python "$s/validate_agere_release_terms.py" --source-sha ""'
+        pass_filenames: false
+        files: ^(agere/)?changelog\.d/.*\.toml$

@@ -1,0 +1,45 @@
+from __future__ import annotations
+
+from agere.core.git.worktree.progress import (
+    WorktreeCreationPhase,
+    WorktreeCreationProgress,
+    WorktreeProgressCallback,
+)
+from agere.core.git.worktree.repository import (
+    SNAPSHOT_REF_PREFIX,
+    BrokenCheckoutError,
+    LinkedWorktree,
+    ManagedWorktree,
+    PendingSessionHold,
+    PreparedWorktree,
+    RefreshedBase,
+    RetainedRepositoryMapping,
+    WorktreeCleanupState,
+    WorktreeError,
+    WorktreeRelease,
+    WorktreeReleaseOutcome,
+    WorktreeRepository,
+    access_roots_at,
+    parse_gitdir_pointer,
+)
+
+__all__ = [
+    "SNAPSHOT_REF_PREFIX",
+    "BrokenCheckoutError",
+    "LinkedWorktree",
+    "ManagedWorktree",
+    "PendingSessionHold",
+    "PreparedWorktree",
+    "RefreshedBase",
+    "RetainedRepositoryMapping",
+    "WorktreeCleanupState",
+    "WorktreeCreationPhase",
+    "WorktreeCreationProgress",
+    "WorktreeError",
+    "WorktreeProgressCallback",
+    "WorktreeRelease",
+    "WorktreeReleaseOutcome",
+    "WorktreeRepository",
+    "access_roots_at",
+    "parse_gitdir_pointer",
+]

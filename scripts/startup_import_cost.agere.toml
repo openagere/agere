@@ -1,0 +1,19 @@
+strace_code = "import agere.app_server.stdio"
+slowest_count = 15
+
+# Budgets set from baseline run (observed module count + ~10% headroom).
+
+[[commands]]
+label = "import agere"
+code = "import agere"
+budget = 68
+
+[[commands]]
+label = "from agere.acp.entrypoint import main"
+code = "from agere.acp.entrypoint import main"
+budget = 620
+
+[[commands]]
+label = "import agere.app_server.stdio"
+code = "import agere.app_server.stdio"
+budget = 888
