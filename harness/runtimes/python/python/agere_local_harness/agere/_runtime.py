@@ -7174,6 +7174,12 @@ def build_terminal_notification(
             " it, check whether it is running before you start it again.",
         ),
     }[process.status]
+    if process.status == "completed" and process.exit_code:
+        level = "error"
+        message = (
+            f"Background process {process.process_id} exited with code "
+            f"{process.exit_code}. Check its output for details."
+        )
     exit_code = (
         process.exit_code
         if process.status == "completed"

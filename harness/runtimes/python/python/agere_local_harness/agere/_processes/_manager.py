@@ -22,10 +22,7 @@ from agere_local_harness.agere._processes._backend import (
     TerminalStartError,
     WorkingDirectoryError,
 )
-from agere_local_harness.agere._processes._output import (
-    OutputPage,
-    ProcessOutputStore,
-)
+from agere_local_harness.agere._processes._output import OutputPage, ProcessOutputStore
 
 logger = logging.getLogger("agere.unified_harness.processes")
 
@@ -649,6 +646,9 @@ class SessionProcessManager:
         for entry in entries:
             process_id = entry.request.process_id
             if not self.has_live_process(process_id):
+                # A failed shell's reader may still own a live Windows job.
+                if entry.reader is not None and entry.reader.is_alive():
+                    entry.reader.join(timeout=_TERMINATION_TIMEOUT_SECONDS)
                 continue
             try:
                 self._stop(process_id)
@@ -692,33 +692,51 @@ class SessionProcessManager:
                     ),
                 )
 
+    @staticmethod
+    def _read_until_exit(entry: _ProcessEntry) -> bool:
+        """Collect output and return whether the reader still owns live descendants."""
+        drain_deadline: float | None = None
+        failure_deadline: float | None = None
+        while True:
+            # A Windows build helper can outlive a failed shell indefinitely.
+            # Give its final diagnostics time to arrive, even with a live job.
+            if entry.terminal.pty_backend != "posix" and entry.terminal.poll():
+                if failure_deadline is None:
+                    failure_deadline = time.monotonic() + _READER_DRAIN_TIMEOUT_SECONDS
+                elif (
+                    time.monotonic() >= failure_deadline
+                    and entry.terminal.group_is_alive()
+                ):
+                    return True
+            if entry.terminal.wait_readable(0.1):
+                chunk = entry.terminal.read(64 * 1024)
+                if chunk:
+                    entry.output.append(chunk)
+                    continue
+                if entry.terminal.poll() is not None:
+                    if not entry.terminal.group_is_alive():
+                        break
+                    # Every terminal end is closed, but descendants the
+                    # root left behind still run: the process does too.
+                    time.sleep(0.1)
+                    continue
+            if entry.terminal.poll() is None:
+                continue
+            if entry.terminal.group_is_alive():
+                continue
+            if drain_deadline is None:
+                drain_deadline = time.monotonic() + _READER_DRAIN_TIMEOUT_SECONDS
+            if time.monotonic() >= drain_deadline:
+                entry.output.mark_unavailable()
+                break
+        return False
+
     def _read_process(self, entry: _ProcessEntry, generation: int) -> None:
         status: Literal["completed", "failed"] = "completed"
-        drain_deadline: float | None = None
         try:
-            while True:
-                if entry.terminal.wait_readable(0.1):
-                    chunk = entry.terminal.read(64 * 1024)
-                    if chunk:
-                        entry.output.append(chunk)
-                        continue
-                    if entry.terminal.poll() is not None:
-                        if not entry.terminal.group_is_alive():
-                            break
-                        # Every terminal end is closed, but descendants the
-                        # root left behind still run: the process does too.
-                        time.sleep(0.1)
-                        continue
-                if entry.terminal.poll() is None:
-                    continue
-                if entry.terminal.group_is_alive():
-                    continue
-                if drain_deadline is None:
-                    drain_deadline = time.monotonic() + _READER_DRAIN_TIMEOUT_SECONDS
-                if time.monotonic() >= drain_deadline:
-                    entry.output.mark_unavailable()
-                    break
+            keep_descendants = self._read_until_exit(entry)
         except Exception:
+            keep_descendants = False
             status = "failed"
             try:
                 entry.output.mark_unavailable()
@@ -735,7 +753,27 @@ class SessionProcessManager:
             if not contained:
                 self._finish(entry, "orphaned", reader_generation=generation)
                 return
-        self._finish(entry, status, reader_generation=generation)
+        self._finish(
+            entry,
+            status,
+            reader_generation=generation,
+            keep_descendants=keep_descendants,
+        )
+
+    def _drain_descendants(self, entry: _ProcessEntry) -> None:
+        # Closing the Windows job kills its members. Keep the reader and job
+        # until they exit naturally or this session shuts down.
+        try:
+            while entry.terminal.group_is_alive():
+                with self._lock:
+                    if not self._accepting:
+                        break
+                if entry.terminal.wait_readable(0.5):
+                    entry.terminal.read(64 * 1024)
+        except Exception:
+            logger.warning("background_process.operation_failed")
+        finally:
+            self._close_terminal(entry)
 
     def _terminate(
         self, entry: _ProcessEntry, cause: Literal["failed", "stopped"]
@@ -768,6 +806,7 @@ class SessionProcessManager:
         status: Literal["completed", "failed", "stopped", "orphaned"],
         *,
         reader_generation: int | None = None,
+        keep_descendants: bool = False,
     ) -> ProcessTerminalSnapshot:
         with entry.condition:
             if entry.terminal_snapshot is not None:
@@ -816,6 +855,10 @@ class SessionProcessManager:
         with entry.condition:
             entry.terminal_snapshot = snapshot
             entry.condition.notify_all()
+        if keep_descendants and status == "completed":
+            self._publish_terminal(snapshot)
+            self._drain_descendants(entry)
+            return snapshot
         self._close_terminal(entry)
         self._publish_terminal(snapshot)
         return snapshot

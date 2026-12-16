@@ -119,6 +119,7 @@ def _sleep_command(profile: _ShellProfile) -> str:
 class _ScriptedCompletion:
     def __init__(self) -> None:
         self.next_program: str | None = None
+        self.wait_after_program = False
         self.program_call_id: str | None = None
         self.final_inputs: list[list[dict[str, Any]]] = []
 
@@ -142,6 +143,16 @@ class _ScriptedCompletion:
                     id=self.program_call_id,
                     name="run_typescript",
                     arguments_json=json.dumps({"code": program}),
+                )
+            ]
+            finish_reason = "tool_call"
+        elif self.wait_after_program:
+            self.wait_after_program = False
+            parts = [
+                RustCompletionResultToolCallPart(
+                    id=f"wait-{action.action_id}",
+                    name="wait",
+                    arguments_json=json.dumps({"timeout_ms": 60_000}),
                 )
             ]
             finish_reason = "tool_call"
@@ -421,6 +432,48 @@ async def test_agere_background_process_approval_denial_never_starts_a_process(
     await cast(Any, subscription.events).aclose()
     await backend.shutdown()
     await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_nonzero_exit_wakes_waiting_model_without_user_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shell_profile: _ShellProfile,
+    process_services: ProcessServices,
+) -> None:
+    scripted = _ScriptedCompletion()
+    scripted.wait_after_program = True
+    monkeypatch.setattr(
+        "agere_local_harness.agere._local_actions.execute_completion", scripted
+    )
+    host, storage_root = await _process_host(
+        tmp_path, auto_approve=True, process_services=process_services
+    )
+    backend = (await host.start(_start_params(tmp_path, auto_approve=True))).backend
+    command = (
+        "Start-Sleep -Seconds 1; exit 101"
+        if shell_profile == "powershell"
+        else "sleep 1; exit 101"
+    )
+    try:
+        await _run_turn(
+            backend,
+            scripted,
+            "start and wait",
+            "async function main() { return tools.process.start("
+            "{command: " + json.dumps(command) + "}); }",
+            timeout_seconds=7,
+        )
+        text = _model_input_text(scripted.final_inputs[-1])
+        assert "input_available" in text
+        assert "exited with code 101" in text
+        stored = (
+            UnifiedSessionStore(storage_root, backend.session_id).load().runtime_state
+        )
+        assert len(stored.submitted_process_notifications) == 1
+    finally:
+        await backend.shutdown()
+        await host.shutdown()
 
 
 @pytest.mark.asyncio
