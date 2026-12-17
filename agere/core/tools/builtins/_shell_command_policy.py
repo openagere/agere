@@ -1799,6 +1799,8 @@ def _git_directories(tokens: list[str]) -> tuple[list[str], list[str]] | None:
 
 
 _PROTECTED_SEGMENT = re.compile(r"\.(git|husky)", re.IGNORECASE)
+# A Windows drive: the path is absolute there without a leading "/".
+_WINDOWS_DRIVE = re.compile(r"[A-Za-z]:/")
 
 
 def git_writes_in_plain_directory(directories: list[str]) -> bool:
@@ -1819,10 +1821,13 @@ def git_writes_in_plain_directory(directories: list[str]) -> bool:
         elif directory.startswith("~"):
             return False
         path = posixpath.join(path, directory)
+    # Windows spells a path with backslashes, and its home folder with a drive;
+    # the checks below split on "/" and lead from the root.
+    path = path.replace("\\", "/")
     parts = [part.lower() for part in path.split("/")]
     if ".." in parts:
         return False
-    if path.startswith("/"):
+    if path.startswith("/") or _WINDOWS_DRIVE.match(path):
         folder = _folder_key(path)
         if home == folder or home.startswith(folder + "/"):
             return False
@@ -1834,7 +1839,8 @@ def git_writes_in_plain_directory(directories: list[str]) -> bool:
 
 
 def _folder_key(path: str) -> str:
-    folder = posixpath.normpath("/" + path.lstrip("/")).rstrip("/")
+    # Windows spells a folder with backslashes; compare in one spelling.
+    folder = posixpath.normpath("/" + path.replace("\\", "/").lstrip("/")).rstrip("/")
     return unicodedata.normalize("NFC", folder).casefold()
 
 

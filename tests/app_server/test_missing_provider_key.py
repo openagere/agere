@@ -98,7 +98,6 @@ _GENERIC_PROVIDER = {
     ("provider", "marked"),
     [
         pytest.param(_GENERIC_PROVIDER, True, id="generic"),
-        pytest.param({**_GENERIC_PROVIDER, "backend": "mistral"}, False, id="mistral"),
         pytest.param(
             {**_GENERIC_PROVIDER, "api_style": "vertex-anthropic"}, False, id="vertex"
         ),

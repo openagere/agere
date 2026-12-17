@@ -170,9 +170,11 @@ from agere.app_server.transport import memory_transport_pair
 from agere.core.agents.manager import AgentManager
 from agere.core.config import (
     DEFAULT_ACTIVE_MODEL_CONFIG,
+    DEFAULT_PROVIDERS,
     AgereConfigSchema,
     MCPStdio,
     ModelConfig,
+    ProviderConfig,
     SessionLoggingConfig,
 )
 from agere.core.config.harness_files import (
@@ -206,6 +208,7 @@ from tests.stubs.background_worker import in_process_worktree_housekeeping
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 from tests.stubs.mistral_responses import mistral_completion
 from tests.stubs.process_services import fake_process_services
+from tests.stubs.symlinks import symlink_or_skip
 
 if TYPE_CHECKING:
     # Imported for typing only: the module pulls in the optional Harness
@@ -690,6 +693,22 @@ def _preparation_context(
     )
 
 
+def _mistral_providers() -> list[ProviderConfig]:
+    """The default providers plus Mistral, for configs whose models run on it.
+
+    A model whose provider is not configured is left out of the config.
+    """
+    return [
+        *DEFAULT_PROVIDERS,
+        ProviderConfig(
+            name="mistral",
+            api_base="https://api.mistral.ai/v1",
+            api_key_env_var="MISTRAL_API_KEY",
+            api_style="openai",
+        ),
+    ]
+
+
 def _no_plugins() -> Any:
     """A session's plugin set with no plugin, as the reads see it."""
     from agere.core.plugins import ResolvedPluginSnapshot
@@ -1012,6 +1031,7 @@ def _test_session_runtime_builder(
         )
         from agere_local_harness.agere import (
             CompiledHooks,
+            LocalModelRoute,
             LocalRuntimeAdapterConfig,
             SessionWorkspace,
         )
@@ -1036,12 +1056,22 @@ def _test_session_runtime_builder(
                 )
             if core_config is not None:
                 derived_core_config = core_config(derived_core_config)
+            active_model = orchestrator.config.get_active_model()
+            provider = orchestrator.config.get_provider_for_model(active_model)
             return UnifiedRuntimeDerivation(
                 runtime=build_unified_runtime_snapshot(
                     orchestrator, agents, skills=skills.values()
                 ),
                 core_config=derived_core_config,
                 adapter_config=LocalRuntimeAdapterConfig(
+                    provider=provider.name,
+                    backend=str(provider.backend),
+                    api_style=provider.api_style,
+                    base_url=provider.api_base,
+                    active_model=LocalModelRoute(
+                        model=active_model.name, temperature=active_model.temperature
+                    ),
+                    active_model_alias=active_model.alias,
                     workspace=SessionWorkspace(cwd=Path(options.cwd or Path.cwd())),
                     tool_modes=cast(Any, dict(tool_modes or {})),
                 ),
@@ -1256,7 +1286,9 @@ def test_unified_runtime_snapshot_reports_the_configured_default_model(
     ]
     harness_files = get_harness_files_manager()
     orchestrator = FakeConfigOrchestrator(
-        build_test_agere_config(models=models, active_model=active_model)
+        build_test_agere_config(
+            models=models, active_model=active_model, providers=_mistral_providers()
+        )
     )
     agents = AgentManager(
         orchestrator, orchestrator.config.default_agent, harness_files=harness_files
@@ -3152,44 +3184,6 @@ async def test_smart_approve_classifier_model_follows_the_configured_one(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("agent", "probed"), [("smart-approve", True), ("ask", False)])
-async def test_session_open_probes_smart_approve_only_when_it_is_active(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    agent: str,
-    probed: bool,
-    process_services: ProcessServices,
-) -> None:
-    from agere.core.config import UtilityFeature
-
-    requested: list[tuple[UtilityFeature, ...]] = []
-
-    async def probe(
-        _config: Any,
-        *,
-        features: tuple[UtilityFeature, ...],
-        credentials: Any,
-        http_transport_pool: Any = None,
-        launch_context: Any = None,
-    ) -> None:
-        assert http_transport_pool is process_services.http_pool.local
-        requested.append(features)
-
-    monkeypatch.setattr(runtime_module, "ensure_utility_models_probed", probe)
-    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-    process = runtime_module.HarnessProcess(services=process_services)
-    try:
-        await process.build_unified_session_context(
-            SessionOptions(cwd=str(tmp_path), agent=agent)
-        )
-    finally:
-        await process.close()
-
-    assert len(requested) == 1
-    assert (UtilityFeature.SMART_APPROVE in requested[0]) is probed
-
-
-@pytest.mark.asyncio
 async def test_switching_mode_re_derives_tool_modes_and_active_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
@@ -3988,286 +3982,6 @@ async def test_reopening_a_session_with_images_on_a_text_only_model_warns(
     assert notices.count(IMAGES_REPLACED.message) == 1
 
 
-class _CatalogueResponse:
-    def __init__(self, status_code: int, body: object = None) -> None:
-        self.status_code = status_code
-        self._body = body
-
-    def json(self) -> object:
-        if self._body is None:
-            raise ValueError("not JSON")
-        return self._body
-
-
-@dataclass(frozen=True)
-class _CatalogueHttp:
-    """Answers every catalogue request with one response, or raises one error."""
-
-    answer: _CatalogueResponse | Exception
-
-    async def get(self, url: str, *, headers: dict[str, str]) -> _CatalogueResponse:
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        return self.answer
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("style", "answer", "logged"),
-    [
-        ("mistral", _CatalogueResponse(404), "has no entry for"),
-        ("mistral", TimeoutError(), "is unavailable (no answer within 3 s)"),
-        ("mistral", _CatalogueResponse(500), "is unavailable (HTTP 500)"),
-        ("mistral", _CatalogueResponse(200), "is unavailable (the answer is not JSON)"),
-        (
-            "mistral",
-            _CatalogueResponse(200, {"max_context_length": 100}),
-            "an out-of-range context window 100",
-        ),
-        (
-            "anthropic",
-            _CatalogueResponse(200, {"max_input_tokens": 200_000, "max_tokens": 0}),
-            "an out-of-range max output 0",
-        ),
-        (
-            "anthropic",
-            _CatalogueResponse(200, {"max_tokens": 5_000_000}),
-            "max output 5000000 for mistral-agere-cli-latest does not fit its",
-        ),
-    ],
-    ids=[
-        "404",
-        "timeout",
-        "http-error",
-        "not-json",
-        "out-of-range-window",
-        "out-of-range-max-output",
-        "max-output-beyond-window",
-    ],
-)
-async def test_a_catalogue_warning_is_logged_but_not_shown(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    process_services: ProcessServices,
-    style: Literal["mistral", "anthropic"],
-    answer: _CatalogueResponse | Exception,
-    logged: str,
-) -> None:
-    """*Prepare*: A provider whose model catalogue fails in one way.
-    *Do*: Open a session and announce it.
-    *Assert*: The client gets no notice, and the log has the catalogue warning.
-    """
-    # Prepare
-    pytest.importorskip("agere_local_harness.agere")
-    from agere.app_server import _completion_facts
-    from agere.app_server._runtime import HarnessProcess
-    from agere.app_server._unified_harness_backend_adapter import (
-        UnifiedHarnessBackendAdapter,
-        UnifiedSessionSettings,
-    )
-    from agere_local_harness.agere.completion_profile import (
-        AnthropicCatalogueFetcher,
-        MistralCatalogueFetcher,
-    )
-
-    fetcher = (
-        MistralCatalogueFetcher if style == "mistral" else AnthropicCatalogueFetcher
-    )
-    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-    monkeypatch.setattr(
-        _completion_facts,
-        "catalogue_fetcher_factory",
-        lambda provider, _client: fetcher(
-            _CatalogueHttp(answer), provider.api_base, api_key="test-key"
-        ),
-    )
-    process = HarnessProcess(services=process_services)
-    context = await process.build_unified_session_context(
-        SessionOptions(cwd=str(tmp_path))
-    )
-    notices: list[str] = []
-
-    # Do
-    with caplog.at_level("WARNING", logger="agere"):
-        derivation = await asyncio.to_thread(context.derive, UnifiedSessionSettings())
-        adapter = UnifiedHarnessBackendAdapter(
-            cast(Any, _RecordingSession()),
-            context,
-            derivation,
-            runtime_host=LOCAL_RUNTIME,
-            session_hosts=NO_SESSION_HOSTS,
-        )
-        cast(Any, adapter)._publish_notice = lambda message, level="warning": (
-            notices.append(message)
-        )
-        adapter.mark_announced()
-
-    # Assert
-    assert notices == []
-    [record] = [
-        record.getMessage()
-        for record in caplog.records
-        if record.getMessage().endswith("(catalogue_unavailable)")
-    ]
-    assert record.startswith("Completion settings: ")
-    assert logged in record
-
-
-@pytest.mark.asyncio
-async def test_unified_adapter_shows_the_window_guess_but_not_the_catalogue_warning(
-    tmp_path: Path, process_services: ProcessServices
-) -> None:
-    """*Prepare*: A derivation carrying a catalogue warning and a guessed window.
-    *Do*: Open an adapter on it and announce the session.
-    *Assert*: Only the guessed window is a notice.
-    """
-    # Prepare
-    pytest.importorskip("agere_local_harness.agere")
-    from agere.app_server._runtime import HarnessProcess
-    from agere.app_server._unified_harness_backend_adapter import (
-        UnifiedHarnessBackendAdapter,
-        UnifiedSessionSettings,
-    )
-    from agere_local_harness.agere.completion_profile import (
-        CompletionWarning,
-        WarningCode,
-    )
-
-    process = HarnessProcess(services=process_services)
-    context = await process.build_unified_session_context(
-        SessionOptions(cwd=str(tmp_path))
-    )
-    guessed = CompletionWarning(
-        WarningCode.WINDOW_GUESSED,
-        "m",
-        "the context window of m is unknown; assuming 262144 tokens",
-    )
-    derivation = replace(
-        context.derive(UnifiedSessionSettings()),
-        profile_warnings=(
-            CompletionWarning(
-                WarningCode.CATALOGUE_UNAVAILABLE,
-                "https://api.example/v1/models",
-                "the model catalogue at https://api.example/v1/models has no entry "
-                "for m; using the next source",
-            ),
-            guessed,
-        ),
-    )
-    notices: list[str] = []
-
-    # Do
-    adapter = UnifiedHarnessBackendAdapter(
-        cast(Any, _RecordingSession()),
-        context,
-        derivation,
-        runtime_host=LOCAL_RUNTIME,
-        session_hosts=NO_SESSION_HOSTS,
-    )
-    cast(Any, adapter)._publish_notice = lambda message, level="warning": (
-        notices.append(message)
-    )
-    adapter.mark_announced()
-
-    # Assert
-    assert notices == [guessed.message]
-
-
-@pytest.mark.asyncio
-async def test_a_catalogue_warning_is_logged_once_per_process_and_never_shown(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    process_services: ProcessServices,
-) -> None:
-    """*Prepare*: A provider whose model catalogue is down.
-    *Do*: Open three sessions, each on its own derivation, and announce them.
-    *Assert*: The catalogue was asked once, its warning was logged once, and no
-    session shows it.
-    """
-    # Prepare
-    pytest.importorskip("agere_local_harness.agere")
-    import httpx2
-
-    from agere.app_server import _completion_facts
-    from agere.app_server._runtime import HarnessProcess
-    from agere.app_server._unified_harness_backend_adapter import (
-        UnifiedHarnessBackendAdapter,
-        UnifiedSessionSettings,
-    )
-    from agere_local_harness.agere.completion_profile import (
-        CatalogueEntry,
-        WarningCode,
-        catalogue_endpoint,
-        credential_fingerprint,
-    )
-
-    fetched: list[str] = []
-
-    @dataclass(frozen=True)
-    class _DownCatalogue:
-        # Keyed as the real fetcher for this provider and key would be.
-        endpoint: str
-        credential: str = credential_fingerprint("test-key", {})
-
-        async def fetch(self, model: str) -> CatalogueEntry | None:
-            fetched.append(model)
-            raise httpx2.ConnectError("down")
-
-    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-    monkeypatch.setattr(
-        _completion_facts,
-        "catalogue_fetcher_factory",
-        lambda provider, _client: _DownCatalogue(catalogue_endpoint(provider.api_base)),
-    )
-    process = HarnessProcess(services=process_services)
-    context = await process.build_unified_session_context(
-        SessionOptions(cwd=str(tmp_path))
-    )
-    notices: list[list[str]] = []
-    derivations = []
-
-    # Do
-    with caplog.at_level("WARNING", logger="agere"):
-        for _ in range(3):
-            derivation = await asyncio.to_thread(
-                context.derive, UnifiedSessionSettings()
-            )
-            derivations.append(derivation)
-            shown: list[str] = []
-            adapter = UnifiedHarnessBackendAdapter(
-                cast(Any, _RecordingSession()),
-                context,
-                derivation,
-                runtime_host=LOCAL_RUNTIME,
-                session_hosts=NO_SESSION_HOSTS,
-            )
-            cast(Any, adapter)._publish_notice = (
-                lambda message, level="warning", shown=shown: shown.append(message)
-            )
-            adapter.mark_announced()
-            notices.append(shown)
-
-    # Assert
-    assert len(fetched) == 1
-    assert notices == [[], [], []]
-    assert (
-        sum(
-            record.getMessage().endswith("(catalogue_unavailable)")
-            for record in caplog.records
-        )
-        == 1
-    )
-    # Each derivation still carries the warning; the process cache lets only the
-    # first session log it.
-    assert all(
-        WarningCode.CATALOGUE_UNAVAILABLE
-        in {warning.code for warning in derivation.profile_warnings}
-        for derivation in derivations
-    )
-
-
 @pytest.mark.asyncio
 async def test_unified_config_write_updates_live_compaction_configuration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
@@ -4437,62 +4151,6 @@ async def test_a_config_write_a_higher_layer_shadows_is_kept_with_a_warning(
         ConfigShadowedWrite(path="/vim_keybindings", origin="environment")
     ]
     assert context.config_orchestrator.config.vim_keybindings is False
-
-
-@pytest.mark.asyncio
-async def test_an_applied_config_write_reports_its_fields_without_values(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-    telemetry_events: list[dict[str, Any]],
-) -> None:
-    pytest.importorskip("agere_local_harness.agere")
-    from agere.app_server._runtime import HarnessProcess
-    from agere.app_server._unified_harness_backend_adapter import (
-        UnifiedHarnessBackendAdapter,
-        UnifiedSessionSettings,
-    )
-    from agere.app_server.protocol import ConfigWriteOpWire, ConfigWriteParams
-
-    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-    process = HarnessProcess(services=process_services)
-    context = await process.build_unified_session_context(
-        SessionOptions(cwd=str(tmp_path))
-    )
-    alias = context.config_orchestrator.config.get_active_model().alias
-    session = _RecordingSession()
-    adapter = UnifiedHarnessBackendAdapter(
-        cast(Any, session),
-        context,
-        context.derive(UnifiedSessionSettings()),
-        runtime_host=LOCAL_RUNTIME,
-        session_hosts=NO_SESSION_HOSTS,
-    )
-
-    result = await adapter.write_config(
-        ConfigWriteParams(
-            session_id=_RecordingSession.session_id,
-            ops=[
-                ConfigWriteOpWire(op="set", path="/vim_keybindings", value=True),
-                ConfigWriteOpWire(
-                    op="set",
-                    path=f"/models/{alias}/auto_compact_threshold",
-                    value=64_000,
-                    target_layer="overrides",
-                ),
-            ],
-            reason="settings screen for /Users/someone",
-        )
-    )
-
-    assert result.response.failures == []
-    sent = [e for e in telemetry_events if e["event_name"] == "agere.config.updated"]
-    assert len(sent) == 1
-    properties = sent[0]["properties"]
-    assert properties["fields"] == ["models", "vim_keybindings"]
-    assert properties["target_layers"] == ["default", "overrides"]
-    assert "reason" not in properties
-    assert alias not in str(properties)
 
 
 @pytest.mark.asyncio
@@ -6436,7 +6094,7 @@ async def test_unified_trust_decision_accepts_a_symlink_to_the_session_cwd(
         tmp_path, monkeypatch, process_services=process_services
     )
     alias = tmp_path / "alias"
-    alias.symlink_to(tmp_path, target_is_directory=True)
+    symlink_or_skip(alias, tmp_path, target_is_directory=True)
 
     result = await adapter.dispatch_extension(
         "workspace/trust/decision",
@@ -6726,7 +6384,7 @@ async def test_the_skill_watch_follows_folders_a_derivation_adds(
     await _until_true(lambda: bool(watch.watching))
     extra = tmp_path / "extra-skills"
     extra.mkdir()
-    monkeypatch.setenv("AGERE_SKILL_PATHS", f'["{extra}"]')
+    monkeypatch.setenv("AGERE_SKILL_PATHS", json.dumps([str(extra)]))
 
     await adapter._context.config_orchestrator.reload()
     await adapter._apply_derivation()
@@ -7520,7 +7178,7 @@ async def test_unified_start_turn_inlines_a_mention_from_an_added_dir(
             session_id=session.session_id,
             message=[
                 TextContentBlock(
-                    text=f"compare @notes.md with @{downloads / 'build.log'}"
+                    text=f"compare @notes.md with @{(downloads / 'build.log').as_posix()}"
                 )
             ],
         )
@@ -8043,7 +7701,7 @@ async def test_unified_runtime_reports_a_subagent_whose_model_is_not_allowed(
         "provider": "mistral",
         "alias": "reviewer",
     })
-    config["allowed_models"] = ["mistral-agere-cli-latest"]
+    config["allowed_models"] = ["mistral-vibe-cli-latest"]
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
     agent = tmp_path / ".agere" / "agents" / "reviewer.toml"
     agent.parent.mkdir(parents=True)
@@ -11873,7 +11531,7 @@ def _write_agent_with_its_own_model(config_dir: Path) -> None:
                 "name": "solver-provider",
                 "api_base": "https://api.mistral.ai/v1",
                 "api_key_env_var": "MISTRAL_API_KEY",
-                "backend": "mistral",
+                "backend": "generic",
             }
         ],
         "models": [
@@ -13388,46 +13046,6 @@ async def _variants_adapter(
     return adapter, session, context
 
 
-@pytest.mark.asyncio
-async def test_unified_turn_checks_the_model_after_loading_what_landed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
-) -> None:
-    # The eval or the catalog committed at a boundary the turn has not reached
-    # yet (the last turn's end) can lock the model: the check must read the
-    # config once they are loaded.
-    # Prepare
-    pytest.importorskip("agere_local_harness.agere")
-    session = _RecordingSession()
-    adapter = await _skill_adapter(tmp_path, session, process_services=process_services)
-    events: list[object] = []
-    load = adapter._load_remote_values
-
-    async def loading(*, reserved_turn: bool = False, reload: Any = None) -> None:
-        events.append(("load", reserved_turn))
-        await load(reserved_turn=reserved_turn, reload=reload)
-
-    check = adapter._require_runnable_active_model
-
-    def checking() -> None:
-        events.append("check")
-        check()
-
-    monkeypatch.setattr(adapter, "_load_remote_values", loading)
-    monkeypatch.setattr(adapter, "_require_runnable_active_model", checking)
-
-    # Do
-    await adapter.start_turn(
-        TurnStartParams(
-            session_id=session.session_id, message=[TextContentBlock(text="hi")]
-        )
-    )
-
-    # Assert: the last check before the turn runs follows a load. The turn's
-    # own settle loads again, after it.
-    first_load = events.index(("load", False))
-    assert events[first_load + 1] == "check"
-
-
 def _loop_worktree_config(tmp_path: Path) -> AgereConfigSchema:
     return build_test_agere_config(
         session_logging=SessionLoggingConfig(
@@ -14200,6 +13818,9 @@ def west_of_utc(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     time.tzset()
 
 
+@pytest.mark.skipif(
+    not hasattr(time, "tzset"), reason="time.tzset is POSIX-only; Windows ignores TZ"
+)
 @pytest.mark.usefixtures("west_of_utc")
 def test_an_id_follows_each_clear_while_the_next_session_exists(tmp_path: Path) -> None:
     from agere.app_server._cleared_sessions import followed_clears

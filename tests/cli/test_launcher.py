@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 
 import pytest
@@ -203,7 +204,7 @@ def test_missing_bundle_and_path_exits(
     assert "openagere/agere-tui" in msg
 
 
-def test_windows_uses_subprocess_and_forwards_returncode(
+def test_windows_leaves_ctrl_c_to_the_tui_and_forwards_returncode(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     bundled = tmp_path / "_bin" / "agere-tui.exe"
@@ -218,10 +219,15 @@ def test_windows_uses_subprocess_and_forwards_returncode(
     monkeypatch.setattr("sys.platform", "win32")
     _forbid_execvpe(monkeypatch)
 
+    previous = signal.getsignal(signal.SIGINT)
     recorded: list[list[str]] = []
 
     def _fake_run(argv: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
         recorded.append(argv)
+        handler = signal.getsignal(signal.SIGINT)
+        assert callable(handler)
+        handler(signal.SIGINT, None)
+        handler(signal.SIGINT, None)
         return subprocess.CompletedProcess(argv, returncode=7)
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
@@ -229,6 +235,7 @@ def test_windows_uses_subprocess_and_forwards_returncode(
     with pytest.raises(SystemExit) as excinfo:
         launcher.exec_rust_cli(["--version"])
 
+    assert signal.getsignal(signal.SIGINT) == previous
     assert excinfo.value.code == 7
     assert recorded == [[str(bundled), "--version"]]
 

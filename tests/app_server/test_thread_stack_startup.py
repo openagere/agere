@@ -191,9 +191,6 @@ def test_console_policy_uses_launch_environment_once_before_dotenv(
     monkeypatch.setattr(
         "agere.observability.logging.init_file_logging", lambda *_: None
     )
-    monkeypatch.setattr(
-        "agere.observability.sentry.claim_cli_crash_report_dsn", lambda: None
-    )
     monkeypatch.setattr(stdio, "_set_process_title", lambda: None)
     monkeypatch.setattr(stdio, "_neutralize_stdout", lambda: None)
     monkeypatch.setattr(stdio, "ThreadPoolExecutor", executor)

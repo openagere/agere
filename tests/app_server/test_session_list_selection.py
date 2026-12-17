@@ -27,6 +27,7 @@ from agere.app_server.protocol import (
     ProtocolErrorCode,
     SessionListParams,
 )
+from tests.stubs.symlinks import symlink_or_skip
 
 LOCAL = PublicSessionProject(kind="local", id="local-1")
 CLOUD = PublicSessionProject(kind="cloud", id="cloud-1")
@@ -187,7 +188,7 @@ def test_using_folders_keeps_the_sessions_in_or_under_them_as_resolved(
     (worktree / "sub").mkdir(parents=True)
     (tmp_path / "worktree-sibling").mkdir()
     alias = tmp_path / "alias"
-    alias.symlink_to(worktree)
+    symlink_or_skip(alias, worktree)
     sessions = [
         _session("at-the-root").model_copy(update={"cwd": str(worktree)}),
         _session("in-a-subfolder").model_copy(update={"cwd": str(worktree / "sub")}),
@@ -209,7 +210,7 @@ def test_using_folders_compares_a_folder_it_cannot_resolve_as_written(
     worktree = tmp_path.resolve() / "worktree"
     worktree.mkdir()
     loop = worktree / "loop"
-    loop.symlink_to(loop)
+    symlink_or_skip(loop, loop)
     locked = worktree / "locked"
     (locked / "inner").mkdir(parents=True)
     resolve = Path.resolve

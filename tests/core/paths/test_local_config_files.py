@@ -128,13 +128,26 @@ class TestLocalConfigDirsOr:
             skills=(Path("/b/.agere/skills"),),
             agents=(Path("/b/.agere/agents"),),
         )
+        # ``|`` resolves each path, which gives a drive letter on Windows.
         merged = a | b
-        assert merged.config_dirs == (Path("/a/.agere"), Path("/b/.agere"))
-        assert merged.tools == (Path("/a/.agere/tools"), Path("/b/.agere/tools"))
-        assert merged.skills == (Path("/a/.agere/skills"), Path("/b/.agere/skills"))
-        assert merged.agents == (Path("/a/.agere/agents"), Path("/b/.agere/agents"))
+        assert merged.config_dirs == (
+            Path("/a/.agere").resolve(),
+            Path("/b/.agere").resolve(),
+        )
+        assert merged.tools == (
+            Path("/a/.agere/tools").resolve(),
+            Path("/b/.agere/tools").resolve(),
+        )
+        assert merged.skills == (
+            Path("/a/.agere/skills").resolve(),
+            Path("/b/.agere/skills").resolve(),
+        )
+        assert merged.agents == (
+            Path("/a/.agere/agents").resolve(),
+            Path("/b/.agere/agents").resolve(),
+        )
 
     def test_or_with_empty_is_identity(self) -> None:
-        a = LocalConfigDirs(tools=(Path("/a/.agere/tools"),))
+        a = LocalConfigDirs(tools=(Path("/a/.agere/tools").resolve(),))
         assert (a | LocalConfigDirs()) == a
         assert (LocalConfigDirs() | a) == a

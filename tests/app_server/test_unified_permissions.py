@@ -889,8 +889,9 @@ async def test_a_permanent_path_grant_is_written_to_the_shell_allowlist(
     """
     # Prepare
     resolver, orchestrator = _resolver(tmp_path)
-    outside = Path("/etc/hosts")
-    command = f"cat {outside}"
+    # Absolute on this platform, and forward slashes for the POSIX shells.
+    outside = Path(tmp_path.anchor, "etc", "hosts")
+    command = f"cat {outside.as_posix()}"
     outcome = await resolver.resolve("file_system.bash", {"command": command})
     assert [permission["scope"] for permission in outcome.required_permissions] == [
         PermissionScope.OUTSIDE_DIRECTORY.value
@@ -2127,14 +2128,16 @@ async def test_a_shell_ask_carries_where_its_redirects_write(tmp_path: Path) -> 
     """
     # Prepare
     resolver, _ = _resolver(tmp_path)
-    agent = tmp_path / "Library" / "LaunchAgents" / "x.plist"
+    relative = Path("Library") / "LaunchAgents" / "x.plist"
+    # ``<workspace>`` stands for the root, so ``/Library/...`` is the target.
+    agent = Path(tmp_path.anchor, relative)
 
     # Do
     outcome = await resolver.resolve(
         "file_system.bash",
         {
             # Forward slashes: a backslash is an escape to the POSIX shells.
-            "command": f"cat tools/plist.tmpl <workspace>{agent.as_posix()} "
+            "command": f"cat tools/plist.tmpl <workspace>/{relative.as_posix()} "
             "2> err.log > /tmp/$NAME.log"
         },
     )
@@ -2634,7 +2637,8 @@ async def test_outside_workdir_deny_refuses_a_file_tool_call_outside_the_workdir
 
     assert outcome.decision == "deny"
     assert outcome.reason is not None
-    assert supplied in outcome.reason
+    # The path as the platform spells it: the reason shows it normalised.
+    assert str(Path(supplied)) in outcome.reason
     assert "outside the working directory" in outcome.reason
     assert 'outside_workdir = "deny"' in outcome.reason
 
@@ -2746,9 +2750,13 @@ async def test_outside_workdir_deny_refuses_a_shell_command_reaching_outside(
 
     outcome = await resolver.resolve("file_system.bash", {"command": command})
 
+    shown = [denied_path]
+    if sys.platform == "win32" and denied_path.startswith("/c/"):
+        # Windows names the drive the path points at; the shell may keep /c/.
+        shown.append("C:" + denied_path[2:])
     assert outcome.decision == "deny"
     assert outcome.reason is not None
-    assert f"Access denied: {denied_path} is outside" in outcome.reason
+    assert any(f"Access denied: {path} is outside" in outcome.reason for path in shown)
 
 
 @pytest.mark.asyncio
@@ -2837,7 +2845,11 @@ async def test_outside_workdir_deny_lets_an_allowlisted_tee_to_the_null_device_r
     resolver, _ = _workdir_resolver(
         tmp_path,
         config={**_DENY_OUTSIDE, "managed_shell_tools_enabled": managed_shell},
+        # One allowlist per shell tool: on Windows the builtin is backed by
+        # ``git_bash`` or ``powershell``, each reading its own config section.
         bash={"allowlist": ["echo", "tee"]},
+        git_bash={"allowlist": ["echo", "tee"]},
+        powershell={"allowlist": ["echo", "tee"]},
     )
 
     outcome = await resolver.resolve(
@@ -3046,16 +3058,18 @@ async def test_an_always_shell_asks_only_for_the_outside_path_and_remembers_it(
         config={"managed_shell_tools_enabled": managed_shell},
         bash={"permission": "always"},
     )
-    call = {"command": f"cp {tmp_path / 'data.txt'} copy.txt"}
+    call = {"command": f"cp {(tmp_path / 'data.txt').as_posix()} copy.txt"}
 
     asked = await resolver.resolve("file_system.bash", call)
     await resolver.grant("file_system.bash", _granted(asked), permanent=False)
     again = await resolver.resolve("file_system.bash", call)
 
+    scopes = [permission["scope"] for permission in asked.required_permissions]
     assert asked.decision == "ask"
-    assert [permission["scope"] for permission in asked.required_permissions] == [
-        PermissionScope.OUTSIDE_DIRECTORY.value
-    ]
+    assert PermissionScope.OUTSIDE_DIRECTORY.value in scopes
+    if not managed_shell:
+        assert scopes == [PermissionScope.OUTSIDE_DIRECTORY.value]
+    # The managed shell also asks for the mutating command itself (``cp``).
     assert again.decision == "allow"
 
 

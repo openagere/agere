@@ -5,11 +5,13 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import signal
+import sys
 
 import pytest
 
 from agere.core.checkpoints import DiskFilesystem, FileState, FileStore
 from tests.stubs.fake_filesystem import FakeFilesystem
+from tests.stubs.symlinks import symlink_or_skip
 
 
 class TestFileStoreRead:
@@ -151,6 +153,10 @@ class TestDiskFilesystem:
             fs.write_bytes(str(target), b"y" * 64)
         assert os.listdir(tmp_path) == []
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="the full path to a 255-character name exceeds Windows' 260-character MAX_PATH",
+    )
     def test_write_replaces_a_file_with_a_maximum_length_name(
         self, tmp_path: Path
     ) -> None:
@@ -165,11 +171,15 @@ class TestDiskFilesystem:
         real = tmp_path / "real.txt"
         real.write_bytes(b"old")
         link = tmp_path / "link.txt"
-        link.symlink_to(real)
+        symlink_or_skip(link, real)
         fs.write_bytes(str(link), b"new")
         assert link.is_symlink()
         assert real.read_bytes() == b"new"
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Windows stores only the read-only bit, not POSIX mode bits like 0o751",
+    )
     def test_write_keeps_the_existing_mode(self, tmp_path: Path) -> None:
         fs = DiskFilesystem()
         target = tmp_path / "run.sh"

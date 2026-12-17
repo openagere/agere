@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 
 import pytest
@@ -26,6 +27,13 @@ def test_first_successful_initialize_keeps_process_timing(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason=(
+        "the venv's python.exe launcher runs the interpreter in a child process, "
+        "so the processId it reports is not the spawned pid"
+    ),
+)
 @pytest.mark.parametrize(
     ("enabled", "credentials"), [(True, True), (False, True), (True, False)]
 )

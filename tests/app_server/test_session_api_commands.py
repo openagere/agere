@@ -415,23 +415,32 @@ async def test_a_turn_start_with_content_meta_reaches_the_session(
 
 
 class _ProviderRequests:
-    """Stand in for the Mistral adapter and record what each request carries."""
+    """Stand in for the provider adapter and record what each request carries."""
 
     def __init__(self) -> None:
         self.sent: list[tuple[str, float | None, int | None]] = []
 
     async def __call__(
         self,
+        action: Any,
         _messages: Any,
         _tools: Any,
         config: LocalRuntimeAdapterConfig,
-        _credential: Any,
-        route: LocalModelRoute,
         **_kwargs: Any,
-    ) -> RustCompletionResult:
-        self.sent.append((route.model, route.top_p, config.max_tokens))
-        return RustCompletionResult(
-            parts=[RustTextContentBlock(text="ok")], finish_reason="stop", usage=USAGE
+    ) -> RustCompletionSucceededEvent:
+        # The Runtime applies the request's output cap before the provider call.
+        request = _completion._request_config(
+            action, config, _completion.request_route(action, config)
+        )
+        route = request.active_model
+        self.sent.append((route.model, route.top_p, request.max_tokens))
+        return RustCompletionSucceededEvent(
+            action_id=action.action_id,
+            result=RustCompletionResult(
+                parts=[RustTextContentBlock(text="ok")],
+                finish_reason="stop",
+                usage=USAGE,
+            ),
         )
 
 
@@ -476,7 +485,7 @@ async def _session_on_a_large_model(
     UnifiedHarnessSessionBackendHost, Any, SessionApiCommands, _ProviderRequests
 ]:
     provider = _ProviderRequests()
-    monkeypatch.setattr(_completion, "execute_mistral_completion", provider)
+    monkeypatch.setattr(_local_actions, "execute_completion", provider)
     large = _route("large-model", 262_144, 131_072, pricing=pricing)
     host = UnifiedHarnessSessionBackendHost(tmp_path)
     host.configure_runtime(
@@ -801,11 +810,12 @@ async def test_a_subagent_approval_is_answered_through_the_session_api(
 def test_execution_metadata_policy_is_not_a_model_switch(change: str) -> None:
     core = _core_config("policy-model-switch")
     local = LocalRuntimeAdapterConfig(execution_metadata_limit=7)
+    changed = replace(local.active_model, model="changed-model")
     pushed = replace(
         local,
-        active_model=replace(local.active_model, model="changed-model")
-        if change != "budget"
-        else local.active_model,
+        active_model=changed if change != "budget" else local.active_model,
+        # Compaction follows the model, as the app server pushes it.
+        compaction_model=changed if change != "budget" else local.compaction_model,
         execution_metadata_limit=8 if change != "model" else 7,
     )
     assert _is_model_switch(core, local, SessionConfig(core=core, local=pushed)) == (

@@ -19,6 +19,7 @@ from agere.app_server._skill_watch import (
     skill_watch_roots,
 )
 from agere.core.config.harness_files import HarnessFilesManager
+from tests.stubs.symlinks import symlink_or_skip
 
 
 def _trusted(root: Path) -> HarnessFilesManager:
@@ -78,10 +79,10 @@ def test_a_configured_skill_path_symlink_is_watched_at_its_current_target(
     files = HarnessFilesManager(sources=())
 
     before = skill_watch_roots(files, configured=[link])
-    link.symlink_to(first)
+    symlink_or_skip(link, first)
     created = skill_watch_roots(files, configured=[link])
     link.unlink()
-    link.symlink_to(second)
+    symlink_or_skip(link, second)
     retargeted = skill_watch_roots(files, configured=[link])
 
     assert before.awaited == [tmp_path.resolve() / "team-skills"]

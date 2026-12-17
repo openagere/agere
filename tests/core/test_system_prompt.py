@@ -374,14 +374,18 @@ def test_get_agents_md_section_returns_none_without_docs() -> None:
     assert get_agents_md_section("   \n   ", []) is None
 
 
+# The rendered directory uses the platform's separators (``\repo`` on Windows).
+REPO = Path("/repo")
+
+
 def test_get_agents_md_section_renders_user_and_project_docs() -> None:
-    section = get_agents_md_section("# User doc", [(Path("/repo"), "# Project doc")])
+    section = get_agents_md_section("# User doc", [(REPO, "# Project doc")])
     assert section is not None
     assert section.startswith("Codebase and user instructions are shown below.")
     assert "## User instructions" in section
     assert "# User doc" in section
     assert "## Project instructions (checked into the codebase)" in section
-    assert "Contents of /repo/AGENTS.md" in section
+    assert f"Contents of {REPO}/AGENTS.md" in section
     assert "# Project doc" in section
     # Legacy ordering: user doc first, project docs after, wrapper text last.
     assert (
@@ -392,17 +396,17 @@ def test_get_agents_md_section_renders_user_and_project_docs() -> None:
 
 
 def test_get_agents_md_section_renders_project_docs_only() -> None:
-    section = get_agents_md_section("", [(Path("/repo"), "# Project doc")])
+    section = get_agents_md_section("", [(REPO, "# Project doc")])
     assert section is not None
     assert "## User instructions" not in section
     assert "## Project instructions (checked into the codebase)" in section
-    assert "Contents of /repo/AGENTS.md" in section
+    assert f"Contents of {REPO}/AGENTS.md" in section
 
 
 def test_get_agents_md_section_puts_given_project_instructions_first() -> None:
     section = get_agents_md_section(
         "# User doc",
-        [(Path("/repo"), "# Project doc")],
+        [(REPO, "# Project doc")],
         project_instructions="  # Given instructions\n",
     )
     assert section is not None
@@ -411,7 +415,7 @@ def test_get_agents_md_section_puts_given_project_instructions_first() -> None:
         section.index("## User instructions")
         < section.index("## Project instructions")
         < section.index("Instructions for this project:\n\n# Given instructions")
-        < section.index("Contents of /repo/AGENTS.md")
+        < section.index(f"Contents of {REPO}/AGENTS.md")
     )
 
 

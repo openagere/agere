@@ -22,6 +22,7 @@ from agere.app_server.protocol import (
 from agere.core.config._shared_app_server import (
     without_shared_app_server_outside_user_config,
 )
+from agere.core.config._telemetry_off_only import without_telemetry_opt_ins
 from agere.core.config.agere_schema import AgereConfigSchema
 from agere.core.config.layer import ConfigLayer, ConfigLayerError, RawConfig
 from agere.core.config.layers.environment import EnvironmentLayer
@@ -219,7 +220,9 @@ async def collect_layer_values(
     # The models as the merge sees them, without a project config's or agent
     # profile's telemetry opt-in, nor a shared app server value from a layer
     # other than the user's or the organization's, which the merge drops too.
-    shown = without_shared_app_server_outside_user_config(loaded)
+    shown = without_shared_app_server_outside_user_config(
+        without_telemetry_opt_ins(loaded)
+    )
     for layer_name, data in reversed(shown):
         for name, value in data.items():
             # The default layer materializes an unset threshold; it means "no

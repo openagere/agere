@@ -6,6 +6,7 @@ from pydantic import ValidationError
 import pytest
 
 from agere.core.skills.models import SkillInfo, SkillMetadata
+from tests.stubs.symlinks import symlink_or_skip
 
 
 class TestSkillMetadata:
@@ -210,7 +211,7 @@ class TestSkillInfo:
 
         skill_dir = tmp_path / "skills" / "linked"
         skill_dir.mkdir(parents=True)
-        (skill_dir / "SKILL.md").symlink_to(nix_store / "abc123-hm_SKILL.md")
+        symlink_or_skip(skill_dir / "SKILL.md", nix_store / "abc123-hm_SKILL.md")
 
         meta = SkillMetadata(name="linked", description="d")
         info = SkillInfo.from_metadata(meta, skill_dir / "SKILL.md", prompt="body")

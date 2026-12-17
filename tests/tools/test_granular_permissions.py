@@ -36,6 +36,7 @@ from agere.core.tools.permissions import (
     wildcard_match,
 )
 from agere.core.tools.utils import DEFAULT_SENSITIVE_PATTERNS, matches_sensitive_pattern
+from agere.core.utils import is_windows
 from agere.permissions import path_pattern_matches
 from agere.utils import paths
 
@@ -141,16 +142,22 @@ class TestBashGranularPermissions:
         ]
         assert len(outside) >= 1
 
+    @pytest.mark.skipif(
+        is_windows(), reason="widening an outside folder to a glob is POSIX-only"
+    )
     def test_outside_directory_has_glob_pattern(self):
         bash = self._bash()
-        result = bash.resolve_permission(BashArgs(command="mkdir /tmp/test"))
+        outside_dir = self.workdir.parent / "outside"
+        result = bash.resolve_permission(
+            BashArgs(command=f"mkdir {outside_dir.as_posix()}/test")
+        )
         assert isinstance(result, PermissionContext)
         outside = [
             rp
             for rp in result.required_permissions
             if rp.scope is PermissionScope.OUTSIDE_DIRECTORY
         ]
-        assert any("/tmp" in rp.session_pattern for rp in outside)
+        assert any(outside_dir.as_posix() in rp.session_pattern for rp in outside)
 
     def test_in_workdir_no_outside_directory(self):
         bash = self._bash()
@@ -325,7 +332,8 @@ class TestReadGranularPermissions:
 
     def test_outside_workdir_returns_permission_context(self):
         tool = self._read()
-        result = tool.resolve_permission(ReadFileArgs(file_path="/tmp/file.txt"))
+        outside = self.workdir.parent / "outside" / "file.txt"
+        result = tool.resolve_permission(ReadFileArgs(file_path=str(outside)))
         assert isinstance(result, PermissionContext)
         assert result.permission is ToolPermission.ASK
         outside = [
@@ -402,7 +410,8 @@ class TestReadGranularPermissions:
 
     def test_sensitive_outside_both_permissions(self):
         tool = self._read()
-        result = tool.resolve_permission(ReadFileArgs(file_path="/tmp/.env"))
+        outside = self.workdir.parent / "outside" / ".env"
+        result = tool.resolve_permission(ReadFileArgs(file_path=str(outside)))
         assert isinstance(result, PermissionContext)
         scopes = {rp.scope for rp in result.required_permissions}
         assert PermissionScope.FILE_PATTERN in scopes
@@ -478,8 +487,9 @@ class TestWriteFileGranularPermissions:
 
     def test_outside_workdir_returns_permission_context(self):
         tool = self._write_file()
+        outside = self.workdir.parent / "outside" / "file.txt"
         result = tool.resolve_permission(
-            WriteFileArgs(file_path="/tmp/file.txt", content="x")
+            WriteFileArgs(file_path=str(outside), content="x")
         )
         assert isinstance(result, PermissionContext)
         assert result.permission is ToolPermission.ASK
@@ -496,12 +506,14 @@ class TestEditGranularPermissions:
     @pytest.fixture(autouse=True)
     def _setup(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
+        self.workdir = tmp_path
 
     def test_outside_workdir_returns_permission_context(self):
         config = EditConfig()
         tool = Edit(config_getter=lambda: config, state=BaseToolState())
+        outside = self.workdir.parent / "outside" / "file.py"
         result = tool.resolve_permission(
-            EditArgs(file_path="/tmp/file.py", old_string="a", new_string="b")
+            EditArgs(file_path=str(outside), old_string="a", new_string="b")
         )
         assert isinstance(result, PermissionContext)
         assert result.permission is ToolPermission.ASK
@@ -523,7 +535,8 @@ class TestGrepGranularPermissions:
 
     def test_outside_workdir_returns_permission_context(self):
         tool = self._grep()
-        result = tool.resolve_permission(GrepArgs(pattern="foo", path="/tmp"))
+        outside = self.workdir.parent / "outside"
+        result = tool.resolve_permission(GrepArgs(pattern="foo", path=str(outside)))
         assert isinstance(result, PermissionContext)
 
     def test_sensitive_env_directory(self):

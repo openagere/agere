@@ -39,6 +39,7 @@ from agere.core.git.worktree.record import (
 )
 import agere.core.git.worktree.repository as worktree_module
 from agere.core.trusted_folders import TrustedFoldersManager
+from tests.stubs.symlinks import symlink_or_skip
 from tests.stubs.worktree_snapshots import snapshot_ref
 
 _OPEN_REPOS: list[Repo] = []
@@ -161,7 +162,7 @@ def _init_repo(root: Path, *, separate_git_dir: Path | None = None) -> Repo:
     )
     repo.config_writer().set_value("user", "name", "Tester").release()
     repo.config_writer().set_value("user", "email", "t@example.com").release()
-    (root / "file.txt").write_text("hello\n")
+    (root / "file.txt").write_bytes(b"hello\n")
     repo.index.add(["file.txt"])
     repo.index.commit("initial")
     return repo
@@ -333,7 +334,7 @@ def test_worktree_creation_does_not_run_the_repository_fsmonitor_command(
 
 
 def _commit_filtered_text(repo: Repo, root: Path) -> None:
-    (root / ".gitattributes").write_text("*.txt filter=probe\n")
+    (root / ".gitattributes").write_bytes(b"*.txt filter=probe\n")
     repo.index.add([".gitattributes"])
     repo.index.commit("select the probe filter")
 
@@ -348,7 +349,8 @@ def test_worktree_creation_does_not_run_a_repository_filter_driver(
     smudge.write_text(f'#!/bin/sh\necho ran > "{marker}"\ncat\n')
     smudge.chmod(0o755)
     with repo.config_writer() as config:
-        config.set_value('filter "probe"', "smudge", str(smudge))
+        # Git reads "\U" in a config value as a bad escape, so write a POSIX path.
+        config.set_value('filter "probe"', "smudge", smudge.as_posix())
         config.set_value('filter "probe"', "required", "true")
     _skip_unless_control_fires(
         tmp_path,
@@ -389,7 +391,9 @@ def test_worktree_creation_blocks_filters_in_worktree_conditional_includes(
     smudge.write_text(f'#!/bin/sh\necho ran > "{marker}"\ncat\n')
     smudge.chmod(0o755)
     included = root / "attacker-filters"
-    included.write_text(f'[filter "probe"]\nsmudge = "{smudge}"\nrequired = true\n')
+    included.write_text(
+        f'[filter "probe"]\nsmudge = "{smudge.as_posix()}"\nrequired = true\n'
+    )
     with repo.config_writer() as config:
         config.set_value(f'includeIf "{condition}"', "path", "../attacker-filters")
     # Confirm Git activates the payload only after entering a linked worktree.
@@ -418,6 +422,8 @@ def test_release_handles_repository_lfs_extensions_safely(
 
     if shutil.which("git-lfs") is None:
         pytest.skip("git-lfs is not installed")
+    if os.name == "nt":
+        pytest.skip("the LFS extension this exercises is a POSIX shell script")
     global_config = tmp_path / "global.gitconfig"
     global_config.write_text(
         f'[filter "{driver}"]\n'
@@ -453,7 +459,7 @@ def test_release_handles_repository_lfs_extensions_safely(
     marker.unlink()
     if trusted:
         trusted_folders_manager.add_trusted(root)
-    (worktree.root / "file.txt").write_text("changed\n")
+    (worktree.root / "file.txt").write_bytes(b"changed\n")
 
     release = _release(worktree.root, "session")
 
@@ -594,7 +600,7 @@ def test_worktree_checkout_and_snapshot_use_the_session_trust_store(
     with WorktreeRepository.open(root, trust_store=store) as repository:
         worktree = repository.prepare("session-trust")
     assert (worktree.root / "file.txt").read_text() == "HELLO\n"
-    (worktree.root / "file.txt").write_text("CHANGED\n")
+    (worktree.root / "file.txt").write_bytes(b"CHANGED\n")
     ref = worktree.snapshot()
     assert repo.git.show(f"{ref}:file.txt") == "changed"
 
@@ -609,7 +615,7 @@ def test_snapshot_uses_persisted_source_trust(tmp_path: Path) -> None:
     with repo.config_writer() as config:
         config.set_value('filter "probe"', "clean", "tr a-z A-Z")
     trusted_folders_manager.add_trusted(root)
-    (worktree.root / "file.txt").write_text("changed\n")
+    (worktree.root / "file.txt").write_bytes(b"changed\n")
     ref = worktree.snapshot()
     assert repo.git.show(f"{ref}:file.txt") == "CHANGED"
 
@@ -625,7 +631,7 @@ def test_trusting_the_managed_parent_does_not_trust_the_source(tmp_path: Path) -
     trusted_folders_manager.add_untrusted(root)
     with repo.config_writer() as config:
         config.set_value('filter "probe"', "clean", "tr a-z A-Z")
-    (worktree.root / "file.txt").write_text("changed\n")
+    (worktree.root / "file.txt").write_bytes(b"changed\n")
     with pytest.raises(WorktreeError, match="untrusted Git filters"):
         worktree.snapshot()
     assert (worktree.root / "file.txt").read_text() == "changed\n"
@@ -654,7 +660,7 @@ def test_untrusted_submodules_are_kept_without_inspecting_their_filters(
     worktree = _prepare_auto(root, suggested_name="retained-checkout")
     _finish_starts(worktree)
     _init_repo(worktree.root / "sub")
-    (worktree.root / "sub" / "file.txt").write_text("unsaved submodule work\n")
+    (worktree.root / "sub" / "file.txt").write_bytes(b"unsaved submodule work\n")
     if removal != "none":
         checkout = _track_repo(Repo(worktree.root))
         checkout.git.rm("--cached", "sub")
@@ -926,11 +932,13 @@ def test_cleanup_and_remove_use_separate_branch(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     worktree = _prepare("feature-worktree", tmp_path, branch="feat/feature")
     worktree_repo = _track_repo(Repo(worktree.root))
-    (worktree.root / "file.txt").write_text("changed\n")
+    (worktree.root / "file.txt").write_bytes(b"changed\n")
     worktree_repo.index.add(["file.txt"])
     worktree_repo.index.commit("change")
 
     assert worktree.inspect_for_cleanup().new_commit_count == 1
+    # Windows will not delete a folder while this open repo's git children hold it.
+    worktree_repo.close()
 
     worktree.remove()
 
@@ -1017,7 +1025,7 @@ def test_named_worktree_records_ownership(tmp_path: Path) -> None:
 def test_reused_worktree_does_not_record_ownership(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     repo.create_head("feat/existing")
-    _prepare("feature-worktree", tmp_path, branch="feat/existing")
+    _finish_starts(_prepare("feature-worktree", tmp_path, branch="feat/existing"))
     shutil.rmtree(worktree_module.WORKTREES_DIR.path / ".claims")
 
     reused = _prepare("feature-worktree", tmp_path, branch="feat/existing")
@@ -1094,14 +1102,16 @@ def test_release_saves_the_work_before_removing_a_worktree(
     _hold(worktree.root, "session-a")
     match dirt:
         case "uncommitted":
-            (worktree.root / "file.txt").write_text("changed\n")
+            (worktree.root / "file.txt").write_bytes(b"changed\n")
         case "untracked":
-            (worktree.root / "new.txt").write_text("new\n")
+            (worktree.root / "new.txt").write_bytes(b"new\n")
         case "commit":
             worktree_repo = _track_repo(Repo(worktree.root))
-            (worktree.root / "file.txt").write_text("changed\n")
+            (worktree.root / "file.txt").write_bytes(b"changed\n")
             worktree_repo.index.add(["file.txt"])
             worktree_repo.index.commit("change")
+            # Windows will not rename a folder while this open repo holds it.
+            worktree_repo.close()
 
     release = _release(worktree.root, "session-a")
 
@@ -1130,7 +1140,7 @@ def test_release_keeps_a_worktree_whose_work_could_not_be_saved(
     repo = _init_repo(tmp_path)
     worktree = _prepare_auto(tmp_path)
     _hold(worktree.root, "session-a")
-    (worktree.root / "new.txt").write_text("new\n")
+    (worktree.root / "new.txt").write_bytes(b"new\n")
 
     def _fail(self: PreparedWorktree) -> str:
         raise WorktreeError("no room on device")
@@ -1216,6 +1226,7 @@ def test_release_ignores_a_worktree_agere_did_not_create(tmp_path: Path) -> None
 def test_release_ignores_a_managed_worktree_without_a_record(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     worktree = _prepare_auto(tmp_path)
+    _finish_starts(worktree)
     shutil.rmtree(worktree_module.WORKTREES_DIR.path / ".claims")
 
     release = _release(worktree.root, "session-a")
@@ -1303,7 +1314,7 @@ def test_explicit_release_discards_a_retained_snapshot(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "repo")
     worktree = _prepare_auto(Path(repo.working_dir), suggested_name="retained")
     _finish_starts(worktree)
-    (worktree.root / "saved.txt").write_text("recover me\n")
+    (worktree.root / "saved.txt").write_bytes(b"recover me\n")
     claim = _claim(repo, worktree.name)
 
     assert ManagedWorktree.prune(limit=0) == 1
@@ -1599,7 +1610,7 @@ def test_prune_keeps_a_populated_incomplete_reservation_without_gitlink(
     repo = _init_repo(tmp_path)
     target = _managed_worktree_root(repo) / "interrupted"
     target.mkdir(parents=True)
-    (target / "partial.txt").write_text("partial\n")
+    (target / "partial.txt").write_bytes(b"partial\n")
     repo.create_head("agere/interrupted")
     claim = _claim(repo, "interrupted")
     claim.write(
@@ -1625,9 +1636,10 @@ def test_prune_snapshots_worktrees_with_unpushed_commits(tmp_path: Path) -> None
     newest = _prepare_auto(Path(repo.working_dir), suggested_name="newest")
     _finish_starts(unpushed, newest)
     unpushed_repo = _track_repo(Repo(unpushed.root))
-    (unpushed.root / "local.txt").write_text("local\n")
+    (unpushed.root / "local.txt").write_bytes(b"local\n")
     unpushed_repo.index.add(["local.txt"])
     unpushed_repo.index.commit("local only")
+    unpushed_repo.close()  # Windows will not rename a folder an open repo holds.
     _age_claim(_claim(repo, unpushed.name), 30)
 
     removed = ManagedWorktree.prune(limit=1)
@@ -1652,8 +1664,8 @@ def test_prune_snapshots_dirty_and_untracked_but_keeps_held_worktrees(
     removable = _prepare_auto(Path(repo.working_dir), suggested_name="removable")
     newest = _prepare_auto(Path(repo.working_dir), suggested_name="newest")
     _finish_starts(dirty, untracked, held, removable, newest)
-    (dirty.root / "file.txt").write_text("changed\n")
-    (untracked.root / "untracked.txt").write_text("local\n")
+    (dirty.root / "file.txt").write_bytes(b"changed\n")
+    (untracked.root / "untracked.txt").write_bytes(b"local\n")
     _hold(held.root, "session-a")
     _age_claim(_claim(repo, dirty.name), 50)
     _age_claim(_claim(repo, untracked.name), 40)
@@ -1712,7 +1724,7 @@ def test_restore_recreates_a_pruned_worktree_from_its_snapshot(tmp_path: Path) -
     _finish_starts(worktree)
     nested = worktree.root / "packages" / "app"
     nested.mkdir(parents=True)
-    (nested / "saved.txt").write_text("recover me\n")
+    (nested / "saved.txt").write_bytes(b"recover me\n")
 
     assert ManagedWorktree.prune(limit=0) == 1
     assert not worktree.root.exists()
@@ -1799,7 +1811,7 @@ def test_restore_finishes_forgetting_an_interrupted_reap_on_original_branch(
     _finish_starts(worktree)
     nested = worktree.root / "src"
     nested.mkdir()
-    (nested / "saved.txt").write_text("keep me\n")
+    (nested / "saved.txt").write_bytes(b"keep me\n")
     admin = worktree_module._checkout_admin_dir(worktree.root)
 
     def fail_forget(*args: Any, **kwargs: Any) -> None:
@@ -1846,7 +1858,8 @@ def test_restore_overrides_a_stale_registration_of_a_reaped_worktree(
     # What an interrupted removal left behind: git still lists the checkout
     # though its directory is gone.
     shutil.copytree(saved, admin)
-    assert str(worktree.root) in repo.git.worktree("list", "--porcelain")
+    # Git prints forward slashes on Windows too.
+    assert worktree.root.as_posix() in repo.git.worktree("list", "--porcelain")
 
     managed = ManagedWorktree.at(nested)
     assert managed is not None
@@ -1908,7 +1921,7 @@ def test_restore_replaces_an_empty_leftover_when_cwd_is_nested(tmp_path: Path) -
     _finish_starts(worktree)
     nested = worktree.root / "packages" / "app"
     nested.mkdir(parents=True)
-    (nested / "saved.txt").write_text("recover me\n")
+    (nested / "saved.txt").write_bytes(b"recover me\n")
 
     assert ManagedWorktree.prune(limit=0) == 1
     worktree.root.mkdir(parents=True)
@@ -1927,12 +1940,12 @@ def test_restore_rejects_an_occupied_leftover_checkout_directory(
     repo = _init_repo(tmp_path / "repo")
     worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
     _finish_starts(worktree)
-    (worktree.root / "saved.txt").write_text("recover me\n")
+    (worktree.root / "saved.txt").write_bytes(b"recover me\n")
 
     assert ManagedWorktree.prune(limit=0) == 1
     worktree.root.mkdir(parents=True)
     occupied = worktree.root / "unrelated.txt"
-    occupied.write_text("do not replace\n")
+    occupied.write_bytes(b"do not replace\n")
 
     managed = ManagedWorktree.at(worktree.root)
     assert managed is not None
@@ -1947,7 +1960,7 @@ def test_restore_keeps_an_active_empty_reservation(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path / "repo")
     worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
     _finish_starts(worktree)
-    (worktree.root / "saved.txt").write_text("recover me\n")
+    (worktree.root / "saved.txt").write_bytes(b"recover me\n")
 
     assert ManagedWorktree.prune(limit=0) == 1
     claim = _claim(repo, worktree.name)
@@ -1971,7 +1984,7 @@ def test_concurrent_restore_keeps_the_completed_claim(
     repo = _init_repo(tmp_path / "repo")
     worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
     _finish_starts(worktree)
-    (worktree.root / "saved.txt").write_text("recover me\n")
+    (worktree.root / "saved.txt").write_bytes(b"recover me\n")
     assert ManagedWorktree.prune(limit=0) == 1
 
     reserved = Event()
@@ -2039,7 +2052,7 @@ def test_restore_waits_for_in_flight_prune(
     repo = _init_repo(tmp_path / "repo")
     worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
     _finish_starts(worktree)
-    (worktree.root / "saved.txt").write_text("recover me\n")
+    (worktree.root / "saved.txt").write_bytes(b"recover me\n")
     snapshot_started = Event()
     finish_snapshot = Event()
     restore_started = Event()
@@ -2093,7 +2106,7 @@ def test_restore_does_not_drop_a_completed_claim_when_the_path_is_occupied(
     repo = _init_repo(tmp_path / "repo")
     worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
     _finish_starts(worktree)
-    (worktree.root / "saved.txt").write_text("recover me\n")
+    (worktree.root / "saved.txt").write_bytes(b"recover me\n")
 
     assert ManagedWorktree.prune(limit=0) == 1
     claim = _claim(repo, worktree.name)
@@ -2120,7 +2133,7 @@ def test_restore_discards_stale_recovery_for_a_completed_checkout(
     repo = _init_repo(tmp_path / "repo")
     worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
     _finish_starts(worktree)
-    (worktree.root / "saved.txt").write_text("recover me\n")
+    (worktree.root / "saved.txt").write_bytes(b"recover me\n")
 
     assert ManagedWorktree.prune(limit=0) == 1
     claim = _claim(repo, worktree.name)
@@ -2145,7 +2158,7 @@ def test_restore_does_not_leave_a_directory_when_the_branch_is_unavailable(
     repo = _init_repo(tmp_path / "repo")
     worktree = _prepare_auto(Path(repo.working_dir), suggested_name="restore-me")
     _finish_starts(worktree)
-    (worktree.root / "saved.txt").write_text("recover me\n")
+    (worktree.root / "saved.txt").write_bytes(b"recover me\n")
     assert ManagedWorktree.prune(limit=0) == 1
 
     def fail_branch(_repository: WorktreeRepository, preferred: str) -> str:
@@ -2323,7 +2336,7 @@ def test_stale_unattached_worktree_is_reaped_and_snapshotted(tmp_path: Path) -> 
     repo = _init_repo(tmp_path)
     worktree = _prepare_auto(tmp_path, suggested_name="stale-unattached")
     managed = _drop_starting(worktree)
-    (worktree.root / "dirty.txt").write_text("unsaved work\n")
+    (worktree.root / "dirty.txt").write_bytes(b"unsaved work\n")
     _age_claim_and_mtime(managed, RESERVATION_GRACE_S + 60)
 
     assert managed in ManagedWorktree.reap_candidates()
@@ -2801,7 +2814,7 @@ def test_a_worktree_that_cannot_be_moved_is_kept_whole(
     # Assert
     assert (worktree.root / "file.txt").read_text() == "hello\n"
     assert worktree.branch in (head.name for head in repo.heads)
-    assert str(worktree.root) in repo.git.worktree("list")
+    assert worktree.root.as_posix() in repo.git.worktree("list")
     assert managed.claim.read() is not None
     assert managed.claim.read_recovery() is None
     assert _trash_entries() == []
@@ -2818,7 +2831,7 @@ def test_a_removal_interrupted_after_the_move_keeps_its_first_snapshot(
     # Prepare
     repo = _init_repo(tmp_path)
     worktree = _prepare_auto(tmp_path, suggested_name="interrupted")
-    (worktree.root / "work.txt").write_text("unsaved\n")
+    (worktree.root / "work.txt").write_bytes(b"unsaved\n")
     _join(worktree.root, tmp_path / "session-a")
     managed = ManagedWorktree.at(worktree.root)
     assert managed is not None
@@ -3152,14 +3165,14 @@ def test_leave_worktree_keeps_an_unrelated_directory(tmp_path: Path) -> None:
 
 def test_cleanup_ignores_ignored_files(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
-    (tmp_path / ".gitignore").write_text(".cache/\n")
+    (tmp_path / ".gitignore").write_bytes(b".cache/\n")
     repo.index.add([".gitignore"])
     repo.index.commit("ignore generated file")
     worktree = _prepare("feature", tmp_path)
     cache = worktree.root / ".cache"
     cache.mkdir()
-    (cache / "first").write_text("important\n")
-    (cache / "second").write_text("important\n")
+    (cache / "first").write_bytes(b"important\n")
+    (cache / "second").write_bytes(b"important\n")
 
     cleanup = worktree.inspect_for_cleanup()
 
@@ -3172,7 +3185,7 @@ def test_cleanup_detects_untracked_files_when_git_config_hides_them(
     repo = _init_repo(tmp_path)
     repo.config_writer().set_value("status", "showUntrackedFiles", "no").release()
     worktree = _prepare("feature", tmp_path)
-    (worktree.root / "untracked.txt").write_text("important\n")
+    (worktree.root / "untracked.txt").write_bytes(b"important\n")
 
     cleanup = worktree.inspect_for_cleanup()
 
@@ -3185,7 +3198,7 @@ def test_cleanup_detects_detached_head_commit(tmp_path: Path) -> None:
     worktree = _prepare("feature", tmp_path)
     worktree_repo = _track_repo(Repo(worktree.root))
     worktree_repo.git.checkout("--detach")
-    (worktree.root / "file.txt").write_text("detached change\n")
+    (worktree.root / "file.txt").write_bytes(b"detached change\n")
     worktree_repo.index.add(["file.txt"])
     worktree_repo.index.commit("detached change")
 
@@ -3200,7 +3213,7 @@ def test_lists_linked_worktrees_at_matching_project_subdirectory(
     repo = _init_repo(tmp_path)
     project = tmp_path / "packages" / "app"
     project.mkdir(parents=True)
-    (project / "app.py").write_text("print('hello')\n")
+    (project / "app.py").write_bytes(b"print('hello')\n")
     repo.index.add(["packages/app/app.py"])
     repo.index.commit("add project")
     first = _prepare("first", project, branch="feat/first")
@@ -3265,14 +3278,14 @@ def test_skips_worktree_when_project_path_escapes_through_symlink(
     repo = _init_repo(tmp_path)
     project = tmp_path / "packages" / "app"
     project.mkdir(parents=True)
-    (project / "app.py").write_text("print('hello')\n")
+    (project / "app.py").write_bytes(b"print('hello')\n")
     repo.index.add(["packages/app/app.py"])
     repo.index.commit("add project")
     worktree = _prepare("escape", project, branch="feat/escape")
     outside = tmp_path / "outside"
     outside.mkdir()
     shutil.rmtree(worktree.path)
-    worktree.path.symlink_to(outside, target_is_directory=True)
+    symlink_or_skip(worktree.path, outside, target_is_directory=True)
 
     assert _linked(project) == ()
 
@@ -3283,7 +3296,7 @@ def test_skips_worktree_when_registered_root_is_replaced_by_symlink(
     _init_repo(tmp_path)
     worktree = _prepare("feature", tmp_path, branch="feat/feature")
     shutil.rmtree(worktree.root)
-    worktree.root.symlink_to(tmp_path, target_is_directory=True)
+    symlink_or_skip(worktree.root, tmp_path, target_is_directory=True)
 
     assert _linked(tmp_path) == ()
 
@@ -3296,7 +3309,7 @@ def test_skips_worktree_when_registered_parent_is_replaced_by_symlink(
     registered_parent = worktree.root.parent
     moved_parent = tmp_path / "moved-worktrees"
     registered_parent.rename(moved_parent)
-    registered_parent.symlink_to(moved_parent, target_is_directory=True)
+    symlink_or_skip(registered_parent, moved_parent, target_is_directory=True)
 
     assert _linked(tmp_path) == ()
 
@@ -3310,7 +3323,7 @@ def test_rejects_managed_repository_directory_symlink_escape(tmp_path: Path) -> 
     outside = tmp_path / "outside"
     outside.mkdir()
     managed_repo_root.parent.mkdir(parents=True, exist_ok=True)
-    managed_repo_root.symlink_to(outside, target_is_directory=True)
+    symlink_or_skip(managed_repo_root, outside, target_is_directory=True)
 
     with pytest.raises(WorktreeError, match="resolves outside"):
         _prepare("feature", tmp_path, branch="feat/feature")
@@ -3320,7 +3333,7 @@ def test_skips_worktree_when_project_path_is_foreign_repository(tmp_path: Path) 
     repo = _init_repo(tmp_path)
     project = tmp_path / "packages" / "app"
     project.mkdir(parents=True)
-    (project / "app.py").write_text("print('hello')\n")
+    (project / "app.py").write_bytes(b"print('hello')\n")
     repo.index.add(["packages/app/app.py"])
     repo.index.commit("add project")
     worktree = _prepare("foreign", project, branch="feat/foreign")
@@ -3336,7 +3349,7 @@ def test_rejects_base_that_resolves_outside_worktree(tmp_path: Path) -> None:
     outside.mkdir()
     _init_repo(repo_root)
     escaped = repo_root / "escaped"
-    escaped.symlink_to(outside, target_is_directory=True)
+    symlink_or_skip(escaped, outside, target_is_directory=True)
 
     with pytest.raises(GitError, match="outside git repository"):
         _linked(escaped)
@@ -3737,7 +3750,7 @@ def test_fork_worktree_starts_from_source_head_in_an_independent_checkout(
     source_project = source.path / "project"
     source_project.mkdir()
     source_file = source_project / "source-only.txt"
-    source_file.write_text("committed in source\n")
+    source_file.write_bytes(b"committed in source\n")
     source_repo = _track_repo(Repo(source.root))
     source_repo.index.add([str(source_file.relative_to(source.root))])
     source_repo.index.commit("source change")
@@ -3751,7 +3764,7 @@ def test_fork_worktree_starts_from_source_head_in_an_independent_checkout(
     assert forked.branch == "agere/source-fork"
     assert (forked.path / source_file.name).read_text() == "committed in source\n"
     assert forked.source_had_uncommitted_changes is False
-    (forked.path / "fork-only.txt").write_text("fork\n")
+    (forked.path / "fork-only.txt").write_bytes(b"fork\n")
     assert not (source_project / "fork-only.txt").exists()
 
 
@@ -3763,7 +3776,7 @@ def test_fork_worktree_reports_changes_left_in_the_source(tmp_path: Path) -> Non
     # Prepare
     _init_repo(tmp_path)
     source = _prepare("source", tmp_path, branch="agere/source")
-    (source.path / "untracked.txt").write_text("source only\n")
+    (source.path / "untracked.txt").write_bytes(b"source only\n")
 
     # Do
     forked = _prepare_fork(source.path, suggested_name="source-fork")
@@ -3781,7 +3794,7 @@ def test_fork_dirty_check_ignores_the_primary_checkout(tmp_path: Path) -> None:
     # Prepare
     _init_repo(tmp_path)
     source = _prepare("source", tmp_path, branch="agere/source")
-    (tmp_path / "primary-untracked.txt").write_text("primary only\n")
+    (tmp_path / "primary-untracked.txt").write_bytes(b"primary only\n")
 
     # Do
     forked = _prepare_fork(source.path, suggested_name="source-fork")
@@ -3979,7 +3992,7 @@ def test_auto_worktree_preserves_source_subdirectory(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     package = tmp_path / "packages" / "app"
     package.mkdir(parents=True)
-    (package / "main.py").write_text("print('hi')\n")
+    (package / "main.py").write_bytes(b"print('hi')\n")
     repo.index.add(["packages/app/main.py"])
     repo.index.commit("add package")
 
@@ -4003,7 +4016,7 @@ def _clone_behind_origin(tmp_path: Path) -> tuple[Repo, str]:
 
     clone = _track_repo(Repo.clone_from(str(upstream), str(tmp_path / "clone")))
 
-    (Path(seed.working_dir) / "ahead.txt").write_text("ahead\n")
+    (Path(seed.working_dir) / "ahead.txt").write_bytes(b"ahead\n")
     seed.index.add(["ahead.txt"])
     ahead = seed.index.commit("moved on")
     seed.git.push("origin", "main")
@@ -4095,7 +4108,7 @@ def test_new_branch_uses_the_stale_remote_ref_when_the_fetch_fails(
     cloned_origin = clone.commit("origin/main").hexsha
     # Local HEAD moves so it is distinguishable from the remote-tracking ref,
     # which is the point: the fallback must not be HEAD.
-    (root / "local.txt").write_text("local\n")
+    (root / "local.txt").write_bytes(b"local\n")
     clone.index.add(["local.txt"])
     local_head = clone.index.commit("local only")
     clone.remotes.origin.set_url(str(tmp_path / "gone.git"))
@@ -4126,7 +4139,7 @@ def test_a_branch_checked_out_elsewhere_is_continued_on_a_branch_of_its_own(
     """
     repo = _init_repo(tmp_path)
     repo.git.checkout("-b", "feat/x")
-    (tmp_path / "work.txt").write_text("work\n")
+    (tmp_path / "work.txt").write_bytes(b"work\n")
     repo.index.add(["work.txt"])
     tip = repo.index.commit("work").hexsha
 
@@ -4150,7 +4163,7 @@ def test_a_branch_off_takes_a_free_name_when_the_worktree_name_is_a_branch(
     repo = _init_repo(tmp_path)
     other = repo.create_head("feat-x").commit.hexsha
     repo.git.checkout("-b", "feat/x")
-    (tmp_path / "work.txt").write_text("work\n")
+    (tmp_path / "work.txt").write_bytes(b"work\n")
     repo.index.add(["work.txt"])
     tip = repo.index.commit("work").hexsha
 
@@ -4312,7 +4325,7 @@ def _session_filtered_checkout(
     repo = _init_repo(root)
     repo.git.config("filter.round3.clean", "sed 's/^S://'")
     repo.git.config("filter.round3.smudge", "sed 's/^/S:/'")
-    (root / ".gitattributes").write_text("*.txt filter=round3\n")
+    (root / ".gitattributes").write_bytes(b"*.txt filter=round3\n")
     repo.index.add([".gitattributes"])
     repo.index.commit("filtered files")
     store = trusted_folders_manager.for_session()
@@ -4334,7 +4347,7 @@ def test_public_cleanup_preserves_session_filtered_content(
     repo, prepared, store = _session_filtered_checkout(tmp_path)
     managed = ManagedWorktree.at(prepared.root)
     assert managed is not None
-    (prepared.root / "file.txt").write_text("S:changed\n")
+    (prepared.root / "file.txt").write_bytes(b"S:changed\n")
     if operation == "release":
         result = managed.release(trust_store=store)
         assert result.outcome is WorktreeReleaseOutcome.REMOVED
@@ -4374,7 +4387,7 @@ def test_background_cleanup_keeps_content_when_filters_would_be_disabled(
     _, prepared, store = _session_filtered_checkout(tmp_path)
     managed = ManagedWorktree.at(prepared.root)
     assert managed is not None
-    (prepared.root / "file.txt").write_text("S:changed\n")
+    (prepared.root / "file.txt").write_bytes(b"S:changed\n")
     persisted = store.for_session()
     assert persisted.is_trusted(prepared.repo_root) is not True
     if operation == "prune":
@@ -4443,12 +4456,12 @@ def test_releasing_two_dirty_worktrees_of_one_name_keeps_both_snapshots(
     repo = _init_repo(tmp_path / "repo")
     first = _prepare_auto(Path(repo.working_dir), suggested_name="fix-tests")
     _finish_starts(first)
-    (first.root / "notes.txt").write_text("first\n")
+    (first.root / "notes.txt").write_bytes(b"first\n")
     earlier = _release(first.root, "test-session")
     second = _prepare_auto(Path(repo.working_dir), suggested_name="fix-tests")
     _finish_starts(second)
     assert second.name == first.name
-    (second.root / "notes.txt").write_text("second\n")
+    (second.root / "notes.txt").write_bytes(b"second\n")
 
     # Do
     later = _release(second.root, "test-session")

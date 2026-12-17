@@ -54,6 +54,10 @@ Always go through `uv` — never invoke bare `python` or `pip`.
 - `uv run pre-commit run --all-files` — full lint pass. Install once with `uv tool install pre-commit && uv run pre-commit install`.
   In the dashboard monorepo, run these pre-commit commands from the repo root, never from `agere/`.
 - Useful uv basics: `uv sync --all-extras`, `uv add <pkg>`, `uv remove <pkg>`.
+- Harness Python is edited in `harness/runtimes/python/python/agere_local_harness/`; the root
+  `agere_local_harness/` is the build's copy that tests import (gitignored, carries `_native.pyd`).
+  `uv sync --all-extras` restages it after a Harness Python change; `tests/test_maturin_backend.py`
+  fails when the two differ.
 
 Never stop processes by name or pattern (`pkill`, `killall`, `pgrep | xargs kill`): names and patterns such as `agere`, `agere-cli`, `agere-app-server`, or `agere-acp` match every Agere session, IDE integration and test run on the machine, including the user's own. Stop only processes you started, by the PID or process group you recorded when you started them; if you do not have it, ask the user instead of guessing.
 

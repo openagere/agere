@@ -21,9 +21,12 @@ from agere.app_server._process_services import ProcessServices, StartupTiming
 from agere.core.config import (
     AgereConfigSchema,
     AgereConfigSchemaType,
+    ModelConfig,
+    ProviderConfig,
     SessionLoggingConfig,
     build_default_orchestrator,
 )
+from agere.core.config.agere_schema import DEFAULT_PROVIDERS
 from agere.core.config.harness_files import (
     HarnessFilesManager,
     init_harness_files_manager,
@@ -224,6 +227,10 @@ def _disable_os_keyring(_fixture_dirs: Path) -> Generator[None]:
 def get_base_config() -> dict[str, Any]:
     return {
         "active_model": "devstral-latest",
+        # The suite mocks the Mistral chat-completions route, so the model an
+        # unpinned config falls back to is that provider's, not the built-in
+        # default one.
+        "catalog_default_model": "devstral-latest",
         "providers": [
             {
                 "name": "mistral",
@@ -251,8 +258,11 @@ def _fixture_dirs(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(autouse=True)
-def tmp_working_directory(monkeypatch: pytest.MonkeyPatch, _fixture_dirs: Path) -> Path:
-    tmp_working_directory = _fixture_dirs / "test_cwd"
+def tmp_working_directory(monkeypatch: pytest.MonkeyPatch, config_dir: Path) -> Path:
+    # Inside the sandbox home (the folder holding ``.agere``): project discovery
+    # stops at that folder's level, so a cwd beside it would walk on up to the
+    # developer's real home and read its ``.agere/config.toml``.
+    tmp_working_directory = config_dir.parent / "test_cwd"
     tmp_working_directory.mkdir()
     monkeypatch.chdir(tmp_working_directory)
     return tmp_working_directory
@@ -486,6 +496,23 @@ def make_orchestrator() -> Callable[
     return _make
 
 
+# The provider and model the suite's HTTP mocks answer for.
+_TEST_PROVIDER = ProviderConfig(
+    name="mistral",
+    api_base="https://api.mistral.ai/v1",
+    api_key_env_var="MISTRAL_API_KEY",
+    api_style="openai",
+)
+_TEST_MODEL = ModelConfig(
+    name="mistral-vibe-cli-latest",
+    provider="mistral",
+    alias="devstral-latest",
+    input_price=0.7,
+    output_price=2.1,
+    cached_input_price=0.07,
+)
+
+
 def _prepare_test_config_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
     session_logging = kwargs.pop("session_logging", None)
     kwargs["session_logging"] = (
@@ -502,6 +529,12 @@ def _prepare_test_config_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
             kwargs.setdefault("active_model", next(iter(models)))
         else:
             kwargs.setdefault("active_model", models[0].alias)
+    else:
+        # The suite mocks the Mistral chat-completions route, so a config built
+        # here names that provider's model instead of the built-in default one.
+        kwargs.setdefault("providers", [*DEFAULT_PROVIDERS, _TEST_PROVIDER])
+        kwargs["models"] = [_TEST_MODEL]
+        kwargs.setdefault("active_model", _TEST_MODEL.alias)
     # PR monitoring runs gh/glab against the session's checkout in the
     # background; off in the configs built here so a checkout with a forge
     # remote never reaches the real CLI. Artifact tests pass

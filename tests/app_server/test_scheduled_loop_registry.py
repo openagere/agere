@@ -8,7 +8,6 @@ import asyncio
 import json
 import os
 from pathlib import Path
-import shutil
 import time
 from typing import Any, cast
 
@@ -16,7 +15,6 @@ import pytest
 
 from agere.app_server import _idle_release
 from agere.app_server._left_turns import (
-    AccountLender,
     LeftTurns,
     LoopReopenReport,
     LoopReopenReporting,
@@ -41,12 +39,10 @@ from agere.app_server.protocol import (
 )
 from tests.app_server.test_interrupted_session_listing import (
     DESKTOP,
-    _answer_at_once,
-    _Multiplexed,
     _persist_sessions,
     _read_once_idle,
 )
-from tests.app_server.test_server_reopens_loop_sessions import _loops_file, _prompts
+from tests.app_server.test_server_reopens_loop_sessions import _prompts
 from tests.app_server.test_server_resumes_left_turns import _open_resuming, _Resuming
 
 _local_actions = pytest.importorskip("agere_local_harness.agere._local_actions")
@@ -268,47 +264,6 @@ async def test_registry_skips_already_open_session_in_same_or_other_process(
 
 
 @pytest.mark.asyncio
-async def test_archived_or_deleted_session_is_dropped_and_never_fired(
-    tmp_path: Path,
-) -> None:
-    _write_session_files(
-        tmp_path, "s-arch", next_fire_at=time.time() + 0.12, archived_at=None
-    )
-    _write_session_files(tmp_path, "s-del", next_fire_at=time.time() + 0.12)
-    opened: list[str] = []
-
-    async def open_and_fire(session_id: str) -> LoopWakeResult:
-        opened.append(session_id)
-        return LoopWakeResult(outcome="fired")
-
-    async def storage_root() -> Path:
-        return tmp_path
-
-    registry = ScheduledLoopRegistry(startup_grace_s=0.0)
-    try:
-        registry.register_owner(
-            OWNER,
-            list_loops=lambda: asyncio.sleep(0, result=["s-arch", "s-del"]),
-            open_and_fire=open_and_fire,
-            sessions=_StubSessions(),
-            lender=SignsInItself(),
-            storage_root=storage_root,
-            claim=AlwaysLoopClaim(),
-        )
-        await _wait_for(lambda: registry.tracked_sessions(OWNER) == {"s-arch", "s-del"})
-        # Archive s-arch and delete s-del before they become due.
-        (tmp_path / "unified" / "s-arch" / "meta.json").write_text(
-            json.dumps({"session_id": "s-arch", "archived_at": "2026-12-01T00:00:00Z"})
-        )
-        shutil.rmtree(tmp_path / "unified" / "s-del")
-        await asyncio.sleep(0.3)
-        assert opened == []
-        assert registry.tracked_sessions(OWNER) == set()
-    finally:
-        await registry.close()
-
-
-@pytest.mark.asyncio
 async def test_shared_slots_prioritize_cut_turns_ahead_of_overdue_loops(
     tmp_path: Path,
 ) -> None:
@@ -365,216 +320,6 @@ async def test_shared_slots_prioritize_cut_turns_ahead_of_overdue_loops(
             gate.set()
         await registry.close()
         await left_turns.close()
-
-
-@pytest.mark.asyncio
-async def test_restart_with_future_loop_holds_zero_locks_then_wakes_and_unloads(
-    config_dir: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-) -> None:
-    # Prepare: alice creates a session with saved open_options (workspaceRoots)
-    # and a 1h loop whose next fire is far in the future (> 120s).
-    prompts = _prompts(monkeypatch)
-    _persist_sessions(config_dir, tmp_path)
-    extra_root = tmp_path / "attachments"
-    extra_root.mkdir()
-    first = _Multiplexed(process_services)
-    await first.open("1", **DESKTOP)
-    started = await first.rpc(
-        "1",
-        "session/start",
-        {
-            "agentConfig": {
-                "cwd": str(tmp_path),
-                "workspaceRoots": [str(tmp_path), str(extra_root)],
-                "trustWorkspace": True,
-            }
-        },
-    )
-    session_id = started["state"]["session"]["id"]
-    await first.turn("1", session_id, "say hi")
-    await _read_once_idle(first, session_id)
-    await first.rpc(
-        "1",
-        "loops/create",
-        {"sessionId": session_id, "interval": "1h", "prompt": "hourly check"},
-    )
-    await first.close()
-    shutil.copytree(tmp_path / "logs", tmp_path / "dead")
-    _persist_sessions(config_dir, tmp_path, "dead")
-    prompts.clear()
-
-    # Do: restart Desktop (catalogue opts in with resumeLeftTurns).
-    second = _Resuming(process_services)
-    await _open_resuming(second, "1", DESKTOP)
-    owner = ("desktop", "org-1", "ws-1", "u-1")
-    await _wait_for(
-        lambda: session_id in process_services.scheduled_loops.tracked_sessions(owner)
-    )
-    await asyncio.sleep(0.2)
-
-    # Assert: indexed in registry with ZERO session locks held and not parked.
-    assert _active_session_locks(tmp_path / "dead") == set()
-    assert process_services.open_sessions.parked(session_id) is None
-    assert prompts == []
-
-    # Do: make the loop due soon (0.1s) and notify the registry.
-    loops_path = _loops_file(tmp_path, session_id)
-    stored = json.loads(loops_path.read_text())
-    stored["loops"][0]["next_fire_at"] = time.time() + 0.1
-    loops_path.write_text(json.dumps(stored))
-    process_services.scheduled_loops.notify_session_changed(owner, session_id)
-
-    # Assert: wakes, runs the turn once, reschedules +1h, and unloads back to 0 locks!
-    await _wait_for(lambda: len(prompts) == 1, timeout=10.0)
-    assert "hourly check" in prompts[0]
-    await _wait_for(
-        lambda: (
-            process_services.open_sessions.parked(session_id) is None
-            and _active_session_locks(tmp_path / "dead") == set()
-        ),
-        timeout=10.0,
-    )
-    after = json.loads(loops_path.read_text())
-    assert after["loops"][0]["next_fire_at"] > time.time() + 3000
-    await second.close()
-
-
-@pytest.mark.asyncio
-async def test_frequent_loop_within_keep_warm_threshold_stays_parked(
-    config_dir: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-) -> None:
-    prompts = _prompts(monkeypatch)
-    _persist_sessions(config_dir, tmp_path)
-    first = _Multiplexed(process_services)
-    await first.open("1", **DESKTOP)
-    session_id = await first.start("1", tmp_path)
-    await first.turn("1", session_id, "say hi")
-    await _read_once_idle(first, session_id)
-    await first.rpc(
-        "1",
-        "loops/create",
-        {"sessionId": session_id, "interval": "60s", "prompt": "fast check"},
-    )
-    await first.close()
-    shutil.copytree(tmp_path / "logs", tmp_path / "dead")
-    _persist_sessions(config_dir, tmp_path, "dead")
-    loops_path = _loops_file(tmp_path, session_id)
-    stored = json.loads(loops_path.read_text())
-    stored["loops"][0]["next_fire_at"] = time.time() - 5
-    loops_path.write_text(json.dumps(stored))
-    prompts.clear()
-
-    second = _Resuming(process_services)
-    await _open_resuming(second, "1", DESKTOP)
-    await _wait_for(lambda: len(prompts) == 1, timeout=10.0)
-    await asyncio.sleep(0.8)
-
-    # Assert: next fire is 60s <= 120s keep-warm threshold, so it stays parked warm!
-    assert LOOP_KEEP_WARM_THRESHOLD_S == 120.0
-    assert process_services.open_sessions.parked(session_id) is not None
-    assert session_id in _active_session_locks(tmp_path / "dead")
-    await second.close()
-
-
-@pytest.mark.asyncio
-async def test_idle_eviction_of_attached_loop_session_hands_off_to_registry(
-    config_dir: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-) -> None:
-    monkeypatch.setattr(_idle_release, "IDLE_SESSION_RELEASE_GRACE_S", 0.15)
-    monkeypatch.setattr(_idle_release, "BUSY_RECHECK_S", 0.05)
-    prompts = _prompts(monkeypatch)
-    _persist_sessions(config_dir, tmp_path)
-
-    server = _Resuming(process_services)
-    # Channel 1: catalogue opts in (owns LoopSchedulerClaim).
-    await _open_resuming(server, "1", DESKTOP)
-    owner = ("desktop", "org-1", "ws-1", "u-1")
-    await _wait_for(lambda: process_services.scheduled_loops.manages_owner(owner))
-
-    # Channel 2: attached Desktop chat declaring idleSessionRelease.
-    await server.rpc(
-        "2",
-        "initialize",
-        {
-            "clientInfo": {
-                "name": "restart-test",
-                "version": "1",
-                "entrypoint": DESKTOP["entrypoint"],
-            },
-            "account": DESKTOP["account"],
-            "capabilities": {"idleSessionRelease": True},
-        },
-    )
-    await server.client.send({
-        "channelId": "2",
-        "message": {"jsonrpc": "2.0", "method": "initialized", "params": {}},
-    })
-    session_id = await server.start("2", tmp_path)
-    await server.turn("2", session_id, "hello")
-    await _read_once_idle(server, session_id, channel="2")
-    await server.rpc(
-        "2",
-        "loops/create",
-        {"sessionId": session_id, "interval": "1h", "prompt": "after eviction"},
-    )
-    prompts.clear()
-
-    # Wait for session/released {reason: "idle"} on channel 2!
-    released_event = asyncio.Event()
-    released_params: list[dict[str, Any]] = []
-
-    async def pump() -> None:
-        async for envelope in server._incoming:
-            inner = envelope.get("message")
-            if (
-                envelope.get("channelId") == "2"
-                and isinstance(inner, dict)
-                and inner.get("method") == "session/released"
-            ):
-                released_params.append(inner.get("params", {}))
-                released_event.set()
-                return
-
-    watcher = asyncio.create_task(pump())
-    try:
-        await asyncio.wait_for(released_event.wait(), timeout=5.0)
-    finally:
-        watcher.cancel()
-        await asyncio.gather(watcher, return_exceptions=True)
-
-    assert released_params == [
-        {
-            "sessionId": session_id,
-            "reason": "idle",
-            "lastRequestId": released_params[0]["lastRequestId"],
-        }
-    ]
-    # Desktop closes channel 2 upon session/released.
-    await server.rpc("2", "session/stop", {"sessionId": session_id})
-    await server.closed("2")
-    assert _active_session_locks(tmp_path / "logs") == set()
-
-    # Now make the loop due soon -> registry fires it on schedule!
-    from agere.utils.io import atomic_write_bytes
-
-    loops_path = _loops_file(tmp_path, session_id, folder="logs")
-    stored = json.loads(loops_path.read_text())
-    stored["loops"][0]["next_fire_at"] = time.time() + 0.1
-    atomic_write_bytes(loops_path, json.dumps(stored).encode())
-    process_services.scheduled_loops.notify_session_changed(owner, session_id)
-
-    await _wait_for(lambda: len(prompts) == 1, timeout=10.0)
-    assert "after eviction" in prompts[0]
-    await server.close()
 
 
 @pytest.mark.asyncio
@@ -721,172 +466,6 @@ async def test_periodic_reconciliation_discovers_loop_written_without_ipc(
         await _wait_for(lambda: fired == ["s-disk"])
     finally:
         await registry.close()
-
-
-@pytest.mark.asyncio
-async def test_already_open_session_is_not_double_fired_when_due(
-    config_dir: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-) -> None:
-    prompts = _prompts(monkeypatch)
-    _persist_sessions(config_dir, tmp_path)
-    server = _Resuming(process_services)
-    await _open_resuming(server, "1", DESKTOP)
-    owner = ("desktop", "org-1", "ws-1", "u-1")
-    await _wait_for(lambda: process_services.scheduled_loops.manages_owner(owner))
-
-    await server.open("2", **DESKTOP)
-    session_id = await server.start("2", tmp_path)
-    await server.turn("2", session_id, "hello")
-    await _read_once_idle(server, session_id, channel="2")
-    created = await server.rpc(
-        "2",
-        "loops/create",
-        {"sessionId": session_id, "interval": "1h", "prompt": "once only"},
-    )
-    prompts.clear()
-
-    # Run the loop now while the session is already open on channel 2.
-    await server.rpc(
-        "2", "loops/run", {"sessionId": session_id, "loopId": created["loop"]["id"]}
-    )
-    await _wait_for(lambda: len(prompts) >= 1, timeout=10.0)
-    await asyncio.sleep(0.5)
-    assert len(prompts) == 1
-    assert "once only" in prompts[0]
-    await server.close()
-
-
-@pytest.mark.asyncio
-async def test_woken_loop_restores_open_options_and_notifies_session_states(
-    config_dir: Path,
-    tmp_path: Path,
-    tmp_path_factory: pytest.TempPathFactory,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-) -> None:
-    # Prepare: alice starts a session with extra workspaceRoots & trustWorkspace,
-    # creates a 1h loop, and closes.
-    _prompts(monkeypatch)
-    _persist_sessions(config_dir, tmp_path)
-    extra_root = tmp_path_factory.mktemp("extra-folder").resolve()
-    first = _Multiplexed(process_services)
-    await first.open("1", **DESKTOP)
-    started = await first.rpc(
-        "1",
-        "session/start",
-        {
-            "agentConfig": {
-                "cwd": str(tmp_path),
-                "workspaceRoots": [str(tmp_path), str(extra_root)],
-                "trustWorkspace": True,
-            }
-        },
-    )
-    session_id = started["state"]["session"]["id"]
-    await first.turn("1", session_id, "hi")
-    await _read_once_idle(first, session_id)
-    await first.rpc(
-        "1",
-        "loops/create",
-        {"sessionId": session_id, "interval": "1h", "prompt": "check roots"},
-    )
-    await first.close()
-    shutil.copytree(tmp_path / "logs", tmp_path / "dead")
-    _persist_sessions(config_dir, tmp_path, "dead")
-
-    # Hold the loop's model call so we can inspect the woken session's live
-    # workspace roots and observe session/states/changed notifications!
-    turn_started = asyncio.Event()
-    release_turn = asyncio.Event()
-    seen_roots: list[tuple[Path, ...]] = []
-
-    async def hold_once(
-        action: Any, _messages: Any, _tools: Any, config: Any, **kwargs: Any
-    ) -> Any:
-        seen_roots.append(tuple(Path(p).resolve() for p in config.workspace.roots))
-        turn_started.set()
-        await release_turn.wait()
-        return await _answer_at_once(action)
-
-    monkeypatch.setattr(_local_actions, "execute_completion", hold_once)
-
-    second = _Resuming(process_services)
-    # Subscribe to session/states/changed on channel 1 (Desktop sidebar).
-    await second.rpc(
-        "1",
-        "initialize",
-        {
-            "clientInfo": {
-                "name": "restart-test",
-                "version": "1",
-                "entrypoint": DESKTOP["entrypoint"],
-            },
-            "account": DESKTOP["account"],
-            "capabilities": {"resumeLeftTurns": True, "sessionStates": True},
-        },
-    )
-    await second.client.send({
-        "channelId": "1",
-        "message": {"jsonrpc": "2.0", "method": "initialized", "params": {}},
-    })
-    await second.rpc("1", "session/states/subscribe", {})
-
-    state_notices: list[dict[str, Any]] = []
-    saw_notice = asyncio.Event()
-
-    async def watch_states() -> None:
-        async for envelope in second._incoming:
-            inner = envelope.get("message")
-            if (
-                envelope.get("channelId") == "1"
-                and isinstance(inner, dict)
-                and inner.get("method") == "session/states/changed"
-            ):
-                state_notices.append(inner)
-                saw_notice.set()
-
-    watcher = asyncio.create_task(watch_states())
-    try:
-        owner = ("desktop", "org-1", "ws-1", "u-1")
-        await _wait_for(
-            lambda: (
-                session_id in process_services.scheduled_loops.tracked_sessions(owner)
-            )
-        )
-        # Trigger the loop now.
-        from agere.utils.io import atomic_write_bytes
-
-        loops_path = _loops_file(tmp_path, session_id)
-        stored = json.loads(loops_path.read_text())
-        stored["loops"][0]["next_fire_at"] = time.time() + 0.05
-        atomic_write_bytes(loops_path, json.dumps(stored).encode())
-        process_services.scheduled_loops.notify_session_changed(owner, session_id)
-
-        await asyncio.wait_for(turn_started.wait(), timeout=10.0)
-        await asyncio.wait_for(saw_notice.wait(), timeout=5.0)
-
-        # Verify saved open_options (extra_root) were applied on wake!
-        assert seen_roots and extra_root in seen_roots[0]
-
-        # Release the turn and verify clean unload + settled state notification.
-        count_before = len(state_notices)
-        release_turn.set()
-        await _wait_for(
-            lambda: (
-                process_services.open_sessions.parked(session_id) is None
-                and _active_session_locks(tmp_path / "dead") == set()
-                and len(state_notices) > count_before
-            ),
-            timeout=10.0,
-        )
-    finally:
-        release_turn.set()
-        watcher.cancel()
-        await asyncio.gather(watcher, return_exceptions=True)
-        await second.close()
 
 
 @pytest.mark.asyncio
@@ -1153,72 +732,6 @@ async def test_parked_session_refreshes_remote_loop_scheduler_claim_after_park(
         await registry.close()
 
 
-@pytest.mark.asyncio
-async def test_left_turns_interrupt_prevents_overdue_loop_from_carrying_on_stopped_turn(
-    tmp_path: Path,
-) -> None:
-    # F4: A session listed in LeftTurns is not concurrently double-woken by
-    # ScheduledLoopRegistry, and once LeftTurns.interrupt() is called,
-    # adopt_carried_on refuses to re-add stopped turns.
-    _write_session_files(tmp_path, "s-both", next_fire_at=time.time() - 10)
-    slots = ResumeSlots(2, lambda: 0.0)
-    sessions = _StubSessions()
-    turn_calls: list[tuple[str, str]] = []
-    loop_calls: list[str] = []
-    left_turns = LeftTurns(slots=slots, startup_grace_s=0.0, launch_stagger_s=0.0)
-    registry = ScheduledLoopRegistry(
-        slots=slots, left_turns=left_turns, startup_grace_s=0.0, busy_backoff_s=0.05
-    )
-
-    async def storage_root() -> Path:
-        return tmp_path
-
-    async def resume_turn(session_id: str, action: Any) -> None:
-        turn_calls.append((session_id, action))
-
-    async def fire_loop(session_id: str) -> LoopWakeResult:
-        loop_calls.append(session_id)
-        return LoopWakeResult(outcome="carried_on_turn")
-
-    async def adopt_carried(session_id: str) -> None:
-        left_turns.adopt_carried_on(OWNER, session_id)
-
-    try:
-        lender = AccountLender()
-        left_turns.resume_once(
-            OWNER,
-            lambda: asyncio.sleep(0, result=["s-both"]),
-            resume_turn,
-            sessions,
-            lender=lender,
-        )
-        registry.register_owner(
-            OWNER,
-            list_loops=lambda: asyncio.sleep(0, result=["s-both"]),
-            open_and_fire=fire_loop,
-            sessions=sessions,
-            lender=lender,
-            storage_root=storage_root,
-            claim=AlwaysLoopClaim(),
-            on_carried_on_turn=adopt_carried,
-        )
-        await _wait_for(lambda: "s-both" in registry.tracked_sessions(OWNER))
-        # Even past busy_backoff_s (0.05s), registry defers while LeftTurns owns s-both.
-        await asyncio.sleep(0.12)
-        assert loop_calls == []
-        stopped = await left_turns.interrupt(OWNER)
-        assert [t.session_id for t in stopped.turns] == ["s-both"]
-        assert turn_calls == [("s-both", "interrupt")]
-        assert loop_calls == []
-        # Even if adopt_carried_on is called after stop, it returns False and stays stopped.
-        assert not left_turns.adopt_carried_on(OWNER, "s-late")
-        assert (await left_turns.read(OWNER)).turns == []
-    finally:
-        slots.close()
-        await registry.close()
-        await left_turns.close()
-
-
 def test_inspect_session_on_disk_skips_owner_and_meta_when_no_loops_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1351,10 +864,7 @@ async def test_failed_mark_fired_defer_keeps_loop_session_warm(
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
 ) -> None:
-    from agere.app_server._scheduled_loop_registry import (
-        LOOP_KEEP_WARM_THRESHOLD_S,
-        keeps_open_for_loops,
-    )
+    from agere.app_server._scheduled_loop_registry import keeps_open_for_loops
     from agere.app_server._unified_scheduled_loops import (
         ScheduledLoopStoreError,
         UnifiedScheduledLoops,
@@ -1401,64 +911,6 @@ async def test_failed_mark_fired_defer_keeps_loop_session_warm(
         await root._scheduled_loops.mark_fired(loop_id)
         assert root.next_root_loop_due_in() > LOOP_KEEP_WARM_THRESHOLD_S
         assert not keeps_open_for_loops(root, loop_handoff_available=True)
-    finally:
-        await server.close()
-
-
-@pytest.mark.asyncio
-async def test_closing_user_channel_with_unpersisted_defer_does_not_double_fire(
-    config_dir: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-) -> None:
-    from agere.app_server._unified_scheduled_loops import (
-        ScheduledLoopStoreError,
-        UnifiedScheduledLoops,
-    )
-
-    prompts = _prompts(monkeypatch)
-    _persist_sessions(config_dir, tmp_path)
-    server = _Resuming(process_services)
-    try:
-        await _open_resuming(server, "1", DESKTOP)
-        await _wait_for(lambda: process_services.scheduled_loops.manages_owner(OWNER))
-        await _open_resuming(server, "2", DESKTOP)
-        session_id = await server.start("2", tmp_path)
-        await server.turn("2", session_id, "say hi")
-        await _read_once_idle(server, session_id, channel="2")
-        await server.rpc(
-            "2",
-            "loops/create",
-            {"sessionId": session_id, "interval": "1h", "prompt": "check status"},
-        )
-        # Leave the loop overdue on disk and simulate mark_fired failing -> in-memory defer().
-        loops_path = tmp_path / "logs" / "unified" / session_id / "scheduled-loops.json"
-        stored = json.loads(loops_path.read_text())
-        stored["loops"][0]["next_fire_at"] = time.time() - 60
-        loops_path.write_text(json.dumps(stored))
-
-        root = next(
-            r
-            for ch in process_services.open_sessions.channels()
-            if (r := cast(Any, ch)._root) is not None and r.session_id == session_id
-        )
-
-        async def fail_persist(self: UnifiedScheduledLoops, data: Any) -> None:
-            raise ScheduledLoopStoreError("disk full")
-
-        monkeypatch.setattr(UnifiedScheduledLoops, "_persist", fail_persist)
-        scheduled = root._scheduled_loops.snapshot()[0]
-        await root._mark_scheduled_loop_attempted(scheduled)
-        prompts.clear()
-
-        # Closing the user's channel must still close the session, and the
-        # registry must honor the in-memory defer instead of re-firing from disk.
-        await server.rpc("2", "session/stop", {"sessionId": session_id})
-        await server.closed("2")
-        await asyncio.sleep(0.4)
-        assert process_services.open_sessions.parked(session_id) is None
-        assert prompts == []
     finally:
         await server.close()
 

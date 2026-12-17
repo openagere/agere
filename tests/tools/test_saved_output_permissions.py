@@ -97,7 +97,7 @@ def _outside(result: PermissionContext | None) -> list[str]:
     "command", ["jq '.x' {output}", "grep -n x {output}", "head -c 100 {output} | jq ."]
 )
 def test_bash_reads_the_saved_outputs_unasked(session: _Session, command: str) -> None:
-    result = session.bash(command.format(output=session.output))
+    result = session.bash(command.format(output=session.output.as_posix()))
 
     assert isinstance(result, PermissionContext)
     assert result.permission is ToolPermission.ALWAYS
@@ -110,13 +110,13 @@ def test_bash_reads_the_saved_outputs_unasked(session: _Session, command: str) -
 def test_bash_writes_to_the_saved_outputs_still_ask(
     session: _Session, command: str
 ) -> None:
-    result = session.bash(command.format(output=session.output))
+    result = session.bash(command.format(output=session.output.as_posix()))
 
     assert str(session.output) in _outside(result)
 
 
 def test_bash_reads_of_another_session_still_ask(session: _Session) -> None:
-    result = session.bash(f"jq '.x' {session.other_output}")
+    result = session.bash(f"jq '.x' {session.other_output.as_posix()}")
 
     assert _outside(result) == [str(session.other_output)]
 
@@ -133,9 +133,12 @@ def test_bash_reads_of_another_session_still_ask(session: _Session) -> None:
 def test_bash_paths_that_may_leave_the_saved_outputs_still_ask(
     session: _Session, path: str
 ) -> None:
-    (session.saved / "link.json").symlink_to(session.secret)
+    try:
+        (session.saved / "link.json").symlink_to(session.secret)
+    except (OSError, NotImplementedError) as err:
+        pytest.skip(f"this host cannot create symlinks: {err}")
 
-    result = session.bash(f"head -n 5 {path.format(saved=session.saved)}")
+    result = session.bash(f"head -n 5 {path.format(saved=session.saved.as_posix())}")
 
     assert _outside(result)
 
@@ -143,7 +146,7 @@ def test_bash_paths_that_may_leave_the_saved_outputs_still_ask(
 def test_bash_loop_over_the_saved_outputs_still_asks(session: _Session) -> None:
     result = session.bash(
         'for field in a b c; do echo "== $field =="; '
-        f"jq -r --arg f \"$field\" '.[$f]' {session.output}; done"
+        f"jq -r --arg f \"$field\" '.[$f]' {session.output.as_posix()}; done"
     )
 
     assert isinstance(result, PermissionContext)

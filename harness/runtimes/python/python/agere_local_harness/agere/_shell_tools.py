@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 import json
 import logging
@@ -11,6 +12,15 @@ from typing import cast
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
 from agere_local_harness._native import restored_bash_call
+from agere_local_harness.agere import _sandbox_helper
+from agere_local_harness.agere._runtime_config import LocalRuntimeAdapterConfig
+from agere_local_harness.agere._sandbox import (
+    SandboxAdapter,
+    SandboxToolError,
+    SandboxToolTimeoutError,
+    run_helper,
+)
+from agere_local_harness.agere._windows_path import with_registry_path
 from agere_local_harness.protocol import (
     RustAction,
     RustBashTimeoutSettings,
@@ -22,15 +32,6 @@ from agere_local_harness.protocol import (
     RustToolSucceededEvent,
     RustToolSuccessResult,
 )
-from agere_local_harness.agere import _sandbox_helper
-from agere_local_harness.agere._runtime_config import LocalRuntimeAdapterConfig
-from agere_local_harness.agere._sandbox import (
-    SandboxAdapter,
-    SandboxToolError,
-    SandboxToolTimeoutError,
-    run_helper,
-)
-from agere_local_harness.agere._windows_path import with_registry_path
 
 SANDBOX_TIMEOUT_RESERVE_SECONDS = 30.0
 """Time the sandbox helper gets past the command's own timeout to report it."""
@@ -163,6 +164,7 @@ class ShellSession:
 class SpawnedShell:
     process: _sandbox_helper.ShellProcess
     output_encoding: str
+    close_tree: Callable[[], None] | None = None
 
 
 class BashArgs(BaseModel):
@@ -233,6 +235,7 @@ async def run_bash(
             command=args.command,
             timeout_seconds=args.timeout_seconds,
             output_encoding=spawned.output_encoding,
+            close_tree=spawned.close_tree,
             timeout_advice=timeout_advice or "",
         )
     )
@@ -360,6 +363,35 @@ async def _spawn_bash_command(
         )
         env = _sandbox_helper.shell_env(login.env, {}, windows=False)
         argv = [*argv[:-1], login.command(argv[-1])]
+    if sys.platform == "win32":
+        from agere_local_harness.agere._processes._windows_job import (
+            CREATE_SUSPENDED,
+            WindowsJob,
+            resume_primary_thread,
+        )
+
+        job = WindowsJob()
+        process = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=config.workspace.cwd,
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                creationflags=CREATE_SUSPENDED,
+            )
+            job.adopt(process.pid)
+            resume_primary_thread(process.pid)
+            return SpawnedShell(process, "utf-8", job.close)
+        except BaseException:
+            job.close()
+            if process is not None:
+                with suppress(ProcessLookupError, OSError):
+                    process.kill()
+                await process.wait()
+            raise
     process = await _sandbox_helper.spawn_shell(
         argv, cwd=str(config.workspace.cwd), env=env
     )
@@ -371,9 +403,7 @@ def _shell_argv(
 ) -> list[str]:
     match config.command_environment:
         case "unix" if sys.platform != "win32":
-            from agere_local_harness.agere._processes._posix import (
-                PosixTerminalBackend,
-            )
+            from agere_local_harness.agere._processes._posix import PosixTerminalBackend
 
             shell = PosixTerminalBackend().resolve_shell(config.shell, env)
             return [shell, "-c", command]

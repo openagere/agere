@@ -276,7 +276,7 @@ expression: reviewable(snapshot)
           "- In regex (`-match`, `-replace`, `-split`, `Select-String`) and in Python, JavaScript or JSON code, a backslash is an escape: match a literal path with `Select-String -SimpleMatch` or `[regex]::Escape(...)`, and in code passed to `python -c` or `node -e` use single-quoted strings with forward slashes, such as `'C:/My Dir/file.txt'`.",
           "- Run a program by a quoted path with the call operator: `& 'C:\\Program Files\\nodejs\\node.exe' --version`.",
           "- Standard output and standard error are captured separately. Read `returncode` to determine whether the command succeeded.",
-          "- The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`.",
+          "- Never poll background work with shell sleeps or `Start-Sleep`: a sleeping shell cannot wake on completion. Preserve the command exit code when redirecting output or using pipelines. The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`.",
           "- Prefer `read_file`, `write_file`, and `edit` over shell equivalents when they can perform the operation directly."
         ]
       },
@@ -559,7 +559,7 @@ expression: reviewable(snapshot)
           "- In regex (`-match`, `-replace`, `-split`, `Select-String`) and in Python, JavaScript or JSON code, a backslash is an escape: match a literal path with `Select-String -SimpleMatch` or `[regex]::Escape(...)`, and in code passed to `python -c` or `node -e` use single-quoted strings with forward slashes, such as `'C:/My Dir/file.txt'`.",
           "- Run a program by a quoted path with the call operator: `& 'C:\\Program Files\\nodejs\\node.exe' --version`.",
           "- Standard output and standard error are captured separately. Read `returncode` to determine whether the command succeeded.",
-          "- The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`.",
+          "- Never poll background work with shell sleeps or `Start-Sleep`: a sleeping shell cannot wake on completion. Preserve the command exit code when redirecting output or using pipelines. The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`.",
           "- Prefer `read_file`, `write_file`, and `edit` over shell equivalents when they can perform the operation directly."
         ]
       },
@@ -709,7 +709,7 @@ expression: reviewable(snapshot)
         "namespace": "process",
         "name": "output"
       },
-      "description": "Read terminal output from a background process. Cursors and byte limits refer to raw stored terminal bytes. To read on, pass `cursor` set to the previous result's `nextCursor`. To wait, set `waitMs` (at most 30000); it returns when output arrives, the process exits, or the time runs out. `from: \"end\"` reads the current newest page without waiting.",
+      "description": "Read terminal output from a background process. Cursors and byte limits refer to raw stored terminal bytes. The cursor defaults to 0. Always pass the previous `nextCursor` as `cursor` when polling: existing bytes return immediately, and repeated stale waits stop the program. To wait, set `waitMs` (at most 30000); it returns when output arrives, the process exits, or the time runs out. `from: \"end\"` reads the current newest page without waiting.",
       "input_schema": {
         "type": "object",
         "additionalProperties": false,

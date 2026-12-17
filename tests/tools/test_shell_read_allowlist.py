@@ -20,6 +20,14 @@ from agere_local_harness.agere import _protected_paths_main_scan, protected_targ
 _DATA = Path(__file__).parent / "data"
 
 
+def _set_home(monkeypatch: pytest.MonkeyPatch, home: str) -> None:
+    """Name ``home`` as the home folder on any host: ``HOME`` on POSIX,
+    ``USERPROFILE`` on Windows, which is what ``expanduser`` reads.
+    """
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, home)
+
+
 def _entries(name: str) -> list[str]:
     text = (_DATA / name).read_text(encoding="utf-8")
     return [entry.strip("\n") for entry in text.split("\n=====\n") if entry.strip()]
@@ -292,15 +300,17 @@ def test_git_add_from_the_home_folder_spelled_absolute_is_held(
     *Assert*: Off the allowlist.
     """
     home = tmp_path / "home"
-    monkeypatch.setenv("HOME", str(home))
+    # The line is POSIX shell text: a Windows backslash there is an escape.
+    spelled = home.as_posix()
+    _set_home(monkeypatch, spelled)
     line = command.format(
-        home=home,
-        parent=home.parent,
+        home=spelled,
+        parent=home.parent.as_posix(),
         name=home.name,
-        upper=str(home).upper(),
-        upper_parent=str(home.parent).upper(),
-        relative=str(home).lstrip("/"),
-        relative_parent=str(home.parent).lstrip("/"),
+        upper=spelled.upper(),
+        upper_parent=home.parent.as_posix().upper(),
+        relative=spelled.lstrip("/"),
+        relative_parent=home.parent.as_posix().lstrip("/"),
     )
     assert not shell_line_reads_only(line)
 
@@ -359,8 +369,9 @@ def test_a_line_writes_nothing_only_when_allowlisted_without_a_git_write(
 def test_git_add_in_home_is_held_whatever_the_spelling_of_home(
     spelling: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("HOME", spelling.format(base=tmp_path))
-    assert not shell_line_reads_only(f"git -C {tmp_path}/home add .bashrc")
+    # The line is POSIX shell text: a Windows backslash there is an escape.
+    _set_home(monkeypatch, spelling.format(base=tmp_path.as_posix()))
+    assert not shell_line_reads_only(f"git -C {tmp_path.as_posix()}/home add .bashrc")
     assert not shell_line_reads_only("git -C ~ add .bashrc")
 
 
@@ -368,6 +379,7 @@ def test_git_add_in_home_is_held_in_either_unicode_form(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     name = "\u00e9t\u00e9"
-    monkeypatch.setenv("HOME", f"{tmp_path}/{unicodedata.normalize('NFC', name)}")
+    base = tmp_path.as_posix()
+    _set_home(monkeypatch, f"{base}/{unicodedata.normalize('NFC', name)}")
     decomposed = unicodedata.normalize("NFD", name)
-    assert not shell_line_reads_only(f"git -C {tmp_path}/{decomposed} add .bashrc")
+    assert not shell_line_reads_only(f"git -C {base}/{decomposed} add .bashrc")

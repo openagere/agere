@@ -28,6 +28,7 @@ from agere.core.config.schema import MergeFieldMetadata
 from agere.core.utils.merge import MergeStrategy
 from agere.permissions import OutsideWorkdirPolicy
 from tests.conftest import build_test_agere_config
+from tests.stubs.symlinks import symlink_or_skip
 
 
 def test_retired_settings_stay_loadable_and_are_deprecated_in_public_schema() -> None:
@@ -1391,11 +1392,11 @@ def test_a_retargeted_skill_paths_symlink_resolves_to_its_new_target(
     first.mkdir()
     second.mkdir()
     link = tmp_path / "team-skills"
-    link.symlink_to(first)
+    symlink_or_skip(link, first)
 
     before = build_test_agere_config(skill_paths=[link]).skill_paths
     link.unlink()
-    link.symlink_to(second)
+    symlink_or_skip(link, second)
     after = build_test_agere_config(skill_paths=[link]).skill_paths
 
     assert before == [first.resolve()]
@@ -1409,11 +1410,11 @@ def test_a_retargeted_save_dir_symlink_resolves_to_its_new_target(
     first.mkdir()
     second.mkdir()
     link = tmp_path / "sessions"
-    link.symlink_to(first)
+    symlink_or_skip(link, first)
 
     before = SessionLoggingConfig(save_dir=str(link)).save_dir
     link.unlink()
-    link.symlink_to(second)
+    symlink_or_skip(link, second)
     after = SessionLoggingConfig(save_dir=str(link)).save_dir
 
     assert before == str(first.resolve())

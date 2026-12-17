@@ -189,8 +189,9 @@ async def test_collect_layer_values_hides_the_unset_threshold(
     values = await collect_layer_values([defaults], make_config())
 
     assert "auto_compact_threshold" not in values
+    # Only the default model sets a threshold of its own.
     assert [path for path in values if path.endswith("/auto_compact_threshold")] == [
-        "/models/mistral-large-4-0/auto_compact_threshold"
+        "/models/gpt-4.1/auto_compact_threshold"
     ]
     assert "/models/mistral-medium-3.5/auto_compact_threshold" not in values
 
@@ -417,16 +418,17 @@ def test_field_wire_serializes_origin_and_locked() -> None:
 
 
 @pytest.mark.asyncio
-async def test_locking_layers_are_the_environment_and_admin_above_the_target(
+async def test_locking_layers_are_the_environment_above_the_target(
     config_dir: Path,
 ) -> None:
     from agere.core.config import build_default_orchestrator
 
+    # The default stack has no admin layer: the environment is the only unwritable one.
     orchestrator = await build_default_orchestrator()
 
-    assert locking_layers(orchestrator) == {"environment", "admin"}
-    # The session override sits above the environment.
-    assert locking_layers(orchestrator, OverridesLayer.NAME) == {"admin"}
+    assert locking_layers(orchestrator) == {"environment"}
+    # The session override sits above the environment, and nothing above it locks.
+    assert locking_layers(orchestrator, OverridesLayer.NAME) == frozenset()
 
 
 @pytest.mark.asyncio

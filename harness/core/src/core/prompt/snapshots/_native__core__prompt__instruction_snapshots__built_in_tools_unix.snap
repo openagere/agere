@@ -268,7 +268,7 @@ expression: reviewable(snapshot)
         "$multiline": [
           "Run a shell command and capture stdout, stderr, and its return code.",
           "",
-          "The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`."
+          "Never poll background work with shell sleeps or `Start-Sleep`: a sleeping shell cannot wake on completion. Preserve the command exit code when redirecting output or using pipelines. The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`."
         ]
       },
       "parameters": {
@@ -542,7 +542,7 @@ expression: reviewable(snapshot)
         "$multiline": [
           "Run a shell command and capture stdout, stderr, and its return code.",
           "",
-          "The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`."
+          "Never poll background work with shell sleeps or `Start-Sleep`: a sleeping shell cannot wake on completion. Preserve the command exit code when redirecting output or using pipelines. The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`."
         ]
       },
       "input_schema": {
@@ -691,7 +691,7 @@ expression: reviewable(snapshot)
         "namespace": "process",
         "name": "output"
       },
-      "description": "Read terminal output from a background process. Cursors and byte limits refer to raw stored terminal bytes. To read on, pass `cursor` set to the previous result's `nextCursor`. To wait, set `waitMs` (at most 30000); it returns when output arrives, the process exits, or the time runs out. `from: \"end\"` reads the current newest page without waiting.",
+      "description": "Read terminal output from a background process. Cursors and byte limits refer to raw stored terminal bytes. The cursor defaults to 0. Always pass the previous `nextCursor` as `cursor` when polling: existing bytes return immediately, and repeated stale waits stop the program. To wait, set `waitMs` (at most 30000); it returns when output arrives, the process exits, or the time runs out. `from: \"end\"` reads the current newest page without waiting.",
       "input_schema": {
         "type": "object",
         "additionalProperties": false,

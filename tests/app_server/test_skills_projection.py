@@ -22,6 +22,7 @@ from agere.app_server._skills import (
 from agere.core.skills.manager import SkillManager
 from agere.core.skills.models import SkillInfo, SkillScope, SkillSource
 from tests.conftest import build_test_agere_config
+from tests.stubs.symlinks import symlink_or_skip
 
 if TYPE_CHECKING:
     from agere_local_harness.protocol import RustPluginContextDefinition
@@ -282,7 +283,7 @@ def test_a_symlinked_duplicate_is_still_the_same_skill(tmp_path: Path) -> None:
     """
     real = _write_skill(tmp_path / "plugin", "deploy")
     link = tmp_path / "link"
-    link.symlink_to(real.parent, target_is_directory=True)
+    symlink_or_skip(link, real.parent, target_is_directory=True)
     plugin_skill = _skill("deploy", path=real)
 
     projection = project_core_skills(
@@ -401,7 +402,10 @@ def test_denying_the_skill_tool_denies_plugin_skills_too(tmp_path: Path) -> None
 
 
 @pytest.mark.usefixtures("config_dir")
-@pytest.mark.parametrize(("registry", "winner"), [(False, "host"), (True, "project")])
+# The registry flag never reorders files: a configured skill path ranks above the
+# sandbox's project skills with it on or off (ADR 0021: registry skills rank after
+# every file).
+@pytest.mark.parametrize(("registry", "winner"), [(False, "host"), (True, "host")])
 def test_a_sandbox_ranks_its_project_skills_as_the_host_ranks_its_own(
     tmp_path: Path, registry: bool, winner: str
 ) -> None:

@@ -366,7 +366,9 @@ def test_the_title_model_turns_thinking_off_only_when_offered(
     base = build_test_agere_config()
     active = base.get_active_model()
     model = active.model_copy(update={"thinking_levels": thinking_levels})
-    config = build_test_agere_config(models=[model], active_model=model.alias)
+    config = build_test_agere_config(
+        models=[model], active_model=model.alias, providers=base.providers
+    )
 
     # Do
     chosen, provider, thinking = title_model(config)
@@ -385,6 +387,7 @@ def test_the_title_model_prefers_utility_models_title() -> None:
     config = build_test_agere_config(
         models=[active, titles],
         active_model=active.alias,
+        providers=base.providers,
         utility_models={"title": "titles"},
     )
 

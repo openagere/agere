@@ -75,10 +75,16 @@ def exec_rust_cli(
     env.update(selected)
     if sys.platform == "win32":
         # execvpe does not overlay the process on Windows; run and forward the code.
+        import signal
         import subprocess
 
         argv = [str(binary), *passthrough]
-        returncode = subprocess.run(argv, env=env).returncode
+        # Both processes receive console Ctrl+C. Only the TUI should act on it.
+        previous = signal.signal(signal.SIGINT, lambda *_: None)
+        try:
+            returncode = subprocess.run(argv, env=env).returncode
+        finally:
+            signal.signal(signal.SIGINT, previous)
         # Windows reports the NTSTATUS unsigned here and signed in shells.
         if returncode & 0xFFFFFFFF == _STATUS_DLL_NOT_FOUND:
             print(

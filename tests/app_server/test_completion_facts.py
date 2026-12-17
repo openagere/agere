@@ -160,6 +160,9 @@ def test_the_gateway_gpt_5_5_reads_no_images(
         api_base="https://internal-ai-gateway.mistralai.com",
         backend=Backend.GENERIC,
         api_style="openai",
+        # The gateway is configured to take tool-result images; a provider that
+        # does not set this sends each image as ``[Image]``.
+        tool_result_images=True,
     )
     model = _model(name)
 
@@ -578,7 +581,10 @@ class _CountingFetcher:
 
 
 def _keyed_provider() -> ProviderConfig:
-    return _provider().model_copy(update={"api_key_env_var": _KEY_VAR})
+    # Only an Anthropic-style route has a model catalogue; an OpenAI-style one asks none.
+    return _provider(backend=Backend.GENERIC, api_style="anthropic").model_copy(
+        update={"api_key_env_var": _KEY_VAR}
+    )
 
 
 @pytest.fixture
@@ -598,7 +604,7 @@ def catalogue(monkeypatch: pytest.MonkeyPatch) -> _CountingFetcher:
 def test_the_catalogue_fills_what_the_model_leaves_unset(
     catalogue: _CountingFetcher,
 ) -> None:
-    """*Prepare*: A Mistral provider whose catalogue knows the model's window.
+    """*Prepare*: An Anthropic-style provider whose catalogue knows the model's window.
     *Do*: Compile the session's facts twice.
     *Assert*: The window comes from the catalogue, asked once; the facts match a
     model declaring that window, and its own image setting still wins.
@@ -993,11 +999,10 @@ def test_off_on_a_model_that_always_reasons_is_left_to_the_provider() -> None:
 @pytest.mark.parametrize(
     ("provider", "user_agent"),
     [
-        (_provider(), f"mistral-client-python/Agere/{__version__}"),
         (
             _provider(backend=Backend.GENERIC, api_style="anthropic"),
             f"Agere/{__version__}",
-        ),
+        )
     ],
 )
 async def test_the_catalogue_lookup_identifies_agere(
@@ -1029,7 +1034,7 @@ async def test_the_catalogue_lookup_sends_env_headers_of_the_running_session(
     monkeypatch.setenv(_KEY_VAR, "test-key")
     monkeypatch.setenv("PROJECT_ID", "process")
     monkeypatch.setenv("GATEWAY_TOKEN", "process-token")
-    provider = _provider().model_copy(
+    provider = _provider(backend=Backend.GENERIC, api_style="anthropic").model_copy(
         update={
             "api_key_env_var": _KEY_VAR,
             "env_http_headers": {

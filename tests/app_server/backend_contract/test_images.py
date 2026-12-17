@@ -126,6 +126,17 @@ async def test_a_model_that_reads_images_sees_the_image_file_it_reads(
     config = backend_contract_session.resources.config
     await config.update(
         {
+            "providers": [
+                {
+                    "name": "mistral",
+                    "api_base": "https://api.mistral.ai/v1",
+                    "api_key_env_var": "MISTRAL_API_KEY",
+                    "api_style": "openai",
+                    # Tool-result images go in the tool message only when the
+                    # provider takes them; otherwise each is sent as ``[Image]``.
+                    "tool_result_images": True,
+                }
+            ],
             "models": [
                 {
                     "name": "mistral-medium-latest",

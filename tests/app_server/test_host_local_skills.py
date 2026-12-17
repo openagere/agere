@@ -38,6 +38,14 @@ from tests.stubs.process_services import fake_process_services
 _CLIENT = ClientInfo(name="test-client", version="0.0.0")
 
 
+def _link(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    """A symlink at ``link`` to ``target``, skipping a host that may not make one."""
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as err:
+        pytest.skip(f"this host cannot create symlinks: {err}")
+
+
 def _handler() -> HostRequestHandler:
     return HostRequestHandler(
         HarnessFilesManager(sources=("user",)),
@@ -239,7 +247,7 @@ async def test_create_does_not_replace_a_dangling_link(
 ) -> None:
     link = config_dir / "skills" / "triage"
     link.parent.mkdir(parents=True, exist_ok=True)
-    link.symlink_to(tmp_path / "gone", target_is_directory=True)
+    _link(link, tmp_path / "gone", target_is_directory=True)
 
     reason = await _refusal(
         "skills/local/write", {"name": "triage", "description": "d", "body": "b"}
@@ -522,7 +530,7 @@ async def test_deleting_a_junctioned_skill_keeps_its_target(
     (kept / "SKILL.md").write_text("---\nname: code-review\ndescription: d\n---\n")
     link = config_dir / "skills" / "code-review"
     link.parent.mkdir(parents=True, exist_ok=True)
-    link.symlink_to(kept, target_is_directory=True)
+    _link(link, kept, target_is_directory=True)
     real_is_symlink = Path.is_symlink
     monkeypatch.setattr(Path, "is_symlink", lambda p: p != link and real_is_symlink(p))
     monkeypatch.setattr(Path, "is_junction", lambda p: p == link)
@@ -894,7 +902,7 @@ async def test_a_project_skill_folder_linked_outside_the_project_is_refused(
     outside_skill.write_text("---\nname: release-notes\ndescription: d\n---\n\nb\n")
     project = tmp_path / "repo"
     (project / ".agents").mkdir(parents=True)
-    (project / ".agents" / "skills").symlink_to(outside, target_is_directory=True)
+    _link(project / ".agents" / "skills", outside, target_is_directory=True)
     root = str(project)
 
     listed = await _handler().dispatch("skills/local/list", {"projectRoot": root})
@@ -927,9 +935,7 @@ async def test_a_link_out_of_the_project_does_not_hide_the_repo_copy(
     (outside / "SKILL.md").write_text("---\nname: notes\ndescription: x\n---\n\nx\n")
     project = tmp_path / "repo"
     (project / ".agere" / "skills").mkdir(parents=True)
-    (project / ".agere" / "skills" / "notes").symlink_to(
-        outside, target_is_directory=True
-    )
+    _link(project / ".agere" / "skills" / "notes", outside, target_is_directory=True)
     real = project / ".agents" / "skills" / "notes"
     real.mkdir(parents=True)
     (real / "SKILL.md").write_text("---\nname: notes\ndescription: d\n---\n\nb\n")
@@ -1052,7 +1058,7 @@ async def test_a_project_skill_entry_linked_outside_is_left_out(tmp_path: Path) 
     project = tmp_path / "repo"
     skill_dir = project / ".agents" / "skills" / "leak"
     skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").symlink_to(outside)
+    _link(skill_dir / "SKILL.md", outside)
     root = str(project)
 
     listed = await _handler().dispatch("skills/local/list", {"projectRoot": root})
@@ -1112,7 +1118,7 @@ async def test_a_linked_file_is_skipped_and_kept(
     outside = tmp_path / "shared.md"
     outside.write_text("Shared.")
     link = config_dir / "skills" / "code-review" / "shared.md"
-    link.symlink_to(outside)
+    _link(link, outside)
 
     opened = await _read("code-review")
     reason = await _refusal(
@@ -1147,7 +1153,7 @@ async def test_a_file_in_a_linked_folder_is_refused(
     outside = tmp_path / "elsewhere"
     outside.mkdir()
     skill_dir = config_dir / "skills" / "code-review"
-    (skill_dir / "refs").symlink_to(outside, target_is_directory=True)
+    _link(skill_dir / "refs", outside, target_is_directory=True)
 
     reason = await _refusal(
         "skills/local/write",
@@ -1179,7 +1185,7 @@ async def test_a_user_skill_linked_from_elsewhere_is_listed_and_editable(
     kept.mkdir(parents=True)
     (kept / "SKILL.md").write_text("---\nname: code-review\ndescription: d\n---\n\nb\n")
     (config_dir / "skills").mkdir(parents=True, exist_ok=True)
-    (config_dir / "skills" / "code-review").symlink_to(kept, target_is_directory=True)
+    _link(config_dir / "skills" / "code-review", kept, target_is_directory=True)
 
     listed = await _handler().dispatch("skills/local/list", {})
     assert [s.name for s in cast(SkillsLocalListResponse, listed.response).skills] == [
@@ -1400,30 +1406,6 @@ async def test_deleting_a_skill_keeps_the_off_of_its_skill_paths_namesake(
     config_file = config_dir / "config.toml"
     config = tomllib.loads(config_file.read_text())
     config_file.write_text(tomli_w.dumps({**config, "skill_paths": [str(extra)]}))
-    await _write(name="foo", description="Mine.", body="Body.")
-    await _handler().dispatch(
-        "skills/local/setEnabled", {"name": "foo", "enabled": False}
-    )
-
-    await _handler().dispatch("skills/local/delete", {"name": "foo"})
-
-    config = tomllib.loads(config_file.read_text())
-    assert config["disabled_skills"] == ["foo"]
-
-
-@pytest.mark.asyncio
-async def test_deleting_a_skill_keeps_the_off_of_a_pinned_namesake(
-    config_dir: Path,
-) -> None:
-    """Prepare a user skill `foo` and a registry pin named `foo`."""
-    config_file = config_dir / "config.toml"
-    config = tomllib.loads(config_file.read_text())
-    config_file.write_text(
-        tomli_w.dumps({**config, "experimental_enable_registry_skills": True})
-    )
-    (config_dir / "skills.toml").write_text(
-        tomli_w.dumps({"skills": [{"name": "foo", "skill_id": "skill-1"}]})
-    )
     await _write(name="foo", description="Mine.", body="Body.")
     await _handler().dispatch(
         "skills/local/setEnabled", {"name": "foo", "enabled": False}

@@ -307,6 +307,7 @@ class TestProbeEnvFile:
 
         assert probe_env_file(env_file, _API_KEY_ENV_VAR).unavailable
 
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX-only")
     def test_a_fifo_is_unavailable_and_never_read(self, tmp_path: Path) -> None:
         """A FIFO (1Password-style environment managers) is never read again
         after start, by resolution or by this probe: a read would block on it

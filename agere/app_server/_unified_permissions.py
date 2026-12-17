@@ -678,7 +678,7 @@ class PermissionConfig:
 
     def on_read(self, listener: Callable[[AgereConfigSchema, int], None]) -> None:
         """Call ``listener`` with the config files' config each time they are
-        read, and the ``time.monotonic_ns()`` the read began at.
+        read, and the ``time.perf_counter_ns()`` the read began at.
         """
         if listener not in self._listeners:
             self._listeners.append(listener)
@@ -695,7 +695,7 @@ class PermissionConfig:
         """Read the config files again when one changed since they were read,
         or when the session applied another config meanwhile.
         """
-        started = time.monotonic_ns()
+        started = time.perf_counter_ns()
         base = self._orchestrator.config
         file_layers = [
             layer

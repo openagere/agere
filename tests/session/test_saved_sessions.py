@@ -67,7 +67,9 @@ class TestRelocateSavedSession:
             "aaaaaaaa-1111", Path("/repo/worktrees/feature"), session_config
         )
 
-        assert updated["environment"]["working_directory"] == "/repo/worktrees/feature"
+        assert updated["environment"]["working_directory"] == str(
+            Path("/repo/worktrees/feature")
+        )
         assert updated["origin_directory"] == "/repo"
         # Untouched neighbours in the same block, and the rest of the record.
         assert updated["environment"]["shell"] == "zsh"
@@ -97,7 +99,9 @@ class TestRelocateSavedSession:
             "bbbbbbbb-2222", Path("/repo/worktrees/two"), session_config
         )
 
-        assert updated["environment"]["working_directory"] == "/repo/worktrees/two"
+        assert updated["environment"]["working_directory"] == str(
+            Path("/repo/worktrees/two")
+        )
         assert updated["origin_directory"] == "/repo"
 
     @pytest.mark.asyncio
@@ -121,8 +125,8 @@ class TestRelocateSavedSession:
         persisted = json.loads(
             (saved_session_dir / "meta.json").read_text(encoding="utf-8")
         )
-        assert (
-            persisted["environment"]["working_directory"] == "/repo/worktrees/feature"
+        assert persisted["environment"]["working_directory"] == str(
+            Path("/repo/worktrees/feature")
         )
         assert persisted["origin_directory"] == "/repo"
 

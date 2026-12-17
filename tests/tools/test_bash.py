@@ -53,6 +53,18 @@ from agere.core.tools.permissions import (
 from agere.core.utils import is_windows
 from agere.permissions import PathGrantScope, path_grant_pattern
 
+# The managed shell runs on POSIX-like platforms only: the tool refuses
+# there, so its tests have nothing to observe on Windows.
+_SHELL_KINDS = [
+    "legacy",
+    pytest.param(
+        "managed",
+        marks=pytest.mark.skipif(
+            is_windows(), reason="managed bash requires a POSIX-like platform"
+        ),
+    ),
+]
+
 
 @pytest.fixture
 def bash(tmp_path, monkeypatch):
@@ -199,7 +211,7 @@ def test_find_execution_predicate_does_not_override_denylist():
     assert "matches denylist pattern 'passwd'" in (permission.reason or "")
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("wrapper", ["eval", "exec"])
 def test_shell_wrappers_preserve_nested_denylist(shell_kind, wrapper):
     """A shell builtin must not downgrade its statically visible command to ASK."""
@@ -269,7 +281,7 @@ def test_legacy_bash_guardrail_sees_the_tokens_git_bash_runs(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     ("command", "named"),
     [
@@ -302,7 +314,7 @@ def test_a_relative_operand_after_a_cd_is_placed_from_the_cd_target(
     }
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -330,7 +342,7 @@ def test_allowlisted_readers_require_sensitive_file_approval(
     assert sensitive[0].label == "accessing sensitive files"
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_sensitive_file_approval_overrides_always_permission(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -376,7 +388,7 @@ def _resolve_always_shell_permission(
     return tool.resolve_permission(ExperimentalBashArgs(command=command))
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -408,7 +420,7 @@ def test_readers_off_the_default_allowlist_still_ask_for_sensitive_files(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command_template",
     [
@@ -437,7 +449,7 @@ def test_readers_off_the_default_allowlist_still_ask_outside_the_workdir(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -468,7 +480,7 @@ def test_allowed_sed_and_rg_run_on_ordinary_files(
     assert permission is None or permission.permission is ToolPermission.ALWAYS
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_shell_reader_uses_configured_sensitive_file_patterns(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -492,7 +504,7 @@ def test_shell_reader_uses_configured_sensitive_file_patterns(
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -538,7 +550,7 @@ def _wide_tree(root, directories: int) -> None:
         (nested / "notes.txt").touch()
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_recursive_glob_within_the_walk_budget_stays_automatic(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -550,7 +562,7 @@ def test_recursive_glob_within_the_walk_budget_stays_automatic(
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_recursive_glob_past_the_walk_budget_asks_for_the_exact_command(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -577,7 +589,7 @@ def test_recursive_glob_past_the_walk_budget_asks_for_the_exact_command(
     assert len(scanned) <= 60
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_a_wide_single_star_glob_also_spends_the_walk_budget(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -674,7 +686,7 @@ def test_a_walk_too_deep_to_recurse_makes_the_operand_unknowable(tmp_path, monke
     assert found is None
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_recursive_glob_finds_a_nested_sensitive_file(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -693,7 +705,7 @@ def test_recursive_glob_finds_a_nested_sensitive_file(
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_recursive_glob_reports_a_sensitive_file_inside_dependency_trees(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -712,7 +724,7 @@ def test_recursive_glob_reports_a_sensitive_file_inside_dependency_trees(
     assert "node_modules" in reported
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_a_trailing_recursive_glob_reads_the_files_below(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -734,7 +746,7 @@ def test_a_trailing_recursive_glob_reads_the_files_below(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_recursive_globs_in_one_command_share_one_walk_budget(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -752,7 +764,7 @@ def test_recursive_globs_in_one_command_share_one_walk_budget(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -788,7 +800,7 @@ def test_quoted_sensitive_file_grants_do_not_expand_literal_globs(
     assert [required.invocation_pattern for required in sensitive] == [str(literal)]
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_unrelated_glob_does_not_expand_a_quoted_sensitive_operand(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -811,7 +823,7 @@ def test_unrelated_glob_does_not_expand_a_quoted_sensitive_operand(
     assert [required.invocation_pattern for required in sensitive] == [str(literal)]
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command", ["grep .env.a[1] '.env.a[1]'", "grep -e .env.a[1] '.env.a[1]'"]
 )
@@ -834,7 +846,7 @@ def test_grep_pattern_glob_does_not_expand_an_equal_literal_file(
     assert sensitive == [str(literal)]
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command", ["cat .env.a[1] '.env.a[1]'", "grep -f .env.a[1] '.env.a[1]'"]
 )
@@ -858,7 +870,7 @@ def test_repeated_sensitive_file_operands_keep_each_occurrences_glob_policy(
     assert sensitive == {str(literal), str(expanded)}
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -889,7 +901,7 @@ def test_mixed_literal_and_live_globs_preserve_policy_option_operations(
     assert sensitive == expected
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command", ["grep -f.e?? ordinary.txt", "grep --file=.e?? ordinary.txt"]
 )
@@ -912,13 +924,16 @@ def test_attached_sensitive_file_options_expand_unquoted_globs(
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_shell_reader_checks_symlink_target_for_sensitive_files(
     shell_kind, tmp_path, monkeypatch
 ):
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".env").write_text("secret=value\n")
-    (tmp_path / "ordinary.txt").symlink_to(tmp_path / ".env")
+    try:
+        (tmp_path / "ordinary.txt").symlink_to(tmp_path / ".env")
+    except (OSError, NotImplementedError) as err:
+        pytest.skip(f"this host cannot create symlinks: {err}")
 
     permission = _resolve_default_shell_permission(shell_kind, "cat ordinary.txt")
 
@@ -930,7 +945,7 @@ def test_shell_reader_checks_symlink_target_for_sensitive_files(
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -953,7 +968,7 @@ def test_non_sensitive_allowlisted_read_remains_allowed(shell_kind, command):
     assert permission.permission is ToolPermission.ALWAYS
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -1009,7 +1024,7 @@ def test_actual_grep_option_syntax_keeps_sensitive_operands_gated(
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -1034,7 +1049,7 @@ def test_ambiguous_grep_pattern_option_keeps_possible_file_operands_gated(
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -1060,7 +1075,7 @@ def test_grep_sensitive_file_operands_require_approval(
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -1093,7 +1108,7 @@ def test_recursive_readers_require_approval(shell_kind, command, tmp_path, monke
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("permission", [ToolPermission.ASK, ToolPermission.ALWAYS])
 @pytest.mark.parametrize("command", ["grep -rn TODO .", "diff -r . other"])
 def test_recursive_readers_follow_disabled_sensitive_file_patterns(
@@ -1118,7 +1133,7 @@ def test_recursive_readers_follow_disabled_sensitive_file_patterns(
     assert result.permission is ToolPermission.ALWAYS
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     ("granted", "escalated"),
     [
@@ -1158,7 +1173,7 @@ def test_a_wrapper_grant_does_not_cover_a_sensitive_read(
     assert _uncovered(store, shell_kind, escalated)
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -1186,7 +1201,7 @@ def test_a_recognized_wrapper_binds_the_sensitive_file_it_runs(
     ] == [str(tmp_path / ".env")]
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -1222,7 +1237,7 @@ def test_an_unreadable_wrapper_requires_the_exact_command(
     ] == [command]
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("command", ["eval cat .env", "exec cat .env"])
 def test_wrapped_sensitive_reader_requires_approval(
     shell_kind, command, tmp_path, monkeypatch
@@ -1239,7 +1254,7 @@ def test_wrapped_sensitive_reader_requires_approval(
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -1305,7 +1320,7 @@ def test_side_effecting_allowlisted_options_require_approval(shell_kind, command
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("pager", ["less", "more"])
 @pytest.mark.parametrize(
     "arguments",
@@ -1358,7 +1373,7 @@ def test_lesskey_configuration_options_require_approval(shell_kind, pager, argum
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("pager", ["less", "more"])
 @pytest.mark.parametrize(
     "non_consuming_option",
@@ -1389,7 +1404,7 @@ def test_non_consuming_less_options_do_not_hide_lesskey_options(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("pager", ["less", "more"])
 @pytest.mark.parametrize("numeric_option", ["#", "b", "h", "j", "x", "y", "z"])
 @pytest.mark.parametrize(
@@ -1407,7 +1422,7 @@ def test_short_numeric_less_options_do_not_hide_following_options(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("pager", ["less", "more"])
 @pytest.mark.parametrize(
     "numeric_option",
@@ -1443,7 +1458,7 @@ def test_long_numeric_less_options_do_not_hide_following_options(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("pager", ["less", "more"])
 @pytest.mark.parametrize(
     "arguments",
@@ -1472,7 +1487,7 @@ def test_attached_less_string_terminator_cannot_hide_lesskey_options(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("pager", ["less", "more"])
 @pytest.mark.parametrize(
     "arguments",
@@ -1502,7 +1517,7 @@ def test_less_embedded_option_resumption_requires_approval(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("pager", ["less", "more"])
 @pytest.mark.parametrize(
     "arguments",
@@ -1524,7 +1539,7 @@ def test_quoted_less_arguments_cannot_hide_lesskey_options(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("pager", ["less", "more"])
 @pytest.mark.parametrize(
     "arguments",
@@ -1562,7 +1577,7 @@ def test_less_startup_commands_and_tag_options_require_approval(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("pager", ["less", "more"])
 @pytest.mark.parametrize("prefix", ["+/", "++/"])
 @pytest.mark.parametrize(
@@ -1581,7 +1596,7 @@ def test_less_startup_search_control_characters_require_approval(
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "assignment",
     [
@@ -1600,6 +1615,7 @@ def test_less_environment_assignments_require_approval(shell_kind, assignment):
     assert permission.permission is ToolPermission.ASK
 
 
+@pytest.mark.skipif(is_windows(), reason="managed bash requires a POSIX-like platform")
 def test_managed_less_environment_override_requires_approval():
     tool = ExperimentalBash(
         config_getter=lambda: ExperimentalBashToolConfig(), state=BaseToolState()
@@ -1616,7 +1632,7 @@ def test_managed_less_environment_override_requires_approval():
     ]
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -1632,7 +1648,7 @@ def test_shell_wrappers_do_not_hide_lesskey_options(shell_kind, command):
     assert permission.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -1680,7 +1696,7 @@ def test_benign_allowlisted_options_remain_allowed(shell_kind, command):
 
 
 @pytest.mark.skipif(is_windows(), reason="outside-dir permissions are POSIX-only")
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command_template",
     [
@@ -1717,7 +1733,7 @@ def test_allowlisted_option_paths_outside_workspace_require_approval(
 
 
 @pytest.mark.skipif(is_windows(), reason="outside-dir permissions are POSIX-only")
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command_template",
     [
@@ -1767,7 +1783,7 @@ def test_read_only_option_paths_outside_workspace_require_approval(
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -1789,7 +1805,7 @@ def test_read_only_option_paths_inside_workspace_remain_allowed(shell_kind, comm
 
 
 @pytest.mark.skipif(is_windows(), reason="outside-dir permissions are POSIX-only")
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("target_exists", [False, True])
 def test_shell_path_scope_root_does_not_widen_file_targets(
     shell_kind, target_exists, tmp_path, monkeypatch
@@ -1815,7 +1831,7 @@ def test_shell_path_scope_root_does_not_widen_file_targets(
 
 
 @pytest.mark.skipif(is_windows(), reason="outside-dir permissions are POSIX-only")
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_shell_path_scope_root_does_not_widen_unreadable_targets(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -1840,7 +1856,7 @@ def test_shell_path_scope_root_does_not_widen_unreadable_targets(
 
 
 @pytest.mark.skipif(is_windows(), reason="outside-dir permissions are POSIX-only")
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_shell_path_scope_root_identifies_existing_directories(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -1862,7 +1878,7 @@ def test_shell_path_scope_root_identifies_existing_directories(
 
 
 @pytest.mark.skipif(is_windows(), reason="uses POSIX symlinks")
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_recursive_folder_grant_does_not_cover_symlink_target(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -2248,7 +2264,7 @@ def test_new_read_only_commands_are_allowlisted():
         )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -2345,7 +2361,7 @@ def test_shell_permission_analysis_fails_closed(shell_kind, command):
     assert result.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -2390,7 +2406,7 @@ def test_shell_redirections_require_approval(shell_kind, command):
     assert result.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -2423,7 +2439,7 @@ def test_redirections_that_cannot_reach_a_file_are_auto_approved(shell_kind, com
     assert result is None or result.permission is ToolPermission.ALWAYS
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -2445,7 +2461,7 @@ def test_a_benign_redirect_does_not_clear_the_rest_of_the_command(shell_kind, co
     assert result.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     ["cat <(printf harmless > marker.txt)", "cat <<EOF\n$(printf harmless)\nEOF"],
@@ -2466,7 +2482,7 @@ def test_nested_dynamic_redirections_require_approval(shell_kind, command):
     assert result.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("command", ["git diff", "git log", "git status"])
 def test_git_readers_remain_allowed_for_an_ordinary_repository(
     shell_kind, command, tmp_path, monkeypatch
@@ -2487,7 +2503,7 @@ def test_git_readers_remain_allowed_for_an_ordinary_repository(
     assert result.permission is ToolPermission.ALWAYS
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     ("command", "config"),
     [
@@ -2548,7 +2564,7 @@ def test_git_readers_require_approval_for_executable_repository_config(
     assert result.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_git_reader_approval_is_scoped_to_the_repository(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -2584,7 +2600,7 @@ def test_git_reader_approval_is_scoped_to_the_repository(
     assert granted.session_pattern != second.required_permissions[0].session_pattern
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("config", ["", "[core]\n\tfsmonitor = ./monitor\n"])
 def test_git_reader_inspects_repository_reached_by_cd(
     shell_kind, config, tmp_path, monkeypatch
@@ -2611,7 +2627,7 @@ def test_git_reader_inspects_repository_reached_by_cd(
     assert result.permission is expected
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_repeated_git_reader_inspects_every_repository_reached_by_cd(
     shell_kind, tmp_path, monkeypatch
 ):
@@ -2640,7 +2656,7 @@ def test_repeated_git_reader_inspects_every_repository_reached_by_cd(
     assert str(evil.resolve()) in git_permissions[0].invocation_pattern
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command", ["pushd evil && git diff", "pushd evil && popd && git diff"]
 )
@@ -2676,7 +2692,7 @@ def test_git_reader_tracks_directory_stack_builtins(
     assert result.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_git_reader_requires_approval_after_globbed_cd(shell_kind):
     if shell_kind == "legacy":
         tool = Bash(config_getter=lambda: BashToolConfig(), state=BaseToolState())
@@ -2693,7 +2709,7 @@ def test_git_reader_requires_approval_after_globbed_cd(shell_kind):
     assert result.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_git_reader_inspects_bare_repository_config(shell_kind, tmp_path, monkeypatch):
     (tmp_path / "objects").mkdir()
     (tmp_path / "refs").mkdir()
@@ -2713,7 +2729,7 @@ def test_git_reader_inspects_bare_repository_config(shell_kind, tmp_path, monkey
     assert result.permission is ToolPermission.ASK
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     ("command", "expected_reason"),
     [
@@ -2741,7 +2757,7 @@ def test_shell_approval_prompt_names_the_offending_syntax(
     )
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     ("command", "expected_pattern"),
     [
@@ -2776,7 +2792,7 @@ def test_shell_scope_keeps_unknown_reads_exact_and_other_arguments_general(
         assert command not in patterns
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -2843,7 +2859,7 @@ def test_syntax_reaching_the_commands_identity_is_scoped_to_the_exact_string(
     assert not [pattern for pattern in patterns if pattern.endswith(" *")]
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_an_unreadable_token_is_recorded_even_when_the_call_needs_other_scopes(
     shell_kind,
 ):
@@ -2885,7 +2901,7 @@ def _uncovered(
     return [rp for rp in result.required_permissions if not store.covers("bash", rp)]
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("wrapper", ["", "exec -- "])
 @pytest.mark.parametrize(
     "operand", ["$FILE", ".env.other$(printf x)", '".env.other${SUFFIX}"']
@@ -2916,7 +2932,7 @@ def test_dynamic_reader_grants_only_the_exact_command_and_known_files(
     assert _uncovered(store, shell_kind, "cat .env.otherx")
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     ("granted", "guardrailed"),
     [
@@ -2944,7 +2960,7 @@ def test_a_grant_on_a_guardrailed_command_does_not_cover_its_guarded_options(
     assert _uncovered(store, shell_kind, guardrailed)
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     ("granted", "next_call"),
     [
@@ -2970,6 +2986,7 @@ def test_an_unreadable_token_keeps_a_guardrailed_command_scoped_to_its_own_text(
     assert _uncovered(store, shell_kind, next_call)
 
 
+@pytest.mark.skipif(is_windows(), reason="managed bash requires a POSIX-like platform")
 def test_a_shell_override_is_not_evidence_that_the_command_itself_got_scoped():
     """A context permission is COMMAND_PATTERN-scoped and says nothing about the command.
 
@@ -3002,7 +3019,7 @@ def test_a_shell_override_is_not_evidence_that_the_command_itself_got_scoped():
     assert [rp for rp in other.required_permissions if not store.covers("bash", rp)]
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     ("granted", "escalated"),
     [
@@ -3026,7 +3043,7 @@ def test_a_pattern_grant_does_not_cover_what_only_the_command_text_can_scope(
     assert _uncovered(store, shell_kind, escalated)
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize("command", ["python", "cat"])
 def test_a_heredoc_grant_covers_only_the_body_it_was_shown(shell_kind, command):
     """The body is what the command runs, and none of it reaches the extract."""
@@ -3200,7 +3217,7 @@ def test_sed_that_only_prints_needs_no_approval(tokens: list[str]):
     assert not analyze_shell_command_policy(tokens).requires_approval
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [
@@ -3222,7 +3239,7 @@ def test_jq_reads_inside_the_workspace_by_default(shell_kind, command):
 
 
 @pytest.mark.skipif(is_windows(), reason="outside-dir permissions are POSIX-only")
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command_template",
     [
@@ -3307,7 +3324,7 @@ def test_an_allowlisted_sed_still_asks_before_editing_in_place(tmp_path, monkeyp
     assert read.permission is ToolPermission.ALWAYS
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_a_policy_that_only_names_paths_leaves_the_command_generalising(shell_kind):
     """``grep``'s guarded options resolve to paths, not to a withheld approval.
 
@@ -3320,7 +3337,7 @@ def test_a_policy_that_only_names_paths_leaves_the_command_generalising(shell_ki
     assert _uncovered(store, shell_kind, "grep --file=/etc/shadow src")
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 def test_recursive_reader_grant_does_not_cover_another_pattern(shell_kind):
     store = _store_after_granting(shell_kind, "grep -rn token src")
 
@@ -3407,7 +3424,7 @@ def test_a_statement_redirect_hands_its_words_to_the_command_before_it(
     assert analyze_shell_command(command).command_parts == parts
 
 
-@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("shell_kind", _SHELL_KINDS)
 @pytest.mark.parametrize(
     "command",
     [

@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
+import sys
 import time
 
 from git import Repo
@@ -20,7 +21,13 @@ from agere.core.git.worktree import (
     WorktreeRepository,
 )
 from agere.core.paths import WORKTREES_DIR
-from tests.app_server.storage_usage._tree import Tree, age, write
+from tests.app_server.storage_usage._tree import (
+    Tree,
+    age,
+    symlink,
+    write,
+    write_git_pointer,
+)
 from tests.stubs.worktree_snapshots import snapshot_ref
 
 _BUCKET = "repo-0123456789ab"
@@ -191,10 +198,10 @@ def test_a_symlink_in_a_bucket_is_never_followed(tree: Tree) -> None:
     write(tree.home / "elsewhere" / "precious", 10)
     bucket = tree.worktrees_root / _BUCKET
     bucket.mkdir(parents=True)
-    (bucket / "link").symlink_to(tree.home / "outside", target_is_directory=True)
+    symlink(tree.home / "outside", bucket / "link", target_is_directory=True)
     write(bucket / "real" / "f", 10)
-    (bucket / "real" / "escape").symlink_to(
-        tree.home / "elsewhere", target_is_directory=True
+    symlink(
+        tree.home / "elsewhere", bucket / "real" / "escape", target_is_directory=True
     )
 
     # Do
@@ -215,8 +222,8 @@ def test_a_bucket_that_is_a_symlink_is_refused(tree: Tree) -> None:
     # Prepare
     write(tree.home / "outside" / "inner" / "precious", 10)
     tree.worktrees_root.mkdir(parents=True)
-    (tree.worktrees_root / _BUCKET).symlink_to(
-        tree.home / "outside", target_is_directory=True
+    symlink(
+        tree.home / "outside", tree.worktrees_root / _BUCKET, target_is_directory=True
     )
 
     # Do
@@ -358,7 +365,7 @@ def _corrupt_claim(tree: Tree, name: str) -> None:
     """
     holders = tree.worktrees_root / ".claims" / _BUCKET / name / "holders"
     holders.mkdir(parents=True)
-    (holders / ".removing").symlink_to(tree.home / "elsewhere")
+    symlink(tree.home / "elsewhere", holders / ".removing")
 
 
 def test_a_corrupt_claim_is_kept_as_an_error_and_the_rest_still_goes(
@@ -440,7 +447,7 @@ def test_the_freshness_check_never_follows_a_symlink(tree: Tree) -> None:
     outside.mkdir()
     folder = tree.worktrees_root / _BUCKET / ".cache"
     (folder / "sub").mkdir(parents=True)
-    (folder / "sub" / "link").symlink_to(outside, target_is_directory=True)
+    symlink(outside, folder / "sub" / "link", target_is_directory=True)
     age(folder, 3600)
     (outside / "new").mkdir()
 
@@ -517,7 +524,11 @@ def test_an_old_build_folder_of_thousands_of_folders_is_checked_and_removed(
     assert made >= 6_000
     [(fresh, elapsed)] = checks
     assert fresh is cleanup.Freshness.UNCHANGED
-    assert elapsed < cleanup.FRESH_CHECK_BUDGET_S / 2, f"{elapsed:.2f} s"
+    # Windows walks the folders several times slower, so it keeps only the
+    # budget itself as the bound. Staying inside it is what keeps the folder
+    # verified rather than kept as too large to check.
+    bound = cleanup.FRESH_CHECK_BUDGET_S / (1 if sys.platform == "win32" else 2)
+    assert elapsed < bound, f"{elapsed:.2f} s"
     assert response.removed == [f"{_BUCKET}/.cargo-target"]
     assert not folder.exists()
 
@@ -809,12 +820,14 @@ def test_an_unclaimed_git_worktree_in_a_trusted_repo_is_snapshotted_and_removed_
     repo = _init_repo(repo_root)
     bucket = WORKTREES_DIR.path / _BUCKET
     wt = _git_worktree_add(repo, bucket, "manual-wt", branch="user/feature")
-    (wt / "committed.txt").write_text("committed work\n")
+    (wt / "committed.txt").write_bytes(b"committed work\n")
     wt_repo = Repo(wt)
     wt_repo.index.add(["committed.txt"])
     wt_repo.index.commit("manual commit")
-    (wt / "file.txt").write_text("edited\n")
-    (wt / "untracked.txt").write_text("untracked\n")
+    # Windows cannot move the worktree while this handle holds it.
+    wt_repo.close()
+    (wt / "file.txt").write_bytes(b"edited\n")
+    (wt / "untracked.txt").write_bytes(b"untracked\n")
     admin = Path((wt / ".git").read_text().removeprefix("gitdir:").strip())
     age(wt, 3600)
     age(admin, 3600)
@@ -859,10 +872,12 @@ def test_an_unclaimed_detached_head_worktree_is_snapshotted_and_removed(
     repo_root.mkdir()
     repo = _init_repo(repo_root)
     wt = _git_worktree_add(repo, WORKTREES_DIR.path / _BUCKET, "detached", detach=True)
-    (wt / "detached.txt").write_text("only on detached head\n")
+    (wt / "detached.txt").write_bytes(b"only on detached head\n")
     wt_repo = Repo(wt)
     wt_repo.index.add(["detached.txt"])
     wt_repo.index.commit("detached commit")
+    # Windows cannot move the worktree while this handle holds it.
+    wt_repo.close()
     trust = _trust_store(repo_root)
     item = f"{_BUCKET}/detached"
 
@@ -1092,7 +1107,7 @@ def test_a_spoofed_gitdir_or_standalone_git_dir_is_kept_unsafe(
 
     spoofed = bucket / "spoofed"
     spoofed.mkdir(parents=True)
-    (spoofed / ".git").write_text(f"gitdir: {real_admin}\n")
+    write_git_pointer(spoofed / ".git", f"gitdir: {real_admin}\n")
 
     standalone = bucket / "standalone"
     standalone.mkdir(parents=True)
@@ -1138,7 +1153,7 @@ def test_an_unclaimed_worktree_with_a_non_ref_safe_folder_name_is_snapshotted_an
     wt = _git_worktree_add(
         repo, WORKTREES_DIR.path / _BUCKET, ".my feature", branch="manual/my-feature"
     )
-    (wt / "note.txt").write_text("kept\n")
+    (wt / "note.txt").write_bytes(b"kept\n")
     trust = _trust_store(repo_root)
     item = f"{_BUCKET}/.my feature"
 
@@ -1312,7 +1327,7 @@ def test_a_git_file_rewritten_during_freshness_walk_does_not_snapshot_another_re
         path: Path, now_s: float, **kwargs: object
     ) -> cleanup.Freshness:
         result = real_freshness(path, now_s, **kwargs)  # type: ignore[arg-type]
-        (path / ".git").write_text(f"gitdir: {repo_b_root / '.git'}\n")
+        write_git_pointer(path / ".git", f"gitdir: {repo_b_root / '.git'}\n")
         return result
 
     monkeypatch.setattr(cleanup, "freshness", rewrite_during_walk)
@@ -1480,7 +1495,7 @@ def test_broken_managed_worktrees_are_removed_by_leftover_cleanup(
 
     m_archived.hold("archived-sess", session_dir=archived_dir)
     m_archived.release_holder("archived-sess")
-    (wt_archived.root / ".git").write_text("corrupt\n")
+    write_git_pointer(wt_archived.root / ".git", "corrupt\n")
     m_archived.mark_broken(BrokenCheckoutError("corrupt"))
 
     items = tuple(
@@ -1833,7 +1848,7 @@ def test_stale_broken_mark_on_recovered_worktree_falls_back_to_snapshotted_relea
     assert managed is not None
     managed.hold("gone", session_dir=tmp_path / "sessions" / "gone")
     managed.release_holder("gone")
-    (worktree.root / "saved.txt").write_text("must be snapshotted\n")
+    (worktree.root / "saved.txt").write_bytes(b"must be snapshotted\n")
     managed.mark_broken(BrokenCheckoutError("transient"))
     assert managed.marked_broken() is True
     item = f"{managed.claim.bucket}/{managed.claim.name}"

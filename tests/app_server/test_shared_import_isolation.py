@@ -48,7 +48,6 @@ def test_shared_server_helpers_do_not_import_legacy_execution() -> None:
             "agere.app_server._workspace",
             "agere.app_server._root_session",
             "agere.app_server._utils",
-            "agere.app_server._legacy_import",
             "agere.app_server._unified_harness_backend_adapter",
         ):
             importlib.import_module(module)

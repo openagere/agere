@@ -32,6 +32,11 @@ from agere.utils.session_environment import (
 )
 
 
+def _exe_name(name: str) -> str:
+    """The bundled binary's file name: ``gh.exe`` on Windows, ``gh`` elsewhere."""
+    return f"{name}.exe" if sys.platform == "win32" else name
+
+
 class TestIsPrCreationCommand:
     def test_gh_pr_create(self):
         assert is_pr_creation_command("gh pr create --title 'Fix bug'") == "github"
@@ -552,7 +557,7 @@ class TestExtractPrFromOutput:
         [result] = extract_prs_from_output(stdout, "")
         assert result.provider == "github"
         assert result.host == "github.com"
-        assert result.owner == "mistralai"
+        assert result.owner == "openagere"
         assert result.repo == "agere"
         assert result.number == 123
 
@@ -840,7 +845,7 @@ class TestFindCliBinary:
     def test_bundled_binary_fallback(self, monkeypatch, tmp_path):
         """C — fallback to bundled binary."""
         monkeypatch.setattr("shutil.which", lambda name, path=None: None)
-        bundled = tmp_path / "agere" / "bin" / "gh"
+        bundled = tmp_path / "agere" / "bin" / _exe_name("gh")
         bundled.parent.mkdir(parents=True)
         bundled.touch()
         monkeypatch.setattr("agere.AGERE_ROOT", tmp_path / "agere")
@@ -877,7 +882,7 @@ class TestCliBinarySource:
 
     def test_bundled(self, monkeypatch, tmp_path):
         monkeypatch.setattr("shutil.which", lambda name, path=None: None)
-        bundled = tmp_path / "agere" / "bin" / "glab"
+        bundled = tmp_path / "agere" / "bin" / _exe_name("glab")
         bundled.parent.mkdir(parents=True)
         bundled.touch()
         monkeypatch.setattr(

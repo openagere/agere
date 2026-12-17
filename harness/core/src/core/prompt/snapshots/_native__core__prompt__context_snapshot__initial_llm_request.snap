@@ -39,11 +39,14 @@ expression: reviewable_snapshot(request)
                   "- `tools.process.start` accepts the same command syntax as `tools.file_system.bash`.",
                   "- `tools.process.start` starts a command and returns a stable process ID immediately.",
                   "- `tools.process.output` reads incremental output from a raw byte cursor: pass `cursor` set to the previous result's `nextCursor`, and set `waitMs` (at most 30000) to wait for new output or termination. `from: \"end\"` reads the current newest page without waiting. `hasMore` reports unread retained output and `truncatedBefore` reports discarded history.",
+                  "- Omitting `cursor` starts at byte 0. Already available bytes return immediately even with `waitMs`. For each poll use `const page = await tools.process.output({ processId, cursor, waitMs: 30000 }); cursor = page.nextCursor;` Initialize `let cursor = 0` once per process and carry it across calls. Stop polling when `page.status !== \"running\" && !page.hasMore`.",
                   "- `tools.process.write` sends text, control keys, or raw bytes to an interactive process.",
                   "- `tools.process.list` reports this session's processes.",
                   "- `tools.process.stop` terminates a process and its children.",
                   "",
                   "Use ordinary `tools.file_system.bash` for commands whose complete result is needed immediately. Keep each returned process ID and output cursor. The Runtime injects a metadata-only notification when a process reaches a terminal state; call `tools.process.output` to inspect remaining output before drawing conclusions and stop processes that are no longer needed.",
+                  "",
+                  "To wait for a running command, use `tools.process.output` with the saved cursor and `waitMs` instead of sleeping in the shell. Check the status even when output was redirected to a file.",
                   "",
                   "## Agents",
                   "",
@@ -454,7 +457,7 @@ expression: reviewable_snapshot(request)
             "$multiline": [
               "Run a shell command and capture stdout, stderr, and its return code.",
               "",
-              "The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`."
+              "Never poll background work with shell sleeps or `Start-Sleep`: a sleeping shell cannot wake on completion. Preserve the command exit code when redirecting output or using pipelines. The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`."
             ]
           },
           "parameters": {

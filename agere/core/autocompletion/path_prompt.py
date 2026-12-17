@@ -68,6 +68,9 @@ def _extract_candidate(message: str, start: int) -> tuple[str | None, int]:
         return _extract_quoted_candidate(message, start + 1, quote)
 
     end = start
+    # A Windows drive letter followed by a separator is part of the path.
+    if _is_drive_prefix(message, start):
+        end = start + 2
     while end < len(message) and _is_path_char(message[end]):
         end += 1
 
@@ -93,6 +96,15 @@ def _extract_quoted_candidate(
         candidate.append(char)
         pos += 1
     return None, start
+
+
+def _is_drive_prefix(message: str, pos: int) -> bool:
+    return (
+        message[pos : pos + 1].isascii()
+        and message[pos : pos + 1].isalpha()
+        and message[pos + 1 : pos + 2] == ":"
+        and message[pos + 2 : pos + 3] in {"\\", "/"}
+    )
 
 
 def _is_path_char(char: str) -> bool:

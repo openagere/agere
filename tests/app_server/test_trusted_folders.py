@@ -25,6 +25,7 @@ from agere.app_server.protocol import (
 from agere.core.config.harness_files import HarnessFilesManager
 from agere.core.paths import SCRATCH_DIR, TRUSTED_FOLDERS_FILE
 from agere.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
+from tests.stubs.symlinks import symlink_or_skip
 
 
 def _resolved(path: Path) -> str:
@@ -180,7 +181,7 @@ def test_inspect_reports_what_trusting_each_candidate_covers(tmp_path: Path) -> 
     assert first.trusted_by == _resolved(tmp_path)
     assert first.untrusted_inside == [_resolved(project / "vendor")]
     assert first.untrusted_inside_count == 1
-    assert vendor.value == f"{project}/vendor/"
+    assert vendor.value == f"{project}/vendor{os.sep}"
     assert vendor.stored == "untrusted"
 
 
@@ -191,7 +192,11 @@ def test_inspect_offers_the_typed_folder_then_its_children(tmp_path: Path) -> No
 
     response = inspect_trust_folder(TrustedFoldersManager(), f"{tmp_path}/", tmp_path)
 
-    assert _values(response) == [f"{tmp_path}/", f"{tmp_path}/api/", f"{tmp_path}/web/"]
+    assert _values(response) == [
+        f"{tmp_path}/",
+        f"{tmp_path}/api{os.sep}",
+        f"{tmp_path}/web{os.sep}",
+    ]
 
 
 def test_inspect_completes_a_partial_name_after_the_typed_folder(
@@ -205,7 +210,7 @@ def test_inspect_completes_a_partial_name_after_the_typed_folder(
     )
 
     assert response.typed_problem is None
-    assert _values(response) == [f"{tmp_path}/app/", f"{tmp_path}/apps/"]
+    assert _values(response) == [f"{tmp_path}/app{os.sep}", f"{tmp_path}/apps{os.sep}"]
 
 
 @pytest.mark.parametrize(
@@ -221,7 +226,7 @@ def test_inspect_falls_back_to_the_closest_existing_parent(
 
     assert response.typed_problem == problem
     assert response.candidates[0].path == _resolved(tmp_path)
-    assert response.candidates[0].value == f"{_resolved(tmp_path)}/"
+    assert response.candidates[0].value == f"{_resolved(tmp_path)}{os.sep}"
 
 
 def test_inspect_completes_a_missing_name_inside_its_parent(tmp_path: Path) -> None:
@@ -230,7 +235,7 @@ def test_inspect_completes_a_missing_name_inside_its_parent(tmp_path: Path) -> N
     response = inspect_trust_folder(TrustedFoldersManager(), "we", tmp_path)
 
     assert response.typed_problem == "missing"
-    assert _values(response) == [f"{_resolved(tmp_path)}/", "web/"]
+    assert _values(response) == [f"{_resolved(tmp_path)}{os.sep}", f"web{os.sep}"]
 
 
 def test_inspect_starts_on_cwd_when_nothing_is_typed(tmp_path: Path) -> None:
@@ -238,7 +243,7 @@ def test_inspect_starts_on_cwd_when_nothing_is_typed(tmp_path: Path) -> None:
 
     response = inspect_trust_folder(TrustedFoldersManager(), "", tmp_path)
 
-    assert _values(response) == [f"{_resolved(tmp_path)}/", "web/"]
+    assert _values(response) == [f"{_resolved(tmp_path)}{os.sep}", f"web{os.sep}"]
 
 
 @pytest.mark.parametrize(
@@ -278,17 +283,17 @@ def test_inspect_suggests_hidden_folders_only_when_asked(tmp_path: Path) -> None
 
     response = inspect_trust_folder(TrustedFoldersManager(), "./.c", tmp_path)
 
-    assert _values(response)[1:] == ["./.config/"]
+    assert _values(response)[1:] == [f"./.config{os.sep}"]
 
 
 def test_inspect_skips_a_child_it_cannot_check(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir()
     # A symlink to itself: `DirEntry.is_dir()` raises ELOOP on it.
-    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    symlink_or_skip(tmp_path / "loop", tmp_path / "loop", target_is_directory=True)
 
     response = inspect_trust_folder(TrustedFoldersManager(), "./", tmp_path)
 
-    assert _values(response)[1:] == ["./src/"]
+    assert _values(response)[1:] == [f"./src{os.sep}"]
 
 
 @pytest.mark.skipif(
@@ -337,7 +342,19 @@ def test_a_scratch_folder_is_offered_but_cannot_be_trusted(tmp_path: Path) -> No
     assert trust_store.persisted_decisions()["trusted"] == []
 
 
-@pytest.mark.parametrize("typed", ["~no-such-user-5780/x", "bad\x00path"])
+@pytest.mark.parametrize(
+    "typed",
+    [
+        pytest.param(
+            "~no-such-user-5780/x",
+            marks=pytest.mark.skipif(
+                os.name == "nt",
+                reason="~user expansion is POSIX only; Windows reads it as a relative name",
+            ),
+        ),
+        "bad\x00path",
+    ],
+)
 def test_a_path_no_folder_can_have_is_an_error(tmp_path: Path, typed: str) -> None:
     with pytest.raises(WorkspaceTrustError, match="Not a usable path"):
         inspect_trust_folder(TrustedFoldersManager(), typed, tmp_path)
@@ -375,8 +392,14 @@ def test_a_path_inside_an_unreadable_folder_is_an_error(tmp_path: Path) -> None:
 
 
 def test_a_name_longer_than_the_system_allows_is_an_error(tmp_path: Path) -> None:
+    name = "x" * 300
+    if os.name == "nt":
+        # pathlib reads Windows' "name too long" as a missing path, not an error.
+        response = inspect_trust_folder(TrustedFoldersManager(), name, tmp_path)
+        assert response.typed_problem == "missing"
+        return
     with pytest.raises(WorkspaceTrustError, match="Not a usable path"):
-        inspect_trust_folder(TrustedFoldersManager(), "x" * 300, tmp_path)
+        inspect_trust_folder(TrustedFoldersManager(), name, tmp_path)
 
 
 def test_home_is_refused_whatever_its_spelling(

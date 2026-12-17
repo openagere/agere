@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pathlib import Path, PurePath, PureWindowsPath
+from pathlib import PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -214,7 +214,15 @@ def test_server_rejects_a_path_scope_that_was_not_offered() -> None:
         approval_grant_permissions(detail, decision)
 
 
-_HOME = Path("/Users/me")
+@pytest.fixture(autouse=True)
+def _posix_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The paths this module grants are POSIX ones, as the assertions spell
+    them out; a host whose own path flavor is Windows would rewrite them.
+    """
+    monkeypatch.setattr(_approval_permissions, "PurePath", PurePosixPath)
+
+
+_HOME = PurePosixPath("/Users/me")
 _SESSION = ApprovalDecisionType.APPROVE_FOR_SESSION
 _ALWAYS = ApprovalDecisionType.APPROVE_PERMANENTLY
 
@@ -798,7 +806,7 @@ def test_a_smart_read_grant_widens_into_a_dot_folder_or_a_protected_folder(
         _outside_permission(path, path_scope_root=None), command=f"cat {path}"
     )
 
-    folder = str(PurePath(path).parent).replace("/Users/me", "~")
+    folder = str(PurePosixPath(path).parent).replace("/Users/me", "~")
     assert _scopes(detail) == [(GrantScopeKind.READS_UNDER, folder)]
 
 

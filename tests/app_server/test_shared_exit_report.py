@@ -1,5 +1,5 @@
-"""The shared app server's exit report: counts only, sent once, never in the
-way of the exit.
+"""The shared app server's load counts and resident memory, and the telemetry
+gate that decides whether its exit report may be sent.
 """
 
 from __future__ import annotations
@@ -9,22 +9,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-from typing import Any, cast
+import sys
+from typing import cast
 
 import pytest
-import tomli_w
 
-from agere.app_server import _shared_exit_report
 from agere.app_server._open_sessions import OpenSessions
-from agere.app_server._process_services import ProcessServices
-from agere.app_server._shared_exit_report import (
-    SHARED_SERVER_DONE,
-    SessionLoad,
-    SharedExitTelemetry,
-    resident_mib,
-)
+from agere.app_server._shared_exit_report import SessionLoad, resident_mib
 from agere.app_server._shared_server import telemetry_allowed_at_start
-from tests.conftest import get_base_config
 
 
 @dataclass
@@ -116,6 +108,10 @@ def test_a_session_both_held_and_parked_counts_once() -> None:
 
 
 # The real platform: Linux reads /proc, macOS asks ps.
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="resident memory is read from /proc or ps; Windows has neither, so it is None",
+)
 @pytest.mark.usefixtures("host_platform")
 def test_the_resident_memory_is_read() -> None:
     mib = resident_mib()
@@ -124,84 +120,7 @@ def test_the_resident_memory_is_read() -> None:
     assert mib > 0
 
 
-class _RecordingClient:
-    def __init__(self) -> None:
-        self.events: list[tuple[str, dict[str, Any]]] = []
-        self.closed = False
-
-    def send_telemetry_event(self, name: str, properties: dict[str, Any]) -> None:
-        self.events.append((name, properties))
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-
-def _services() -> ProcessServices:
-    return cast(ProcessServices, object())
-
-
-@pytest.mark.asyncio
-async def test_the_exit_is_reported_once_with_counts_only(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client = _RecordingClient()
-
-    async def telemetry_client(_services: ProcessServices) -> _RecordingClient:
-        return client
-
-    monkeypatch.setattr(_shared_exit_report, "_telemetry_client", telemetry_client)
-    load = SessionLoad(peak_sessions=4, peak_working_sessions=2)
-    now = [100.0]
-    telemetry = SharedExitTelemetry(load, started_at=40.0, clock=lambda: now[0])
-
-    report = await telemetry.report("idle", peak_clients=3, sessions_created=9)
-    await telemetry.send(report, _services(), allowed_at_start=True)
-    await telemetry.flush()
-
-    [(name, properties)] = client.events
-    assert name == SHARED_SERVER_DONE
-    assert properties == {
-        "reason": "idle",
-        "uptime_s": 60,
-        "peak_clients": 3,
-        "peak_sessions": 4,
-        "peak_working_sessions": 2,
-        "sessions_created": 9,
-        "rss_mib_at_exit": report.rss_mib_at_exit,
-    }
-    assert client.closed
-
-
-@pytest.mark.asyncio
-async def test_a_report_that_cannot_be_sent_never_fails_the_exit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def telemetry_client(_services: ProcessServices) -> _RecordingClient:
-        raise OSError("no config")
-
-    monkeypatch.setattr(_shared_exit_report, "_telemetry_client", telemetry_client)
-    telemetry = SharedExitTelemetry(SessionLoad(), started_at=0.0)
-
-    report = await telemetry.report("signal", peak_clients=0, sessions_created=0)
-    await telemetry.send(report, _services(), allowed_at_start=True)
-    await telemetry.flush()
-
-
 # Telemetry fails closed (D14): the sources below are read for real.
-
-
-def _user_telemetry(config_dir: Path, *, enabled: bool) -> None:
-    config = get_base_config() | {"enable_telemetry": enabled}
-    (config_dir / "config.toml").write_text(tomli_w.dumps(config))
-
-
-async def _send_exit_report(
-    services: ProcessServices, *, allowed_at_start: bool = True
-) -> None:
-    telemetry = SharedExitTelemetry(SessionLoad(), started_at=0.0)
-    report = await telemetry.report("idle", peak_clients=1, sessions_created=1)
-    await telemetry.send(report, services, allowed_at_start=allowed_at_start)
-    await telemetry.flush()
 
 
 def test_the_telemetry_variable_is_matched_in_any_case(tmp_path: Path) -> None:

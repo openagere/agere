@@ -567,6 +567,11 @@ def _restore(copy: Exception, exc: Exception) -> None:
             copy.filename = exc.filename
         if exc.filename2 is not None:
             copy.filename2 = exc.filename2
+        # Windows errors show winerror in place of errno, and only Windows sets it.
+        # setattr: the attribute is undeclared off Windows, so a plain assignment
+        # would not type-check there.
+        if (winerror := getattr(exc, "winerror", None)) is not None:
+            setattr(copy, "winerror", winerror)  # noqa: B010
 
 
 __all__ = [

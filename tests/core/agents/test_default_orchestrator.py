@@ -31,11 +31,11 @@ _DISCOVERED_LAYER_DISABLED = pytest.mark.skip(
 async def test_build_default_orchestrator_does_not_validate_api_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
 
     orchestrator = await build_default_orchestrator()
     await orchestrator.reload()
-    assert orchestrator.config.get_active_provider().name == "openai"
+    assert orchestrator.config.get_active_provider().name == "mistral"
 
     with pytest.raises(MissingAPIKeyError):
         orchestrator.config.require_active_provider_api_key()

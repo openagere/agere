@@ -5,6 +5,7 @@ from pathlib import Path
 from agere.app_server._local_projects import LocalProject
 from agere.app_server._session_project_match import ProjectFolders
 from agere.core.paths import WORKTREES_DIR
+from tests.stubs.symlinks import symlink_or_skip
 
 
 def _project(project_id: str, *roots: Path, created_at: int = 1) -> LocalProject:
@@ -72,7 +73,7 @@ def test_a_symlinked_folder_matches_its_target(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     link = tmp_path / "link"
-    link.symlink_to(repo)
+    symlink_or_skip(link, repo)
 
     assert _matched_id([_project("repo", repo)], link) == "repo"
 

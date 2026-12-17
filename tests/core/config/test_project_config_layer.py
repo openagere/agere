@@ -16,6 +16,7 @@ from agere.core.config.patch import (
 from agere.core.config.types import MISSING_BACKING_STORE_DATA_FINGERPRINT
 from agere.core.paths._agere_home import GlobalPath
 from agere.core.trusted_folders import trusted_folders_manager
+from tests.stubs.symlinks import symlink_or_skip
 
 
 @pytest.mark.asyncio
@@ -346,7 +347,7 @@ async def test_apply_writes_through_symlinked_config(
     link = tmp_working_directory / ".agere" / "config.toml"
     link.parent.mkdir()
     try:
-        link.symlink_to(target)
+        symlink_or_skip(link, target)
     except OSError:
         pytest.skip("this host cannot create symlinks")
     layer = ProjectConfigLayer(path=tmp_working_directory)
@@ -428,7 +429,7 @@ async def test_a_symlinked_project_config_names_the_project_holding_it(
     trusted_folders_manager.add_trusted(tmp_working_directory)
     config_path = tmp_working_directory / ".agere" / "config.toml"
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.symlink_to(shared)
+    symlink_or_skip(config_path, shared)
     layer = ProjectConfigLayer(path=tmp_working_directory)
 
     # Do

@@ -10,6 +10,7 @@ from agere.app_server._unified_scratchpad import (
     run_scratchpad,
     scratchpad_dir,
 )
+from tests.stubs.symlinks import symlink_or_skip
 
 SESSION_ID = "session-under-test"
 
@@ -86,7 +87,7 @@ def test_a_symlink_out_of_the_scratchpad_is_refused(tmp_path: Path) -> None:
     directory.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    (directory / "link").symlink_to(outside, target_is_directory=True)
+    symlink_or_skip(directory / "link", outside, target_is_directory=True)
 
     with pytest.raises(ScratchpadError, match="escapes"):
         run_scratchpad(
@@ -106,7 +107,7 @@ def test_a_symlink_planted_in_the_scratchpad_is_neither_listed_nor_read(
     secret = tmp_path / "id_rsa"
     secret.write_text("PRIVATE KEY", encoding="utf-8")
     (directory / "real.md").write_text("genuine note", encoding="utf-8")
-    (directory / "leak.md").symlink_to(secret)
+    symlink_or_skip(directory / "leak.md", secret)
 
     listed = run_scratchpad(ScratchpadArgs(action="list"), directory=directory)
 

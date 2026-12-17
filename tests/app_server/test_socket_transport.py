@@ -20,6 +20,10 @@ from agere.app_server import _socket_transport
 from agere.app_server._socket_transport import SocketJsonRpcTransport
 from agere.app_server.transport import CONNECTION_RESYNC_METHOD
 
+# More than a socket holds unread: Windows keeps about 0.5 MB of a loopback
+# socket's data while the client does not read, where Linux keeps a few tens of KB.
+UNREAD_RESPONSES = 60
+
 
 @dataclass
 class _Connection:
@@ -120,7 +124,7 @@ async def test_a_client_that_asks_without_reading_waits_for_room() -> None:
     ) as connection:
         responses = [
             {"jsonrpc": "2.0", "id": index, "result": {"padding": "x" * 30_000}}
-            for index in range(10)
+            for index in range(UNREAD_RESPONSES)
         ]
         for response in responses:
             await connection.transport.send(response)
@@ -207,7 +211,7 @@ async def test_a_waiting_request_waits_while_the_client_does_not_read_its_answer
 
         unread = [
             {"jsonrpc": "2.0", "id": f"x{index}", "result": {"padding": "x" * 30_000}}
-            for index in range(10)
+            for index in range(UNREAD_RESPONSES)
         ]
         answer = {"jsonrpc": "2.0", "id": 1, "result": {}}
         for message in [*unread, answer]:
@@ -215,7 +219,10 @@ async def test_a_waiting_request_waits_while_the_client_does_not_read_its_answer
         await asyncio.sleep(0.2)
         assert not reading.done()
 
-        assert [await connection.read() for _ in range(11)] == [*unread, answer]
+        assert [await connection.read() for _ in range(UNREAD_RESPONSES + 1)] == [
+            *unread,
+            answer,
+        ]
         assert (await asyncio.wait_for(reading, 5))["id"] == 2
 
 

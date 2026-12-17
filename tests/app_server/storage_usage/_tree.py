@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import time
 
+import pytest
+
 from agere.core.git.worktree.record import WorktreeClaim, WorktreeRecord
 
 NOW = datetime(2026, 11, 4, 12, 0, tzinfo=UTC)
@@ -145,8 +147,20 @@ def age(root: Path, seconds: float) -> None:
     when = time.time() - seconds
     for folder, dirs, names in os.walk(root, topdown=False):
         for name in [*dirs, *names]:
-            os.utime(os.path.join(folder, name), (when, when), follow_symlinks=False)
-    os.utime(root, (when, when))
+            _set_mtime(os.path.join(folder, name), when)
+    _set_mtime(root, when)
+
+
+def _set_mtime(path: str, when: float) -> None:
+    """Set ``path``'s access and modify time without following a symlink.
+
+    Windows has no ``utime`` on a link itself: the call raises
+    ``NotImplementedError`` there, so the link's target takes the time instead.
+    """
+    try:
+        os.utime(path, (when, when), follow_symlinks=False)
+    except NotImplementedError:
+        os.utime(path, (when, when))
 
 
 def bump_mtime(path: Path, seconds: float = 5) -> None:
@@ -154,4 +168,36 @@ def bump_mtime(path: Path, seconds: float = 5) -> None:
     os.utime(path, (stat.st_atime + seconds, stat.st_mtime + seconds))
 
 
-__all__ = ["NOW", "NOW_MS", "Tree", "age", "bump_mtime", "write"]
+def write_git_pointer(path: Path, text: str) -> None:
+    """Write a worktree's ``.git`` pointer file at ``path``.
+
+    Git marks that file hidden on Windows, and the C runtime refuses to open a
+    hidden file for writing: a fresh file replaced over it works instead.
+    """
+    temporary = path.with_name(f"{path.name}.new")
+    temporary.write_text(text, encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def symlink(target: Path, link: Path, *, target_is_directory: bool = False) -> None:
+    """A symlink at ``link`` to ``target``, skipping a host that may not make one.
+
+    Windows without the symlink privilege refuses with ``OSError``, so the test
+    has nothing left to observe here.
+    """
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as err:
+        pytest.skip(f"this host cannot create symlinks: {err}")
+
+
+__all__ = [
+    "NOW",
+    "NOW_MS",
+    "Tree",
+    "age",
+    "bump_mtime",
+    "symlink",
+    "write",
+    "write_git_pointer",
+]

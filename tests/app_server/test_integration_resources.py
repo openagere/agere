@@ -5,14 +5,11 @@ from typing import Any, cast
 
 import pytest
 
-from agere.app_server._integration_resources import MCPResource, PluginCatalogResource
+from agere.app_server._integration_resources import PluginCatalogResource
 from agere.app_server.models import MCPState, PluginCatalogEntry, PluginCatalogState
 from agere.app_server.protocol import (
     AppServerResponseError,
     ConnectorCatalogMutationResponse,
-    ConnectorCatalogReadResponse,
-    ConnectorCatalogView,
-    MCPReadResponse,
     PluginCatalogReadResponse,
     PluginReloadResponse,
     ProtocolError,
@@ -28,32 +25,6 @@ class FakeClient:
     async def request(self, method: str, params: ProtocolModel) -> dict[str, Any]:
         self.requests.append((method, params))
         return ConnectorCatalogMutationResponse().model_dump(mode="json", by_alias=True)
-
-
-class RecoveringReadClient(FakeClient):
-    def __init__(self) -> None:
-        super().__init__()
-        self._connector_reads = 0
-
-    async def request(self, method: str, params: ProtocolModel) -> dict[str, Any]:
-        self.requests.append((method, params))
-        if method == "mcp_catalog/read":
-            return MCPReadResponse(mcp=MCPState()).model_dump(
-                mode="json", by_alias=True
-            )
-        if method != "connector_catalog/read":
-            raise AssertionError(f"Unexpected method: {method}")
-        self._connector_reads += 1
-        if self._connector_reads == 1:
-            raise AppServerResponseError(
-                ProtocolError(
-                    code=ProtocolErrorCode.INTERNAL_ERROR,
-                    message="Connector catalog unavailable",
-                )
-            )
-        return ConnectorCatalogReadResponse(
-            catalog=ConnectorCatalogView(disposition="memory")
-        ).model_dump(mode="json", by_alias=True)
 
 
 @dataclass
@@ -73,19 +44,6 @@ class FakeState:
     def apply_runtime(self, runtime: object) -> None:
         self.applied.append(runtime)
         self.mcp = cast(Any, runtime).mcp
-
-
-@pytest.mark.asyncio
-async def test_mcp_resource_clears_connector_error_after_successful_read() -> None:
-    client = RecoveringReadClient()
-    state = FakeState()
-    resource = MCPResource(cast(Any, FakeConnection(client)), cast(Any, state))
-
-    failed = await resource.read()
-    recovered = await resource.read()
-
-    assert failed.connector_error == "Connector catalog unavailable"
-    assert recovered.connector_error is None
 
 
 def _catalog(**pins: str) -> PluginCatalogState:

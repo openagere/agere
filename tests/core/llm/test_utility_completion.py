@@ -112,7 +112,7 @@ class TestRunUtilityCompletion:
         self, monkeypatch
     ) -> None:
         config = build_test_agere_config()
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
 
         FakeUtilityCompletion(error=AssertionError("no request without a key")).install(
             monkeypatch

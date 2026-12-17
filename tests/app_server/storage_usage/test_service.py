@@ -25,7 +25,7 @@ from agere.app_server.protocol import (
     StorageUsageRefreshParams,
     StorageUsageUpdatedParams,
 )
-from tests.app_server.storage_usage._tree import Tree, write
+from tests.app_server.storage_usage._tree import Tree, symlink, write
 from tests.stubs.background_worker import FakeBackgroundWorker
 
 _JOBS = "agere.app_server._storage_usage.scan:storage_jobs"
@@ -530,7 +530,7 @@ async def test_a_home_behind_a_symlink_counts_each_history_once(
     # Prepare
     tree.session("s", size=500_000)
     link = tmp_path_factory.mktemp("link") / "home"
-    link.symlink_to(tree.home)
+    symlink(tree.home, link)
     gate = _Gate()
     worker = FakeBackgroundWorker(**{_JOBS: {SCAN_JOB: Job(gate.job)}})
     service = StorageUsageService(

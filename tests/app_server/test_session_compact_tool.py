@@ -382,7 +382,9 @@ async def test_a_compaction_whose_turn_end_never_arrives_is_dropped_with_a_notic
     await _call_agere_tool(host, session, "compact_context")
 
     assert session.keeps_open_for_turn_end_actions() is True
-    await asyncio.sleep(0.01)
+    # Windows' ``time.monotonic`` ticks about every 15.6 ms, so a shorter sleep can
+    # leave the zero grace unexpired.
+    await asyncio.sleep(0.05)
     assert session.keeps_open_for_turn_end_actions() is False
 
     assert session._parked_compactions == {}

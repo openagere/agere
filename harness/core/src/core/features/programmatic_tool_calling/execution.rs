@@ -231,10 +231,12 @@ fn evaluate_program_round(
             partial_evaluation: evaluated,
             logs,
         } => {
-            if budget_used {
-                // The program reached its next tool calls after the budget
-                // ran out: it stops before them, so steering gets in.
-                let error = budget_exceeded_error(budget_ms, used_ms);
+            let stop = if budget_used {
+                Some(budget_exceeded_error(budget_ms, used_ms))
+            } else {
+                stale_process_wait(context, &evaluated.tool_state)
+            };
+            if let Some(error) = stop {
                 accepted_results.extend(unstarted_program_results(
                     context,
                     &partial_evaluation.tool_state,
@@ -440,6 +442,55 @@ fn is_sleep(context: ProgramContext<'_>, function: &ToolFunction) -> bool {
                 }
             )
         })
+}
+
+const STALE_PROCESS_CURSOR: &str = "StaleProcessCursor";
+
+/// Stop a sequential polling loop before dispatching a third wait on the same unread page.
+fn stale_process_wait(context: ProgramContext<'_>, states: &[ToolState]) -> Option<Value> {
+    let [
+        ..,
+        ToolState::Resolved {
+            function: first,
+            result: previous,
+            ..
+        },
+        ToolState::Resolved {
+            function: second,
+            result,
+            ..
+        },
+        ToolState::Pending { function, .. },
+    ] = states
+    else {
+        return None;
+    };
+    let args = &function.arguments;
+    let next = result.get("nextCursor")?.as_u64()?;
+    if args.get("waitMs")?.as_u64()? == 0
+        || args.get("from").is_some_and(|from| from == "end")
+        || next <= args.get("cursor").and_then(Value::as_u64).unwrap_or(0)
+        || result.get("status")? != "running"
+        || previous.get("status")? != "running"
+        || previous.get("nextCursor")?.as_u64()? != next
+        || first != function
+        || second != function
+        || !matches!(
+            context
+                .resolve_operation(&function.name, args.clone())?
+                .tool,
+            ExternalTool::RuntimeBuiltin {
+                name: RuntimeBuiltinToolName::ProcessOutput,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    Some(json!({
+        "name": STALE_PROCESS_CURSOR,
+        "message": format!("Repeated process.output waits read the same page. Resume with cursor: {next} and pass each nextCursor as cursor. Existing bytes return immediately even with waitMs."),
+    }))
 }
 
 fn repeated_failure_error() -> Value {
@@ -733,7 +784,8 @@ const CONSOLE_LOG: &str = "console.log";
 /// Error codes of operations that never started. Core and the Runtime check
 /// arguments before any effect. A sleep the time budget refused or cut short
 /// has no effects, so it counts as not started too.
-const UNSTARTED_ERROR_CODES: [&str; 6] = [
+const UNSTARTED_ERROR_CODES: [&str; 7] = [
+    STALE_PROCESS_CURSOR,
     "invalid_arguments",
     "permission_denied",
     "approval_failed",

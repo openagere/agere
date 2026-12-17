@@ -119,7 +119,10 @@ class TestTrustedFoldersManager:
     def test_expands_user_home_in_paths(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("HOME", str(tmp_path))
+        # Each host's ``expanduser`` reads its own variable: ``HOME`` on POSIX,
+        # ``USERPROFILE`` on Windows.
+        for name in ("HOME", "USERPROFILE"):
+            monkeypatch.setenv(name, str(tmp_path))
         manager = TrustedFoldersManager()
 
         manager.add_trusted(Path("~/test"))
@@ -371,7 +374,7 @@ class TestTrustedFoldersManager:
         assert session.is_trusted(tmp_path) is True
 
         TRUSTED_FOLDERS_FILE.path.write_text(
-            f"trusted = []\nuntrusted = [{str(tmp_path.resolve())!r}]\n",
+            tomli_w.dumps({"trusted": [], "untrusted": [str(tmp_path.resolve())]}),
             encoding="utf-8",
         )
 
@@ -400,7 +403,7 @@ class TestTrustedFoldersManager:
 
         def reread_mid_walk() -> None:
             TRUSTED_FOLDERS_FILE.path.write_text(
-                f"trusted = [{str(proj)!r}]\nuntrusted = [{str(sub)!r}]\n",
+                tomli_w.dumps({"trusted": [str(proj)], "untrusted": [str(sub)]}),
                 encoding="utf-8",
             )
             assert other_thread.is_explicitly_untrusted(sub) is True
@@ -428,7 +431,7 @@ class TestTrustedFoldersManager:
         manager.add_trusted(tmp_path)
         session = manager.for_session()
         TRUSTED_FOLDERS_FILE.path.write_text(
-            f"trusted = []\nuntrusted = [{str(tmp_path.resolve())!r}]\n",
+            tomli_w.dumps({"trusted": [], "untrusted": [str(tmp_path.resolve())]}),
             encoding="utf-8",
         )
         real_read_lists = trusted_folders_module._read_lists
@@ -880,6 +883,7 @@ class TestSessionTrustScopes:
         assert manager.find_trust_root(scratch) is None
         assert manager.is_trusted(tmp_path) is True
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
     def test_a_repointed_symlink_takes_its_new_targets_decision(
         self, tmp_path: Path
     ) -> None:

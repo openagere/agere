@@ -9,6 +9,7 @@ from agere.core.tools import manager as tool_manager_module
 from agere.core.tools.base import BaseToolConfig, ToolPermission
 from agere.core.tools.manager import NoSuchToolError, ToolManager
 from agere.core.trusted_folders import trusted_folders_manager
+from agere.core.utils import is_windows
 from tests.conftest import build_test_agere_config
 
 
@@ -56,6 +57,7 @@ def test_managed_bash_companion_tools_are_registered(tool_manager):
     assert "bash_log_file" not in tools
 
 
+@pytest.mark.skipif(is_windows(), reason="the bash tool is POSIX-only")
 def test_managed_bash_companion_tools_are_registered_in_treatment():
     agere_config = build_test_agere_config(
         system_prompt_id="tests", include_project_context=False
@@ -99,6 +101,7 @@ def test_managed_posix_uses_client_bash_when_local_managed_shell_is_disabled(
     assert "bash_log_file" not in tools
 
 
+@pytest.mark.skipif(is_windows(), reason="the bash tool is POSIX-only")
 def test_get_rebuilds_instance_when_bash_variant_switches():
     base = build_test_agere_config(
         system_prompt_id="tests", include_project_context=False
@@ -120,6 +123,7 @@ def test_get_rebuilds_instance_when_bash_variant_switches():
     assert experimental is not legacy
 
 
+@pytest.mark.skipif(is_windows(), reason="the bash tool is POSIX-only")
 def test_experimental_bash_falls_back_when_backend_is_unsupported(monkeypatch):
     from agere.core.tools.builtins.managed_shell import backend
 
@@ -734,7 +738,6 @@ def test_builtin_discovery_lists_every_tool_file() -> None:
         "task",
         "todo",
         "web_fetch",
-        "web_search",
         "write_file",
     }
     assert discovered == expected

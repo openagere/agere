@@ -31,6 +31,7 @@ from agere.core.git.worktree.copy_on_write import (
 )
 from agere.core.git.worktree.record import WorktreeClaim
 from agere.core.trusted_folders import trusted_folders_manager
+from tests.stubs.symlinks import symlink_or_skip
 
 pytestmark = pytest.mark.usefixtures("host_platform")
 
@@ -63,7 +64,7 @@ def repo(tmp_path: Path) -> Iterator[Path]:
         script = origin / "src" / "run.sh"
         script.write_text("#!/bin/sh\necho ok\n")
         os.chmod(script, 0o755)
-        os.symlink("f0.txt", origin / "src" / "link.txt")
+        symlink_or_skip(origin / "src" / "link.txt", Path("f0.txt"))
         (origin / ".gitignore").write_text("node_modules/\n")
         source.index.add([
             ".gitignore",

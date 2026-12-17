@@ -22,7 +22,14 @@ from agere.app_server.protocol import (
     StorageUsageSnapshot,
     StorageUsageUpdatedParams,
 )
-from tests.app_server.storage_usage._tree import NOW_MS, Tree, age, bump_mtime, write
+from tests.app_server.storage_usage._tree import (
+    NOW_MS,
+    Tree,
+    age,
+    bump_mtime,
+    symlink,
+    write,
+)
 
 
 def _request(tree: Tree, **overrides: Any) -> ScanRequest:
@@ -816,7 +823,7 @@ def test_non_linked_locked_or_corrupt_claim_unmanaged_worktrees_are_not_offered(
 
     symlinked = bucket / "symlinked"
     write(symlinked / "src" / "f.py", 20)
-    (symlinked / ".git").symlink_to(valid / ".git")
+    symlink(valid / ".git", symlinked / ".git")
     age(symlinked, 3600)
 
     spoofed = bucket / "spoofed"
@@ -1054,8 +1061,8 @@ def test_the_scan_detects_corrupt_gitdir_and_admin_shapes(tree: Tree) -> None:
     (paths["overlong-gitdir"] / ".git").write_text(f"gitdir: {'a' * 5000}\n")
     loop_a = tree.home / "loop-a"
     loop_b = tree.home / "loop-b"
-    loop_a.symlink_to(loop_b)
-    loop_b.symlink_to(loop_a)
+    symlink(loop_b, loop_a)
+    symlink(loop_a, loop_b)
     (paths["loop-gitdir"] / ".git").write_text(f"gitdir: {loop_a}\n")
     (paths["empty-git-dir"] / ".git").unlink()
     (paths["empty-git-dir"] / ".git").mkdir()

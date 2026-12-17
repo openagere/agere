@@ -760,7 +760,7 @@ def test_startup_sweep_reaps_stale_unattached_claim_and_snapshots_dirty_work(
     worktree, managed = _unattached_worktree(
         tmp_path, "stale-orphan", age_s=RESERVATION_GRACE_S + 60
     )
-    (worktree.root / "dirty.txt").write_text("from crashed startup\n")
+    (worktree.root / "dirty.txt").write_text("from crashed startup\n", newline="\n")
     service = WorktreeCleanup(session_finished=lambda _dir: False, retry_delays=())
 
     service.sweep()

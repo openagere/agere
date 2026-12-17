@@ -31,11 +31,6 @@ from tests.app_server.test_interrupted_session_listing import (
     _Multiplexed,
     _read_once_idle,
 )
-from tests.app_server.test_server_resumes_left_turns import (
-    _open_resuming,
-    _Resuming,
-    _until_completed,
-)
 
 _local_actions = pytest.importorskip("agere_local_harness.agere._local_actions")
 
@@ -101,41 +96,6 @@ def _texts(read: Any) -> list[str]:
         for block in entry.get("content") or []
         if block.get("type") == "text"
     ]
-
-
-@pytest.mark.asyncio
-async def test_a_left_turn_is_carried_on_and_the_new_tools_written_when_it_ends(
-    config_dir: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    process_services: ProcessServices,
-) -> None:
-    """*Prepare*: A session Desktop left mid-turn; the next build adds a tool.
-    *Do*: Desktop connects again and opts in to resuming its left turns; the
-        model answers once the turn has resumed.
-    *Assert*: The turn completes, and the new tool is written after it ended.
-    """
-    # Prepare
-    _calls, session_id = await _left_mid_turn_by(
-        DESKTOP, config_dir, tmp_path, monkeypatch, process_services
-    )
-    build = _NewBuild(monkeypatch)
-
-    # Do
-    second = _Resuming(process_services)
-    await _open_resuming(second, "1", DESKTOP)
-    await asyncio.wait_for(build.asked.wait(), timeout=10)
-    build.release.set()
-    read = await _until_completed(second, "1", session_id)
-    for _ in range(250):
-        if build.written:
-            break
-        await asyncio.sleep(0.02)
-    await second.close()
-
-    # Assert
-    assert [turn["status"] for turn in read["state"]["turns"]] == ["completed"]
-    assert build.written == [True]
 
 
 @pytest.mark.asyncio

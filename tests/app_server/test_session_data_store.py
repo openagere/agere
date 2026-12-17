@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -874,6 +875,12 @@ async def test_writes_keep_no_lock_file_in_session_folders_and_bound_pool(
     )
 
 
+def _assert_owner_only(path: Path) -> None:
+    # Windows file modes carry no owner-only bits; POSIX keeps the log private.
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
 @pytest.mark.asyncio
 async def test_host_effects_read_back_in_order_each_as_last_written(
     tmp_path: Path,
@@ -895,7 +902,7 @@ async def test_host_effects_read_back_in_order_each_as_last_written(
         {"id": "shell-1", "title": "first again"},
         {"id": "worktree-1", "title": "worktree"},
     ]
-    assert (tmp_path / HOST_EFFECTS_FILENAME).stat().st_mode & 0o777 == 0o600
+    _assert_owner_only(tmp_path / HOST_EFFECTS_FILENAME)
 
 
 @pytest.mark.asyncio
@@ -946,7 +953,7 @@ async def test_a_fork_copies_the_host_effects_it_keeps_as_written(
         {"v": 1, "entry": {"id": "shell-1"}},
         newer,
     ]
-    assert (tmp_path / "fork" / HOST_EFFECTS_FILENAME).stat().st_mode & 0o777 == 0o600
+    _assert_owner_only(tmp_path / "fork" / HOST_EFFECTS_FILENAME)
 
 
 @pytest.mark.asyncio

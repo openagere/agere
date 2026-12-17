@@ -41,7 +41,7 @@ def measure_portable(root: Path, budget: Budget, seen: SeenFiles) -> Measured:
     return result
 
 
-def _add_entry(
+def _add_entry(  # noqa: PLR0911 - one return per refusal
     entry: os.DirEntry[str],
     root_device: int,
     result: Measured,
@@ -67,6 +67,16 @@ def _add_entry(
     if is_dir:
         pending.append(Path(entry.path))
         return
+    if stat.st_nlink == 0:
+        # Windows: a directory entry fills in neither the link count nor the
+        # inode, and a file always has at least one link, so ask the file.
+        try:
+            stat = os.lstat(entry.path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            result.skipped += 1
+            return
     if stat.st_nlink > 1:
         result.hard_links = True
         if stat.st_ino and not seen.first(stat.st_dev, stat.st_ino):

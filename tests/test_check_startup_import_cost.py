@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 from scripts import check_startup_import_cost as mod
+from tests.stubs.symlinks import symlink_or_skip
 
 
 def test_parse_importtime_counts_modules_and_sorts_by_self_time() -> None:
@@ -252,13 +253,20 @@ def _make_venv(tmp_path: Path) -> Path:
     return python
 
 
+def _relative_venv_python() -> Path:
+    """The venv interpreter relative to the venv's parent, in this platform's layout."""
+    if mod.sys.platform == "win32":
+        return Path("venv") / "Scripts" / "python.exe"
+    return Path("venv") / "bin" / "python"
+
+
 def test_existing_venv_python_absolutizes_a_relative_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     python = _make_venv(tmp_path)
     monkeypatch.chdir(tmp_path)
 
-    resolved = mod._existing_venv_python(Path("venv/bin/python"))
+    resolved = mod._existing_venv_python(_relative_venv_python())
 
     assert resolved.is_absolute()
     assert resolved == python
@@ -274,7 +282,7 @@ def test_existing_venv_python_does_not_dereference_the_interpreter_symlink(
     base.write_text("")
     python = _make_venv(tmp_path)
     python.unlink()
-    python.symlink_to(base)
+    symlink_or_skip(python, base)
 
     assert mod._existing_venv_python(python) == python
 
@@ -316,7 +324,7 @@ def test_python_mode_measures_the_venv_without_building(
         [
             "check_startup_import_cost.py",
             "--python",
-            "venv/bin/python",
+            str(_relative_venv_python()),
             "--config",
             str(config),
         ],

@@ -902,8 +902,10 @@ def test_windows_shell_path_qualified_executable_checks_outside_path():
 
     assert isinstance(permission, PermissionContext)
     assert permission.permission is ToolPermission.ASK
+    # Windows path normalization lower-cases the label, so compare case-insensitively.
     assert any(
-        r"C:\Temp" in required.label for required in permission.required_permissions
+        r"C:\Temp".lower() in required.label.lower()
+        for required in permission.required_permissions
     )
 
 

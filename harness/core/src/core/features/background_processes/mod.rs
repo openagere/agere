@@ -26,6 +26,7 @@ Use background processes through the programmatic `tools.process` namespace when
 - `tools.process.start` accepts the same command syntax as `tools.file_system.{tool_name}`.
 - `tools.process.start` starts a command and returns a stable process ID immediately.
 - `tools.process.output` reads incremental output from a raw byte cursor: pass `cursor` set to the previous result's `nextCursor`, and set `waitMs` (at most {max_wait_ms}) to wait for new output or termination. `from: "end"` reads the current newest page without waiting. `hasMore` reports unread retained output and `truncatedBefore` reports discarded history.
+- Omitting `cursor` starts at byte 0. Already available bytes return immediately even with `waitMs`. For each poll use `const page = await tools.process.output({{ processId, cursor, waitMs: {max_wait_ms} }}); cursor = page.nextCursor;` Initialize `let cursor = 0` once per process and carry it across calls. Stop polling when `page.status !== "running" && !page.hasMore`.
 - `tools.process.write` sends text, control keys, or raw bytes to an interactive process.
 - `tools.process.list` reports this session's processes.
 - `tools.process.stop` terminates a process and its children.
@@ -34,6 +35,15 @@ Use ordinary `tools.file_system.{tool_name}` for commands whose complete result 
         tool_name = profile.tool_name,
         max_wait_ms = tools::MAX_OUTPUT_WAIT_MS,
     );
+    if wait_offered {
+        section.push_str(
+            "\n\nFor a pending build or test, use the standalone `wait` tool with `timeout_ms` instead of shell sleep followed by a log check. It wakes on notifications or user input. Check which process finished before reading its logs.",
+        );
+    } else {
+        section.push_str(
+            "\n\nTo wait for a running command, use `tools.process.output` with the saved cursor and `waitMs` instead of sleeping in the shell. Check the status even when output was redirected to a file.",
+        );
+    }
     match (wait_offered, ends_wake) {
         (true, false) => section.push_str(
             "\n\nWhen you have nothing else to do until a process ends, call `wait`: it returns when the process's notification arrives. Then inspect its output.",

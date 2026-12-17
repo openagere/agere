@@ -301,7 +301,8 @@ async def test_process_settings_pin_once_from_the_servers_own_config(
     first = await _process_settings.pin_process_settings()
     second = await _process_settings.pin_process_settings()
 
-    certificate = ClientCertificate(cert_file="/certs/client.pem")
+    # The certificate path is kept in the OS's spelling (``\certs\client.pem`` on Windows).
+    certificate = ClientCertificate(cert_file=str(Path("/certs/client.pem")))
     assert (
         first
         == second

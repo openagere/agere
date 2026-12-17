@@ -325,7 +325,7 @@ def test_follows_a_line_to_the_repository_whose_remote_it_prints(
     repo = _repo(tmp_path / "repo", "https://FAKE-TOKEN@github.com/o/r.git")
 
     dump = shell_secret_dump(
-        command.format(repo=repo), cwd=tmp_path, home=tmp_path / "home"
+        command.format(repo=repo.as_posix()), cwd=tmp_path, home=tmp_path / "home"
     )
 
     assert dump is not None
@@ -605,12 +605,11 @@ def test_holds_a_whole_file_read_of_a_secret_file(
 
 
 def test_names_the_secret_file_a_read_resolves_to() -> None:
-    dump = file_read_secret_dump(
-        "/tmp/link", limit=None, resolved=Path("/Users/me/.zshrc")
-    )
+    resolved = Path("/Users/me/.zshrc")
+    dump = file_read_secret_dump("/tmp/link", limit=None, resolved=resolved)
 
     assert dump is not None
-    assert "/tmp/link (/Users/me/.zshrc)" in dump
+    assert f"/tmp/link ({resolved})" in dump
 
 
 @pytest.mark.parametrize(
@@ -931,16 +930,18 @@ def test_a_relative_path_into_the_agere_home_is_covered() -> None:
 
 def test_an_overridden_agere_home_is_covered(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AGERE_HOME", "/data/agere-state")
+    # The home as this host spells it: a Windows drive path there.
+    home = get_agere_home().as_posix()
 
-    assert _dump("cat /data/agere-state/logs/agere.log") is not None
-    assert _dump("cat /data/agere-state/agerehistory") is not None
-    assert _dump("grep -n error /data/agere-state/logs/agere.log") is None
-    assert _dump("cat /data/agere-state/config.toml") is None
+    assert _dump(f"cat {home}/logs/agere.log") is not None
+    assert _dump(f"cat {home}/agerehistory") is not None
+    assert _dump(f"grep -n error {home}/logs/agere.log") is None
+    assert _dump(f"cat {home}/config.toml") is None
     assert (
         file_read_secret_dump(
-            "/data/agere-state/logs/agere.log",
+            f"{home}/logs/agere.log",
             limit=None,
-            resolved=Path("/data/agere-state/logs/agere.log"),
+            resolved=get_agere_home() / "logs" / "agere.log",
         )
         is not None
     )
@@ -1987,7 +1988,7 @@ def test_closed_world_holds_round4_review_findings(command: str) -> None:
         'cat ~/.$"n"etrc',
         "cd .g$'i't && rg '^'",
         "grep -r '^' .g$'i't",
-        "grep -r '^' ~/.v$'i'be",
+        "grep -r '^' ~/.a$'g'ere",
         "cat ~/.{a,{z,b}}shrc",
         "cat ~/{a,{.net,x}}rc",
     ],
@@ -2179,7 +2180,7 @@ def test_every_repro_holds_across_shell_forms(
         "cd ~/.agere/cache; cd /nonexistent; cat ../agerehistory",
         "cd ~/.config/nvim; cd /nonexistent; cat ../git/config",
         "cd .g\\it && rg '^'",
-        "cd ~/.v\\ibe && rg '^'",
+        "cd ~/.a\\gere && rg '^'",
         "cd .{g,x}it && rg '^'",
         'cd /tmp && cd "$AGERE_HOME" && cat agerehistory',
         "cd /nonexistent .git && cat config",
