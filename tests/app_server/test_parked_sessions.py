@@ -2299,13 +2299,17 @@ async def test_a_parked_turn_reaches_a_session_another_process_holds(
     peer_model: _PeerModel,
     monkeypatch: pytest.MonkeyPatch,
     config_dir: Path,
+    tmp_path: Path,
 ) -> None:
     from agere.app_server import _session_peer_routing
     from agere.app_server._turns_in_flight_peers import APP_SERVERS, TurnsInFlightPeers
     from agere.app_server.protocol import TurnsInFlightReadResponse
 
-    # Prepare: another app-server process, 4242, holds the target open.
+    # Prepare: another app-server process, 4242, holds the target open, and
+    # this one has let go of it: a parked session still answers here until its
+    # own cleanup releases the lease, which would hide the holder from the test.
     target = await _stored_session(multiplex, "3")
+    await _released(_lease(tmp_path, target))
     asked: list[tuple[str, str, dict[str, Any]]] = []
 
     async def nothing(*_args: Any) -> TurnsInFlightReadResponse:
@@ -2358,12 +2362,18 @@ async def test_a_parked_turn_reaches_a_session_another_process_holds(
 @pytest.mark.timeout(60)
 @pytest.mark.usefixtures("short_credential_wait")
 async def test_a_session_another_app_holds_and_that_cannot_be_asked_is_busy(
-    multiplex: _Multiplex, peer_model: _PeerModel, monkeypatch: pytest.MonkeyPatch
+    multiplex: _Multiplex,
+    peer_model: _PeerModel,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from agere.app_server import _session_peer_routing
 
-    # Prepare: a process that is no multiplexed peer, 4343, holds the target.
+    # Prepare: a process that is no multiplexed peer, 4343, holds the target,
+    # and this one has let go of it: a parked session still answers here until
+    # its own cleanup releases the lease, which would hide the holder.
     target = await _stored_session(multiplex, "3")
+    await _released(_lease(tmp_path, target))
     sweep = _session_peer_routing.sweep_session_leases
     monkeypatch.setattr(
         _session_peer_routing,
