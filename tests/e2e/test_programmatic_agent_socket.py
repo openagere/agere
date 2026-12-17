@@ -694,17 +694,15 @@ def test_a_skill_left_out_of_the_sandbox_is_a_warning_in_the_export(
     assert export.outcome == "finished"
     assert export.warnings is not None
     # The mock server answers the connector bootstrap with an error (501, not
-    # the 404 of a server without connectors), so both runs also warn that
-    # connectors could not load: only the skill warning is under test.
-    [warning] = [w for w in export.warnings if w.source != "integrations_unavailable"]
-    assert warning.source == str(skill_file)
+    # the 404 of a server without connectors), and a run over an unknown model
+    # is told the context window it assumed: only the skill warning is under
+    # test, named by the file it is about.
+    [warning] = [w for w in export.warnings if w.source == str(skill_file)]
     assert warning.message.startswith("Skill left out of the sandbox: ")
     assert "data.bin exceeds the size limit" in warning.message
     assert host_run.returncode == 0, host_run.stderr
     host_export = read_export(host_out)
-    assert [
-        w for w in host_export.warnings or [] if w.source != "integrations_unavailable"
-    ] == []
+    assert [w for w in host_export.warnings or [] if w.source == str(skill_file)] == []
 
 
 def _read_then_answer(

@@ -75,7 +75,7 @@ class TestBootstrapAgereHome:
         bootstrap_agere_home()
 
         history_file = HISTORY_FILE.path
-        assert history_file.read_text(encoding="utf-8") == "Hello Agere!\n"
+        assert history_file.read_text(encoding="utf-8") == "Hello!\n"
         assert _mode(history_file) & 0o077 == 0
 
     def test_does_not_create_config_file(self) -> None:

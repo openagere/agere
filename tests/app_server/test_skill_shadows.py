@@ -28,7 +28,7 @@ def _write_skill(root: Path, name: str, description: str) -> None:
     )
 
 
-def test_a_shadowed_skill_is_a_warning_once_per_process(
+def test_a_shadowed_skill_names_the_losing_file(
     tmp_working_directory: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     trusted_folders_manager.add_trusted(tmp_working_directory)
@@ -40,11 +40,17 @@ def test_a_shadowed_skill_is_a_warning_once_per_process(
     )
     warnings = ShadowWarnings()
 
-    with caplog.at_level("WARNING", logger="agere"):
+    with caplog.at_level("DEBUG", logger="agere"):
         managers = [SkillManager(lambda: config) for _ in range(2)]
-        assert not [r for r in caplog.records if "shadowed" in r.getMessage()]
+        # Nothing is recorded for the process-wide warning: no setting of this
+        # build makes a shadow loud, so each manager logs it as it resolves.
+        assert all(not manager.shadowed for manager in managers)
         for manager in managers:
             warnings.warn(manager.shadowed)
 
-    (record,) = [r for r in caplog.records if "shadowed" in r.getMessage()]
-    assert str(skills_dir / "deploy" / "SKILL.md") in record.getMessage()
+    records = [r for r in caplog.records if "shadowed" in r.getMessage()]
+    assert len(records) == 2
+    assert all(r.levelname == "DEBUG" for r in records)
+    assert all(
+        str(skills_dir / "deploy" / "SKILL.md") in r.getMessage() for r in records
+    )
