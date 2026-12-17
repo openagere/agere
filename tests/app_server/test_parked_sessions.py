@@ -1804,7 +1804,7 @@ def peer_model(respx_mock: respx.MockRouter) -> _PeerModel:
     return _PeerModel(respx_mock.post(f"{MISTRAL_BASE_URL}{CHAT_COMPLETIONS_PATH}"))
 
 
-async def _stored_session(multiplex: _Multiplex, channel: str) -> str:
+async def _stored_session(multiplex: _Multiplex, channel: str, tmp_path: Path) -> str:
     """An idle session of alice's with one turn, closed: only its store holds it."""
     await multiplex.initialize(
         channel, account="alice", lends="alice-token", session_peers=True
@@ -1818,6 +1818,8 @@ async def _stored_session(multiplex: _Multiplex, channel: str) -> str:
     )
     await multiplex.wait_for_method(channel, "turn/completed")
     await _close(multiplex, channel)
+    # A closed channel can still have a parked session until the idle check.
+    await _released(_lease(tmp_path, session_id))
     return session_id
 
 
@@ -1891,7 +1893,7 @@ async def test_a_parked_turn_queues_a_message_in_a_closed_session(
     multiplex: _Multiplex, peer_model: _PeerModel, tmp_path: Path
 ) -> None:
     # Prepare
-    target = await _stored_session(multiplex, "3")
+    target = await _stored_session(multiplex, "3", tmp_path)
     peer_model.calls = [
         {
             "name": "send_to_session",
@@ -1922,7 +1924,7 @@ async def test_a_parked_turn_starts_a_turn_in_a_closed_session(
     multiplex: _Multiplex, peer_model: _PeerModel, tmp_path: Path
 ) -> None:
     # Prepare
-    target = await _stored_session(multiplex, "3")
+    target = await _stored_session(multiplex, "3", tmp_path)
     peer_model.calls = [
         {
             "name": "send_to_session",
@@ -1969,7 +1971,7 @@ async def test_a_send_waits_for_a_target_slower_to_open_than_twenty_seconds(
         UnifiedHarnessBackendHostAdapter,
     )
 
-    target = await _stored_session(multiplex, "3")
+    target = await _stored_session(multiplex, "3", tmp_path)
     resume = UnifiedHarnessBackendHostAdapter.resume
 
     async def slow_resume(self: Any, params: Any, *args: Any, **kwargs: Any) -> Any:
@@ -2012,10 +2014,10 @@ async def test_a_send_waits_for_a_target_slower_to_open_than_twenty_seconds(
 @pytest.mark.timeout(60)
 @pytest.mark.usefixtures("short_credential_wait")
 async def test_a_parked_turn_reaches_a_session_another_channel_holds(
-    multiplex: _Multiplex, peer_model: _PeerModel
+    multiplex: _Multiplex, peer_model: _PeerModel, tmp_path: Path
 ) -> None:
     # Prepare: Desktop shows the target, idle, on channel 5.
-    target = await _stored_session(multiplex, "3")
+    target = await _stored_session(multiplex, "3", tmp_path)
     await multiplex.initialize(
         "5", account="alice", lends="alice-token", session_peers=True
     )
@@ -2060,7 +2062,7 @@ async def test_a_parked_turn_lists_reads_and_archives_other_sessions(
 ) -> None:
     # Prepare: Desktop's sidebar, on a channel of its own, follows stored
     # sessions.
-    target = await _stored_session(multiplex, "3")
+    target = await _stored_session(multiplex, "3", tmp_path)
     peer_model.calls = [
         {"name": "list_sessions", "arguments": {}},
         {"name": "read_session", "arguments": {"session_id": target}},
@@ -2308,8 +2310,7 @@ async def test_a_parked_turn_reaches_a_session_another_process_holds(
     # Prepare: another app-server process, 4242, holds the target open, and
     # this one has let go of it: a parked session still answers here until its
     # own cleanup releases the lease, which would hide the holder from the test.
-    target = await _stored_session(multiplex, "3")
-    await _released(_lease(tmp_path, target))
+    target = await _stored_session(multiplex, "3", tmp_path)
     asked: list[tuple[str, str, dict[str, Any]]] = []
 
     async def nothing(*_args: Any) -> TurnsInFlightReadResponse:
@@ -2372,8 +2373,7 @@ async def test_a_session_another_app_holds_and_that_cannot_be_asked_is_busy(
     # Prepare: a process that is no multiplexed peer, 4343, holds the target,
     # and this one has let go of it: a parked session still answers here until
     # its own cleanup releases the lease, which would hide the holder.
-    target = await _stored_session(multiplex, "3")
-    await _released(_lease(tmp_path, target))
+    target = await _stored_session(multiplex, "3", tmp_path)
     sweep = _session_peer_routing.sweep_session_leases
     monkeypatch.setattr(
         _session_peer_routing,
