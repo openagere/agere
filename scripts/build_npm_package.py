@@ -72,7 +72,10 @@ def _pack(staging: Path, output: Path) -> None:
 
 def _copy_common(staging: Path) -> None:
     shutil.copy2(NPM_DIR / "README.md", staging / "README.md")
-    shutil.copy2(ROOT / "LICENSE", staging / "LICENSE")
+    # Apache-2.0 sections 4(a) and 4(d): every package carries the license and
+    # the notices, the platform packages included.
+    for name in ("LICENSE", "NOTICE"):
+        shutil.copy2(ROOT / name, staging / name)
 
 
 def build_main(version: str, out: Path) -> Path:
@@ -113,7 +116,7 @@ def build_platform(
             "description": f"Agere binaries for {platform}",
             "os": [os_name],
             "cpu": [cpu],
-            "files": ["vendor", "README.md", "LICENSE"],
+            "files": ["vendor", "README.md", "LICENSE", "NOTICE"],
             "repository": {
                 "type": "git",
                 "url": "git+https://github.com/openagere/agere.git",

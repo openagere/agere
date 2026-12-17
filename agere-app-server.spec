@@ -48,6 +48,10 @@ datas = collect_data_files(
     "agere", includes=["core/prompts/*.md", "core/tools/builtins/prompts/*.md"]
 )
 datas += [("agere/core/tools/builtins/*.py", "agere/core/tools/builtins")]
+# The npm platform packages ship this directory, so the bundle carries the
+# license and the notices it is distributed under.
+datas += [(os.path.join(SPECPATH, "LICENSE"), ".")]
+datas += [(os.path.join(SPECPATH, "NOTICE"), ".")]
 # Built-in plugins are discovered on disk next to agere.plugins.builtins.
 datas += collect_data_files("agere.plugins.builtins")
 datas += _harness_datas

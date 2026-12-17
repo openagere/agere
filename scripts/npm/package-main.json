@@ -21,7 +21,8 @@
     "bin/postinstall.js",
     "bin/update.mjs",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=18"

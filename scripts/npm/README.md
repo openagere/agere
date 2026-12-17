@@ -28,3 +28,8 @@ for subsequent launches.
 - `agere --help` lists the command-line options.
 
 Source and issues: https://github.com/openagere/agere
+
+Licensed under the Apache License, Version 2.0. `NOTICE` in this package holds
+the third-party notices and the changes Agere makes to
+[Mistral Vibe](https://github.com/mistralai/mistral-vibe), Copyright Mistral AI,
+from which Agere is derived.

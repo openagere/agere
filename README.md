@@ -47,3 +47,10 @@ and archive SHA-256 values together. CI builds from that commit when a
 release archive is unavailable for a target or incompatible with manylinux.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). [NOTICE](NOTICE) holds
+the third-party notices and the changes Agere makes to
+[Mistral Vibe](https://github.com/mistralai/mistral-vibe), Copyright Mistral AI,
+from which Agere is derived.
