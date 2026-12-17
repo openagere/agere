@@ -165,13 +165,17 @@ async def sample(  # noqa: PLR0914, PLR0915 - one sequential startup/first-use w
                 },
             )
             assert initialized["serverInfo"]["name"] == "agere-app-server"
-            assert initialized["processId"] == child.pid
+            # The Windows venv launcher starts the interpreter in a child process.
+            if sys.platform != "win32":
+                assert initialized["processId"] == child.pid
             result = {"initialize_ms": (time.perf_counter() - started) * 1000}
             await send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
             phase = time.perf_counter()
             session = await rpc("session/start", {"agentConfig": {"cwd": directory}})
             session_id = session["state"]["session"]["id"]
-            await rpc("session/ready/wait", {"sessionId": session_id})
+            ready = await rpc("session/ready/wait", {"sessionId": session_id})
+            assert ready["ready"] is True
+            result["init_duration_ms"] = ready["initDurationMs"]
             result["session_ready_ms"] = (time.perf_counter() - phase) * 1000
             result["spawn_to_ready_ms"] = (time.perf_counter() - started) * 1000
             phase = time.perf_counter()
