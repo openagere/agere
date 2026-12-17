@@ -20,14 +20,24 @@ def test_generated_temp_name_is_recognised_as_a_leftover(tmp_path: Path) -> None
     assert ATOMIC_WRITE_TEMP.fullmatch(name)
 
 
-def test_atomic_write_bytes_replaces_content_and_keeps_mode(tmp_path: Path) -> None:
+def test_atomic_write_bytes_replaces_content(tmp_path: Path) -> None:
+    target = tmp_path / "run.sh"
+    target.write_bytes(b"old")
+    atomic_write_bytes(target, b"new")
+    assert target.read_bytes() == b"new"
+    assert os.listdir(tmp_path) == ["run.sh"]
+
+
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows stores only the read-only bit, not POSIX mode bits like 0o751",
+)
+def test_atomic_write_bytes_keeps_the_existing_mode(tmp_path: Path) -> None:
     target = tmp_path / "run.sh"
     target.write_bytes(b"old")
     target.chmod(0o751)
     atomic_write_bytes(target, b"new")
-    assert target.read_bytes() == b"new"
     assert target.stat().st_mode & 0o777 == 0o751
-    assert os.listdir(tmp_path) == ["run.sh"]
 
 
 @pytest.mark.asyncio

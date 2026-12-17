@@ -873,7 +873,9 @@ async def test_a_rule_that_left_the_config_while_its_answer_is_revoked_is_not_it
     _write_tools(config_dir, {"bash": {"allowlist": ["npm test"]}})
     session.remembered.config_read(
         build_test_agere_config(tools={"bash": {"allowlist": ["npm test"]}}),
-        time.monotonic_ns(),
+        # The clock the app server reads the config at: ``perf_counter_ns``,
+        # which Windows resolves finer than ``monotonic_ns``.
+        time.perf_counter_ns(),
     )
     _write_tools(config_dir, {"bash": {"allowlist": ["npm test", "make build"]}})
     release.set()

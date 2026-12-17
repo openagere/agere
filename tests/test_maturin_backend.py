@@ -166,6 +166,36 @@ def test_stage_harness_accepts_public_root_runtime(
     assert (bundled_runtime / "__init__.py").read_text() == "SOURCE = 'public-root'\n"
 
 
+def test_the_staged_runtime_matches_its_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """*Prepare*: The Harness Python source the build stages, and the copy at
+    the project root the tests import.
+    *Do*: Compare the two trees, ignoring what the staging leaves out.
+    *Assert*: Same files, same bytes. A Harness Python edit reaches the tests
+    only through the restaged copy, which ``uv sync`` makes.
+    """
+    backend = _load_backend(monkeypatch)
+    source = backend._PUBLIC_HARNESS_ROOT / backend._RUNTIME_PACKAGE
+    staged = backend._BUNDLED_RUNTIME
+    if not source.is_dir() or not staged.is_dir():
+        pytest.skip("the Harness runtime is not staged in this checkout")
+
+    def files(root: Path) -> dict[str, bytes]:
+        return {
+            path.relative_to(root).as_posix(): path.read_bytes()
+            for path in sorted(root.rglob("*"))
+            if path.is_file()
+            and "__pycache__" not in path.parts
+            and path.suffix != ".pyc"
+            and not path.name.startswith("_native.")
+        }
+
+    staged_files, source_files = files(staged), files(source)
+    assert staged_files.keys() == source_files.keys()
+    assert [
+        name for name, body in source_files.items() if staged_files[name] != body
+    ] == []
+
+
 @pytest.mark.parametrize("from_sdist", [False, True])
 def test_build_wheel_stages_native_harness(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, from_sdist: bool

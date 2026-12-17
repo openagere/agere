@@ -1376,8 +1376,12 @@ def _reduce_wire_events(
 
 @pytest.mark.asyncio
 async def test_direct_compaction_keeps_a_full_subscription_window(
-    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+    tmp_path: Path,
+    model_gate: asyncio.Event,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("AGERE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", "false")
     async with api_adapter(
         tmp_path, process_services=process_services, history_limit=2
     ) as harness:
@@ -1444,6 +1448,7 @@ async def test_direct_compaction_detach_does_not_replay_acknowledged_events(
     monkeypatch: pytest.MonkeyPatch,
     prepared: bool,
 ) -> None:
+    monkeypatch.setenv("AGERE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", "false")
     async with api_adapter(tmp_path, process_services=process_services) as harness:
         adapter = harness.adapter
         assert adapter._api_path is None

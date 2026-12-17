@@ -23,6 +23,7 @@ from agere.core.skills.models import SkillScope
 from agere.core.tools.builtins.skill import render_skill_result, sample_skill_files
 from agere.core.trusted_folders import TrustedFoldersManager
 from tests.stubs.process_services import fake_process_services
+from tests.stubs.symlinks import symlink_or_skip
 
 
 def _write_skill(root: Path, name: str, description: str, body: str) -> Path:
@@ -114,6 +115,13 @@ def test_plugin_digest_cache_avoids_rehash_and_invalidates_on_nested_edit(
         return real_digest_file(path)
 
     with patch.object(plugin_content, "_digest_file", side_effect=spy_digest_file):
+        # Windows stamps a directory's new modification time a moment after its
+        # last write, so the first scan can predate it; one resolve settles it.
+        PluginResolver(
+            project_roots=[plugins_dir],
+            data_root_base=tmp_path / "data",
+            asset_cache=cache,
+        ).resolve()
         first = PluginResolver(
             project_roots=[plugins_dir],
             data_root_base=tmp_path / "data",
@@ -570,7 +578,7 @@ def test_sample_skill_files_skips_ignored_dirs_and_caps_walk(tmp_path: Path) -> 
         (nm / f"mod-{i}.js").write_text("x", encoding="utf-8")
 
     files = cache.sample_skill_files(skill_dir)
-    assert files == ["guide.md", "scripts/build"]
+    assert files == ["guide.md", str(Path("scripts", "build"))]
     resolved = skill_dir.resolve()
     assert resolved in cache._sampled_skill_files
     cached_fp = cache._sampled_skill_files[resolved][0]
@@ -594,8 +602,8 @@ def test_skill_watch_notify_change_tolerates_symlink_loop(tmp_path: Path) -> Non
 
     loop_a = tmp_path / "loop_a"
     loop_b = tmp_path / "loop_b"
-    loop_a.symlink_to(loop_b)
-    loop_b.symlink_to(loop_a)
+    symlink_or_skip(loop_a, loop_b)
+    symlink_or_skip(loop_b, loop_a)
 
     services.skill_watch.notify_change(loop_a)
     assert len(services.workspace_assets._tree_digests) == 0
@@ -826,6 +834,13 @@ def test_editing_builtin_plugin_updates_digest_and_avoids_pin_mismatch(
         return real_digest_file(path)
 
     with patch.object(plugin_content, "_digest_file", side_effect=spy_digest_file):
+        # Windows stamps a directory's new modification time a moment after its
+        # last write, so the first scan can predate it; one resolve settles it.
+        PluginResolver(
+            builtin_roots=[plugins_dir],
+            data_root_base=tmp_path / "data",
+            asset_cache=cache,
+        ).resolve()
         first = PluginResolver(
             builtin_roots=[plugins_dir],
             data_root_base=tmp_path / "data",

@@ -356,7 +356,7 @@ class TestSystemTrustStoreConfig:
         ],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
         config_file = config_dir / "config.toml"
         with config_file.open("rb") as f:
             data = tomllib.load(f)
@@ -716,8 +716,9 @@ class TestCompactionModel:
     def test_get_compaction_model_returns_configured_model(
         self, make_config: Callable[..., AgereConfigSchema]
     ) -> None:
+        # Compaction only runs on the active model's provider (mistral here).
         compaction = ModelConfig(
-            name="compact-model", provider="openai", alias="compact"
+            name="compact-model", provider="mistral", alias="compact"
         )
         cfg = make_config(compaction_model=compaction)
         assert cfg.get_compaction_model().name == "compact-model"
@@ -727,6 +728,7 @@ class TestCompactionModel:
     ) -> None:
         from agere.core.config import ProviderConfig
 
+        active = ModelConfig(name="active-model", provider="openai", alias="active")
         compaction = ModelConfig(
             name="compact-model", provider="other", alias="compact"
         )
@@ -742,7 +744,12 @@ class TestCompactionModel:
                 api_key_env_var="OPENAI_API_KEY",
             ),
         ]
-        cfg = make_config(compaction_model=compaction, providers=providers)
+        cfg = make_config(
+            compaction_model=compaction,
+            providers=providers,
+            models=[active],
+            active_model="active",
+        )
         assert cfg.get_compaction_model() == cfg.get_active_model()
 
     def test_compaction_model_provider_must_exist(
@@ -787,9 +794,11 @@ class TestActiveModelValidation:
         assert cfg.active_model == "b"
         assert cfg.validation_warnings == ()
 
-    def test_no_models_raises(self, build_config: ConfigBuilder) -> None:
+    def test_no_models_raises(self) -> None:
+        # The test builder fills in a default model for an empty list, so the
+        # schema is built directly to reach the validator.
         with pytest.raises(ValueError, match="No models are configured"):
-            build_config(models=[])
+            AgereConfigSchema(models=[])
 
     def test_duplicate_model_alias_last_wins(self, build_config: ConfigBuilder) -> None:
         models = [

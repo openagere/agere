@@ -57,7 +57,7 @@ def _run(
     *,
     lists_levels: bool,
     levels: tuple[str, ...] = _TAKEN,
-    backend: str = "mistral",
+    backend: str = "generic",
 ) -> tuple[subprocess.CompletedProcess[str], StreamingMockServer, Path]:
     server = StreamingMockServer(
         chunk_factory=_reply, status_factory=_status, error_message_factory=_refusal
@@ -163,35 +163,6 @@ def test_a_level_of_the_models_own_reaches_an_openai_compatible_provider_as_writ
     assert export.outcome == "finished"
     assert not [w for w in export.warnings or [] if "thinking" in w.message]
     assert [_effort(request) for request in server.requests] == ["turbo"]
-
-
-def test_a_level_the_mistral_sdk_cannot_send_warns_and_goes_without_one(
-    e2e_workdir: Path, tmp_path: Path
-) -> None:
-    """*Prepare*: A Mistral deployment with a config that lists low and turbo and
-    picks turbo, which the Mistral SDK does not list.
-    *Do*: Run `agere -p`.
-    *Assert*: The run finishes. The harness passes turbo on, the SDK leaves it out
-    of the request, and stderr and the export carry the config warning that says
-    so and how to fix it.
-    """
-    # Do
-    result, server, output_dir = _run(
-        tmp_path, e2e_workdir, "turbo", lists_levels=True, levels=_OWN_LEVELS
-    )
-
-    # Assert
-    assert result.returncode == 0, result.stderr
-    assert "the Mistral client cannot send thinking 'turbo'" in result.stderr
-    export = read_export(output_dir)
-    assert export.outcome == "finished"
-    assert [_effort(request) for request in server.requests] == [None]
-    assert export.warnings is not None
-    assert any(
-        "cannot send thinking 'turbo'" in warning.message
-        and "Pick another thinking level" in warning.message
-        for warning in export.warnings
-    )
 
 
 def test_a_level_neither_standard_nor_listed_warns_and_the_session_still_opens(

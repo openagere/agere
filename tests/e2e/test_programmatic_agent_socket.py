@@ -1035,7 +1035,7 @@ def test_a_namespace_named_like_an_mcp_server_is_a_usage_error(
     model is never called.
     """
     # Prepare
-    config = tmp_path / "agere-home" / "config.toml"
+    config = tmp_path / "h" / "config.toml"
     with config.open("a", encoding="utf-8") as file:
         file.write(
             "\n[[mcp_servers]]\n"

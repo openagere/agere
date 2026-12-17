@@ -176,7 +176,7 @@ async def test_a_profile_owned_model_is_not_session_writable() -> None:
             "models": [
                 {
                     "name": "profile-owned-model",
-                    "provider": "mistral",
+                    "provider": "openai",
                     "alias": "profile-owned",
                     "thinking": "high",
                 }
@@ -273,7 +273,7 @@ async def test_a_profile_that_sets_no_level_leaves_it_to_the_session() -> None:
             "models": [
                 {
                     "name": "profile-pinned-model",
-                    "provider": "mistral",
+                    "provider": "openai",
                     "alias": "profile-pinned",
                 }
             ],
@@ -311,7 +311,7 @@ async def test_a_session_level_survives_the_layer_that_declared_its_model() -> N
         data={
             "active_model": "routed",
             "models": [
-                {"name": "routed-model", "provider": "mistral", "alias": "routed"}
+                {"name": "routed-model", "provider": "openai", "alias": "routed"}
             ],
         },
         name="routed-source",
@@ -334,4 +334,4 @@ async def test_a_session_level_survives_the_layer_that_declared_its_model() -> N
 
     # Assert
     assert orchestrator.config.models["routed"].thinking == "low"
-    assert orchestrator.config.models["routed"].provider == "mistral"
+    assert orchestrator.config.models["routed"].provider == "openai"

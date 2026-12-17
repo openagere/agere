@@ -96,6 +96,61 @@ _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 _kernel32.CloseHandle.restype = wintypes.BOOL
 
 
+CREATE_SUSPENDED = 0x00000004
+_TH32CS_SNAPTHREAD = 0x00000004
+_THREAD_SUSPEND_RESUME = 0x0002
+
+
+class _ThreadEntry(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ThreadID", wintypes.DWORD),
+        ("th32OwnerProcessID", wintypes.DWORD),
+        ("tpBasePri", wintypes.LONG),
+        ("tpDeltaPri", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+_kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+_kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+for _read_thread in (_kernel32.Thread32First, _kernel32.Thread32Next):
+    _read_thread.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ThreadEntry)]
+    _read_thread.restype = wintypes.BOOL
+_kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenThread.restype = wintypes.HANDLE
+_kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+_kernel32.ResumeThread.restype = wintypes.DWORD
+
+
+def resume_primary_thread(pid: int) -> None:
+    """Resume a newly created suspended process after Job assignment."""
+    snapshot = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+    if snapshot == wintypes.HANDLE(-1).value:
+        raise _last_error()
+    try:
+        entry = _ThreadEntry(dwSize=ctypes.sizeof(_ThreadEntry))
+        found = _kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while found:
+            if entry.th32OwnerProcessID == pid:
+                thread = _kernel32.OpenThread(
+                    _THREAD_SUSPEND_RESUME, False, entry.th32ThreadID
+                )
+                if not thread:
+                    raise _last_error()
+                try:
+                    if _kernel32.ResumeThread(thread) == wintypes.DWORD(-1).value:
+                        raise _last_error()
+                    return
+                finally:
+                    _kernel32.CloseHandle(thread)
+            found = _kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+        raise OSError(f"No primary thread found for suspended process {pid}")
+    finally:
+        _kernel32.CloseHandle(snapshot)
+
+
 class WindowsJob:
     def __init__(self) -> None:
         handle = _kernel32.CreateJobObjectW(None, None)

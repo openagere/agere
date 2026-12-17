@@ -50,7 +50,9 @@ def setup_e2e_env(
     monkeypatch: pytest.MonkeyPatch,
     streaming_mock_server: StreamingMockServer,
 ) -> None:
-    agere_home = tmp_path / "agere-home"
+    # One letter: a Windows host without long paths caps a whole path at 260
+    # characters, and the store's chunk temporaries nest deepest under the home.
+    agere_home = tmp_path / "h"
     write_e2e_config(agere_home, streaming_mock_server.api_base)
     monkeypatch.setenv("MISTRAL_API_KEY", "fake-key")
     monkeypatch.setenv("AGERE_HOME", str(agere_home))

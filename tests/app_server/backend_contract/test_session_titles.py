@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
 from pathlib import Path
+import sys
 import tomllib
 from typing import Any, cast
 
@@ -186,6 +187,9 @@ async def test_the_first_turn_gets_a_title_with_source_auto(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the hook is a POSIX /bin/sh script"
+)
 async def test_a_session_with_a_user_pre_agent_hook_titles_without_user_text(
     titled_config: Path,
     config_dir: Path,
@@ -704,61 +708,6 @@ async def test_a_delete_during_the_title_check_leaves_nothing_behind(
         assert not session_dir.exists()
     finally:
         release_check.set()
-        await connection.host.close()
-
-
-@pytest.mark.asyncio
-async def test_the_title_call_emits_request_sent_with_title_generation(
-    titled_config: Path,
-    telemetry_events: list[dict[str, Any]],
-    monkeypatch: pytest.MonkeyPatch,
-    backend_contract_mistral_api: respx.Route,
-    backend_contract_mistral_response: Callable[[str], httpx.Response],
-    process_services: ProcessServices,
-) -> None:
-    # Prepare: the real utility completion, with its provider call stubbed.
-    from agere.core.llm import utility_completion
-
-    calls: list[dict[str, Any]] = []
-
-    async def fake_complete_once(**kwargs: Any) -> Any:
-        calls.append(kwargs)
-        # What the request sends: the thinking level the title call set.
-        kwargs["on_request"](kwargs["model"].thinking)
-        return type("Reply", (), {"text": "Telemetry title"})()
-
-    monkeypatch.setattr(utility_completion, "complete_once", fake_complete_once)
-    config = tomllib.loads(titled_config.read_text(encoding="utf-8"))
-    config["enable_telemetry"] = True
-    titled_config.write_text(tomli_w.dumps(config), encoding="utf-8")
-    backend_contract_mistral_api.mock(
-        return_value=backend_contract_mistral_response("An answer")
-    )
-    connection = await _connect(process_services)
-    try:
-        session = await connection.host.open_session()
-        session_id = session.session_id
-
-        # Do
-        await _act(session, "hello")
-        await _titled(connection, session_id, "Telemetry title")
-
-        # Assert
-        (call,) = calls
-        assert call["metadata"]["call_type"] == "title_generation"
-        assert call["metadata"]["session_id"] == session_id
-        assert call["temperature"] is None
-        assert call["max_tokens"] == 1024
-        events = [
-            event["properties"]
-            for event in telemetry_events
-            if event["event_name"] == "agere.request_sent"
-            and event["properties"]["call_type"] == "title_generation"
-        ]
-        assert len(events) == 1
-        assert events[0]["reasoning_effort"] == "off"
-        await session.close()
-    finally:
         await connection.host.close()
 
 

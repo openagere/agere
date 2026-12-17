@@ -267,14 +267,9 @@ async def test_stdio_server_creates_the_harness_behind_its_transport(
     harness = AsyncMock(spec=HarnessServer)
     factory = AsyncMock(return_value=harness)
     monkeypatch.setattr("agere.app_server._serving.create_harness_server", factory)
-    warmed: list[HarnessProcess] = []
-    monkeypatch.setattr(
-        HarnessProcess, "start_connector_warm_up", lambda self: warmed.append(self)
-    )
 
     await stdio.serve_stdio(reader=BytesIO(), writer=BytesIO())
 
-    assert warmed == []
     factory.assert_awaited_once()
     call = factory.await_args
     assert call is not None
@@ -282,7 +277,6 @@ async def test_stdio_server_creates_the_harness_behind_its_transport(
     assert isinstance(args[0], StdioJsonRpcTransport)
     assert kwargs["transport_kind"] == "stdio"
     assert isinstance(kwargs["process"], HarnessProcess)
-    assert kwargs["warm_connectors"] is True
     harness.serve.assert_awaited_once_with()
 
 

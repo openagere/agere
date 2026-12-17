@@ -22,12 +22,13 @@ from agere_local_harness.agere._storage import SessionLease
 SESSION_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_SESSION_ID = "66666666-7777-8888-9999-000000000000"
 HOLD_LEASE = """
+import os
 import sys
 from pathlib import Path
 from agere_local_harness.agere._storage import SessionLease
 
 lease = SessionLease(Path(sys.argv[1]), sys.argv[2]).acquire()
-print("held", flush=True)
+print("held", os.getpid(), flush=True)
 sys.stdin.read()
 """
 CAN_AWAIT_PROCESS_EXIT = sys.platform in {"linux", "darwin"}
@@ -45,7 +46,12 @@ def _poll_rarely(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def _hold_lease_in_another_process(
     root: Path, session_id: str = SESSION_ID
-) -> asyncio.subprocess.Process:
+) -> tuple[asyncio.subprocess.Process, int]:
+    """The holder process, and the pid of the interpreter that holds the lease.
+
+    On Windows the venv's python.exe is a launcher: the process started is not
+    the interpreter that acquires the lease, so its pid is not the holder's.
+    """
     holder = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
@@ -56,16 +62,18 @@ async def _hold_lease_in_another_process(
         stdout=asyncio.subprocess.PIPE,
     )
     assert holder.stdout is not None
-    assert await holder.stdout.readline() == b"held\n"
-    return holder
+    # Windows text-mode stdout ends its lines with CRLF; split() drops it.
+    word, pid = (await holder.stdout.readline()).split()
+    assert word == b"held"
+    return holder, int(pid)
 
 
 @pytest.mark.asyncio
 async def test_reports_held_leases_then_each_change(tmp_path: Path) -> None:
-    holder = await _hold_lease_in_another_process(tmp_path)
+    holder, holder_pid = await _hold_lease_in_another_process(tmp_path)
     updates = watch_session_leases(tmp_path)
     try:
-        assert await anext(updates) == {SESSION_ID: LeaseHolder(holder.pid)}
+        assert await anext(updates) == {SESSION_ID: LeaseHolder(holder_pid)}
 
         lease = SessionLease(tmp_path, OTHER_SESSION_ID).acquire()
         try:
@@ -113,11 +121,11 @@ async def test_reports_a_holder_killed_without_releasing_and_removes_its_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _poll_rarely(monkeypatch)
-    holder = await _hold_lease_in_another_process(tmp_path)
+    holder, holder_pid = await _hold_lease_in_another_process(tmp_path)
     lease = SessionLease(tmp_path, SESSION_ID)
     updates = watch_session_leases(tmp_path)
     try:
-        assert await anext(updates) == {SESSION_ID: LeaseHolder(holder.pid)}
+        assert await anext(updates) == {SESSION_ID: LeaseHolder(holder_pid)}
 
         holder.kill()
         await holder.wait()
@@ -132,7 +140,7 @@ async def test_reports_a_holder_killed_without_releasing_and_removes_its_files(
 
 @pytest.mark.asyncio
 async def test_rechecks_a_holder_whose_process_cannot_be_read(tmp_path: Path) -> None:
-    holder = await _hold_lease_in_another_process(tmp_path)
+    holder, _ = await _hold_lease_in_another_process(tmp_path)
     diagnostic = tmp_path / "active" / f"{SESSION_ID}.lock.json"
     diagnostic.write_text("not json", encoding="utf-8")
     updates = watch_session_leases(tmp_path)
@@ -149,7 +157,7 @@ async def test_rechecks_a_holder_whose_process_cannot_be_read(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 async def test_reports_a_new_holder_process_of_a_held_lease(tmp_path: Path) -> None:
-    holder = await _hold_lease_in_another_process(tmp_path)
+    holder, holder_pid = await _hold_lease_in_another_process(tmp_path)
     bystander = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
@@ -159,7 +167,7 @@ async def test_reports_a_new_holder_process_of_a_held_lease(tmp_path: Path) -> N
     diagnostic = tmp_path / "active" / f"{SESSION_ID}.lock.json"
     updates = watch_session_leases(tmp_path)
     try:
-        assert await anext(updates) == {SESSION_ID: LeaseHolder(holder.pid)}
+        assert await anext(updates) == {SESSION_ID: LeaseHolder(holder_pid)}
 
         replacement = diagnostic.with_suffix(".tmp")
         replacement.write_text(
@@ -298,7 +306,7 @@ async def test_lease_file_changes_do_not_trigger_a_recheck(
 async def test_rechecks_a_holder_whose_diagnostic_names_another_live_process(
     tmp_path: Path,
 ) -> None:
-    holder = await _hold_lease_in_another_process(tmp_path)
+    holder, _ = await _hold_lease_in_another_process(tmp_path)
     bystander = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",

@@ -602,6 +602,9 @@ mod tests {
             budgeted_system_prompt(&config, tools.tool_group_inventory_prompt_section())
         };
         let guidance = "until a process ends, call `wait`";
+        assert!(prompt(true, true).contains("standalone `wait` tool"));
+        assert!(prompt(true, false).contains("saved cursor and `waitMs`"));
+        assert!(!prompt(false, false).contains("saved cursor and `waitMs`"));
 
         assert!(!prompt(false, true).contains(guidance));
         assert!(prompt(true, false).contains("## Background processes"));

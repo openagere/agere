@@ -338,11 +338,7 @@ async def test_a_subagent_with_a_text_setting_that_is_not_a_string_does_not_stop
     ("agent", "message"),
     [
         pytest.param("typo", "Agent 'typo' not found.", id="unknown"),
-        pytest.param(
-            "plan",
-            "Agent 'plan' was removed in Agere 3.0. Use 'ask' or a custom agent.",
-            id="removed builtin",
-        ),
+        pytest.param("plan", "Agent 'plan' not found.", id="removed builtin"),
         pytest.param(
             "explore",
             "Agent 'explore' is a subagent and cannot be used as the primary agent."

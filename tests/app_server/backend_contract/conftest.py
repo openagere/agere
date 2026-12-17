@@ -150,7 +150,7 @@ def add_alternate_model(config_dir: Path) -> None:
     config = tomllib.loads(config_file.read_text(encoding="utf-8"))
     config["models"].append({
         "name": "alternate-model",
-        "provider": "openai",
+        "provider": "mistral",
         "alias": "alternate",
     })
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")

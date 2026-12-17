@@ -100,7 +100,7 @@ async def test_active_model_update_preserves_usage_and_updates_prices(
     backend_contract_session: AppServerSession,
 ) -> None:
     """*Prepare*: Configure prices and accumulate usage with the default model.
-    *Do*: Switch to the differently priced built-in Mistral Large 4.
+    *Do*: Switch to another configured model with different prices.
     *Assert*: Usage totals remain while prices change to the new model's rates.
     """
     # Prepare
@@ -113,7 +113,14 @@ async def test_active_model_update_preserves_usage_and_updates_prices(
                     "alias": "devstral-latest",
                     "input_price": 1.0,
                     "output_price": 2.0,
-                }
+                },
+                {
+                    "name": "mistral-priced-other",
+                    "provider": "mistral",
+                    "alias": "priced-other",
+                    "input_price": 0.7,
+                    "output_price": 2.1,
+                },
             ]
         },
         reload_runtime=True,
@@ -128,7 +135,7 @@ async def test_active_model_update_preserves_usage_and_updates_prices(
 
     # Do
     await backend_contract_session.resources.config.update(
-        {"active_model": "mistral-large-4-0"}, reload_runtime=True
+        {"active_model": "priced-other"}, reload_runtime=True
     )
 
     # Assert
@@ -750,10 +757,8 @@ async def test_removed_session_active_model_falls_back_to_default(
 ) -> None:
     config_file = config_dir / "config.toml"
     config = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    fallback_model = (
-        AgereConfigSchema(active_model="removed-model").get_active_model().alias
-    )
     config["active_model"] = "removed-model"
+    fallback_model = AgereConfigSchema(**config).get_active_model().alias
     config["models"].extend([
         {"name": "removed-model", "provider": "mistral", "alias": "removed-model"},
         {
@@ -824,10 +829,8 @@ async def test_a_removed_session_model_pin_is_not_matched_by_a_models_name(
     # Prepare
     config_file = config_dir / "config.toml"
     config = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    fallback_model = (
-        AgereConfigSchema(active_model="removed-model").get_active_model().alias
-    )
     config["active_model"] = "removed-model"
+    fallback_model = AgereConfigSchema(**config).get_active_model().alias
     config["models"].append({
         "name": "removed-model",
         "provider": "mistral",

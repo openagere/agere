@@ -273,7 +273,7 @@ expression: reviewable(snapshot)
           "- Write Windows drives as `/c/...` with forward slashes, never `C:\\...`, even when the user or a tool gives one: bash drops unquoted backslashes, and in `\"C:\\dir\\\"` the `\\\"` keeps the quote open. Inside code passed to a Windows program (`python -c`, `node -e`), write `C:/...` instead: paths inside code are not converted.",
           "- Standard output and standard error are captured separately. Read `returncode` to determine whether the command succeeded.",
           "- Do not discard stderr (`2>/dev/null`) on exploratory commands like `find` or `ls`: an empty result would then hide a wrong path.",
-          "- The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`.",
+          "- Never poll background work with shell sleeps or `Start-Sleep`: a sleeping shell cannot wake on completion. Preserve the command exit code when redirecting output or using pipelines. The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`.",
           "- Prefer `read_file`, `write_file`, and `edit` over shell equivalents when they can perform the operation directly."
         ]
       },
@@ -553,7 +553,7 @@ expression: reviewable(snapshot)
           "- Write Windows drives as `/c/...` with forward slashes, never `C:\\...`, even when the user or a tool gives one: bash drops unquoted backslashes, and in `\"C:\\dir\\\"` the `\\\"` keeps the quote open. Inside code passed to a Windows program (`python -c`, `node -e`), write `C:/...` instead: paths inside code are not converted.",
           "- Standard output and standard error are captured separately. Read `returncode` to determine whether the command succeeded.",
           "- Do not discard stderr (`2>/dev/null`) on exploratory commands like `find` or `ls`: an empty result would then hide a wrong path.",
-          "- The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`.",
+          "- Never poll background work with shell sleeps or `Start-Sleep`: a sleeping shell cannot wake on completion. Preserve the command exit code when redirecting output or using pipelines. The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`.",
           "- Prefer `read_file`, `write_file`, and `edit` over shell equivalents when they can perform the operation directly."
         ]
       },
@@ -703,7 +703,7 @@ expression: reviewable(snapshot)
         "namespace": "process",
         "name": "output"
       },
-      "description": "Read terminal output from a background process. Cursors and byte limits refer to raw stored terminal bytes. To read on, pass `cursor` set to the previous result's `nextCursor`. To wait, set `waitMs` (at most 30000); it returns when output arrives, the process exits, or the time runs out. `from: \"end\"` reads the current newest page without waiting.",
+      "description": "Read terminal output from a background process. Cursors and byte limits refer to raw stored terminal bytes. The cursor defaults to 0. Always pass the previous `nextCursor` as `cursor` when polling: existing bytes return immediately, and repeated stale waits stop the program. To wait, set `waitMs` (at most 30000); it returns when output arrives, the process exits, or the time runs out. `from: \"end\"` reads the current newest page without waiting.",
       "input_schema": {
         "type": "object",
         "additionalProperties": false,

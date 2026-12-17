@@ -636,45 +636,6 @@ async def _watch_subscribed(host: SimpleNamespace, attention: object) -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_watch_waits_for_a_desktop_launch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def no_rebuild(_storage_root: str) -> None:
-        return None
-
-    monkeypatch.setattr(adapter_module, "_SUBSCRIBED_SESSIONS_SCAN_SECONDS", 0)
-    available = iter([False, True])
-    calls: list[str] = []
-
-    class _Attention:
-        def stop_watching(self, _unwatch: object) -> None:
-            calls.append("stop")
-
-        async def scan(
-            self, _storage_root: str, _watch: object, _unwatch: object
-        ) -> None:
-            calls.append("scan")
-            raise asyncio.CancelledError
-
-    async def read_context(_options: object) -> Any:
-        return SimpleNamespace(
-            storage_root="/store", config=_logging_config(enabled=True)
-        )
-
-    host = SimpleNamespace(
-        _read_context=read_context,
-        _launched_from_desktop=lambda: next(available),
-        _unwatch_subscribed=lambda _session_id: None,
-        _subscription_index_rebuild=SimpleNamespace(rebuild_once=no_rebuild),
-    )
-
-    with pytest.raises(asyncio.CancelledError):
-        await _watch_subscribed(host, _Attention())
-
-    assert calls == ["stop", "scan"]
-
-
-@pytest.mark.asyncio
 async def test_a_failed_scan_does_not_end_the_watch_of_subscribed_sessions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -888,32 +849,6 @@ async def test_the_index_is_rebuilt_once_per_storage_root(tmp_path: Path) -> Non
     await rebuild.rebuild_once(str(tmp_path))
 
     assert runs == ["subscriptions.scan"]
-
-
-def _auto_fix_events(
-    telemetry_events: list[dict[str, Any]],
-) -> list[tuple[str, dict[str, Any]]]:
-    keys = (
-        "session_id",
-        "subscription_id",
-        "event_kind",
-        "verdict",
-        "event_kinds",
-        "nb_events",
-        "pause_reason",
-    )
-    return [
-        (
-            event["event_name"].removeprefix("agere.auto_fix."),
-            {
-                key: event["properties"][key]
-                for key in keys
-                if key in event["properties"]
-            },
-        )
-        for event in telemetry_events
-        if event["event_name"].startswith("agere.auto_fix.")
-    ]
 
 
 LONG_AGO = "2026-11-01T09:00:00Z"

@@ -1328,6 +1328,30 @@ class _NullDrainCollector:
         return ()
 
 
+class RequestSentQueue:
+    """Session-scoped buffer for the runtime's per-completion request reports.
+
+    The runtime's ``request_sent_sink`` appends off whatever context runs the
+    completion; the adapter drains it on the app loop, where it counts the
+    session's own agent calls into the stats it reports. Buffering keeps that
+    counting on the loop that owns the session.
+    """
+
+    __slots__ = ("_pending",)
+
+    def __init__(self) -> None:
+        self._pending: list[Any] = []
+
+    def record(self, payload: Any) -> None:
+        self._pending.append(payload)
+
+    def drain(self) -> list[Any]:
+        # Swap under the GIL so a concurrent ``record`` cannot lose an append.
+        pending = self._pending
+        self._pending = []
+        return pending
+
+
 @dataclass(frozen=True, slots=True)
 class UnifiedSessionContext:
     """The live configuration state backing one Unified Harness session.
@@ -1403,7 +1427,7 @@ class UnifiedSessionContext:
     utility_credentials: UtilityCredentialsFactory | None = None
     session_utility_credentials: UtilityCredentials | None = None
     correlation: Any = None
-    request_sent: Any = field(default_factory=_NullDrainCollector)
+    request_sent: Any = field(default_factory=RequestSentQueue)
     malformed_tool_calls: Any = field(default_factory=_NullDrainCollector)
     provided_names: ProvidedToolNames = field(default_factory=ProvidedToolNames)
     agere_tools: AgereProvidedTools = field(default_factory=AgereProvidedTools)
@@ -3336,12 +3360,28 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
         )
 
     async def _host_for(self, storage_root: str, session_id: str) -> RuntimeHost:
-        return self._local_runtime
+        """The host of an open or stored Session.
+
+        Takes the caller's ``storage_root``: reading a new context here would
+        rebind the Host's store under a live Session.
+        """
+        live = self._adapters.get(session_id)
+        if live is not None and not live._closed:
+            return self._host_of(live)
+        return await self._stored_session_host(storage_root, session_id)
 
     async def _stored_session_host(
         self, storage_root: str, session_id: str
     ) -> RuntimeHost:
-        return self._local_runtime
+        """The host of a stored Session, from its ``meta.json`` runtime.
+
+        A Session a runtime this build cannot open owns is refused, so nothing
+        here reads or writes the files that runtime keeps.
+        """
+        runtime_type = await stored_runtime_type(
+            unified_session_dir(storage_root, session_id)
+        )
+        return self._runtime_host(runtime_type, storage_root)
 
     def _new_session_host(self, context: UnifiedSessionContext) -> RuntimeHost:
         return self._local_runtime
@@ -24541,7 +24581,12 @@ def saved_selection(
         # A build from before the split rewrites only this pin, so it is the
         # latest pick even beside a newer `approval_policy`.
         return BuiltinAgentName.DEFAULT, agent_name
+    if agent_name == _REMOVED_PLAN_MODE and _REMOVED_PLAN_MODE not in agents:
+        return BuiltinAgentName.DEFAULT, ApprovalPolicyName.ASK
     return agent_name or None, approval_policy or None
+
+
+_REMOVED_PLAN_MODE = "plan"
 
 
 def decoded_selection(

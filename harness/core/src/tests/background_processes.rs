@@ -163,6 +163,76 @@ fn serialized_initial_messages(session: &mut HarnessSession, turn_id: &str) -> (
     (started, serialized)
 }
 
+/// A stale poll stops before its third dispatch and tells the model how to resume.
+#[test]
+fn repeated_process_output_wait_returns_the_cursor_to_the_model() {
+    let mut session = HarnessSession::create(config_with_background_processes("enabled")).unwrap();
+    let (started, _) = serialized_initial_messages(&mut session, "poll");
+    let source = r#"async function main() {
+        for (let i = 0; i < 30; i++) {
+            await tools.process.output({processId: "process-1", waitMs: 30000});
+        }
+    }"#;
+    let mut step = accepted_value(session.apply(input(
+        2,
+        run_typescript_completion(dispatched_action_id(&started), "poll", source),
+    )));
+    let output = &process_cases()[1].result;
+    for seq in 3..=4 {
+        let action = &step["transition"]["next"]["directives"][0]["action"];
+        assert_eq!(action["call"]["name"], "process.output");
+        step = accepted_value(session.apply(input(seq, structured_tool_success(action, output))));
+    }
+    let action = &step["transition"]["next"]["directives"][0]["action"];
+    assert_eq!(action["type"], "llm_call");
+    let messages = action["model_input"]["messages"].to_string();
+    assert!(messages.contains("StaleProcessCursor"));
+    assert!(messages.contains("cursor: 5"));
+}
+
+/// Empty waits and deliberate rereads must still reach the runtime.
+#[test]
+fn process_output_allows_idle_waits_and_explicit_rereads() {
+    let mut session = HarnessSession::create(config_with_background_processes("enabled")).unwrap();
+    let (started, _) = serialized_initial_messages(&mut session, "reads");
+    let source = r#"async function main() {
+        const processId = "process-1";
+        let cursor = 0;
+        for (let i = 0; i < 4; i++) {
+            const page = await tools.process.output({processId, cursor, waitMs: 100});
+            cursor = page.nextCursor;
+        }
+        for (let i = 0; i < 3; i++) await tools.process.output({processId});
+        for (let i = 0; i < 3; i++) await tools.process.output({processId, from: "end", waitMs: 100});
+    }"#;
+    let mut step = accepted_value(session.apply(input(
+        2,
+        run_typescript_completion(dispatched_action_id(&started), "reads", source),
+    )));
+    let output = &process_cases()[1].result;
+    let mut idle = output.clone();
+    idle["output"] = json!("");
+    for index in 0..10 {
+        let action = &step["transition"]["next"]["directives"][0]["action"];
+        assert_eq!(action["call"]["name"], "process.output");
+        let page = if (1..4).contains(&index) {
+            assert_eq!(action["call"]["arguments"]["cursor"], 5);
+            &idle
+        } else {
+            output
+        };
+        step =
+            accepted_value(session.apply(input(index + 3, structured_tool_success(action, page))));
+    }
+    let action = &step["transition"]["next"]["directives"][0]["action"];
+    assert_eq!(action["type"], "llm_call");
+    assert!(
+        !action["model_input"]["messages"]
+            .to_string()
+            .contains("StaleProcessCursor")
+    );
+}
+
 ///
 /// *Prepare*: One `run_typescript` call requests every background-process operation while the feature is enabled.
 /// *Do*: Serialize all five Runtime actions, checkpoint the pending program, restore it, and return output matching every declared schema.

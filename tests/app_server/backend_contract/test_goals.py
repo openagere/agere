@@ -948,7 +948,9 @@ async def test_a_history_page_shows_the_silent_start_of_a_goal_it_holds(
 
 @pytest.mark.one_path
 # More turns than one history read holds take longer than the default timeout.
-@pytest.mark.timeout(60)
+# Windows publishes each turn's store generation through fsync, which puts the
+# same 251 turns past a minute there.
+@pytest.mark.timeout(180)
 @pytest.mark.asyncio
 async def test_a_rewind_to_a_silent_goal_start_beyond_the_read_window_drops_its_turn(
     backend_contract_gated_mistral_response: Callable[..., httpx.Response],

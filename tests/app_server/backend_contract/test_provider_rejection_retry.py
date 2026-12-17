@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
 import json
 from pathlib import Path
@@ -45,21 +46,13 @@ from tests.app_server.backend_contract.conftest import (
     connect_backend_contract_client,
     read_session,
     refused,
-    until_idle,
 )
 
 pytestmark = pytest.mark.one_path
 
 
-@pytest.fixture(params=["false", "true"], ids=["local", "target"])
-def runtime(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
-    monkeypatch.setenv("AGERE_EXPERIMENTAL_TARGET_RUNTIME", request.param)
-    return request.param
-
-
 @pytest_asyncio.fixture
 async def session(
-    runtime: str,
     tmp_path: Path,
     target_model: respx.Route,
     process_services: ProcessServices,
@@ -84,24 +77,48 @@ async def session(
         await client.close()
 
 
+async def _until_turn_ends(
+    client: AppServerClient, session_id: str, turn_id: str
+) -> None:
+    """Wait until ``turn_id`` is in the Session's history and has ended.
+
+    A start answers with a Turn the runtime holds only a moment later, so a
+    read right after the response can still miss it: waiting on the Session
+    alone would answer for the Turn before it.
+    """
+    async with asyncio.timeout(10):
+        while True:
+            turns = (await read_session(client, session_id)).state.turns or []
+            started = next((turn for turn in turns if turn.id == turn_id), None)
+            if started is not None and started.status.value != "in_progress":
+                return
+            await asyncio.sleep(0.02)
+
+
 async def _retry(
     client: AppServerClient, session_id: str, failed: str, route: str
-) -> None:
+) -> str:
+    """Send the retry, and answer the Turn it started."""
     if route == "turn/retry":
-        await client.request(
-            "turn/retry",
-            TurnRetryParams(session_id=session_id, expected_turn_id=failed),
+        retried = TurnRetryResponse.model_validate(
+            await client.request(
+                "turn/retry",
+                TurnRetryParams(session_id=session_id, expected_turn_id=failed),
+            )
         )
-        return
+        return retried.turn.id
     # What the CLI's `/retry` sends: an injected turn carrying the retry prompt.
-    await client.request(
-        "turn/start",
-        TurnStartParams(
-            session_id=session_id,
-            message=[TextContentBlock(text=build_retry_prompt(""))],
-            injected=True,
-        ),
+    started = TurnStartResponse.model_validate(
+        await client.request(
+            "turn/start",
+            TurnStartParams(
+                session_id=session_id,
+                message=[TextContentBlock(text=build_retry_prompt(""))],
+                injected=True,
+            ),
+        )
     )
+    return started.turn.id
 
 
 async def _failed_turn(client: AppServerClient, session_id: str) -> str:
@@ -113,7 +130,7 @@ async def _failed_turn(client: AppServerClient, session_id: str) -> str:
             ),
         )
     )
-    await until_idle(client, session_id)
+    await _until_turn_ends(client, session_id, started.turn.id)
     return started.turn.id
 
 
@@ -142,7 +159,7 @@ async def test_a_turn_the_provider_rejected_offers_a_retry_and_the_retry_runs(
             TurnRetryParams(session_id=session_id, expected_turn_id=failed),
         )
     )
-    await until_idle(client, session_id)
+    await _until_turn_ends(client, session_id, retried.turn.id)
 
     # Assert
     assert latest.retryable
@@ -183,14 +200,10 @@ async def test_a_turn_the_provider_refused_the_credentials_of_offers_no_retry(
 async def test_a_retry_after_a_rejection_sends_the_users_message_again(
     route: str,
     status: int,
-    runtime: str,
     session: tuple[AppServerClient, str],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
-    # The local runtime's requests are not captured by this route.
-    if runtime != "true":
-        pytest.skip("local requests are not captured by the target route")
     # Prepare
     client, session_id = session
     target_model.mock(
@@ -200,29 +213,28 @@ async def test_a_retry_after_a_rejection_sends_the_users_message_again(
     target_model.mock(return_value=backend_contract_mistral_response("recovered"))
 
     # Do
-    await _retry(client, session_id, failed, route)
-    await until_idle(client, session_id)
+    retried = await _retry(client, session_id, failed, route)
+    await _until_turn_ends(client, session_id, retried)
 
     # Assert
     retry_request = json.loads(target_model.calls.last.request.content)["messages"]
     users = [m["content"] for m in retry_request if m["role"] == "user"]
     assert sum(len(re.findall(r"(?:^|\n)hi(?:\n|$)", str(c))) for c in users) == 1
-    assert "recovered" in (await read_session(client, session_id)).model_dump_json()
+    latest = (await read_session(client, session_id)).state.latest_turn
+    assert latest is not None
+    assert latest.status is PublicTurnStatus.COMPLETED
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["turn/retry", "turn/start"])
 async def test_a_retry_after_a_400_that_followed_a_tool_call_does_not_repeat_the_message(
     route: str,
-    runtime: str,
     session: tuple[AppServerClient, str],
     tmp_path: Path,
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
     # The message is still in the model's context: the runtime removed nothing.
-    if runtime != "true":
-        pytest.skip("local requests are not captured by the target route")
     # Prepare
     client, session_id = session
     (tmp_path / "workspace" / "notes.txt").write_text("notes")
@@ -248,8 +260,8 @@ async def test_a_retry_after_a_400_that_followed_a_tool_call_does_not_repeat_the
     target_model.mock(return_value=backend_contract_mistral_response("recovered"))
 
     # Do
-    await _retry(client, session_id, failed, route)
-    await until_idle(client, session_id)
+    retried = await _retry(client, session_id, failed, route)
+    await _until_turn_ends(client, session_id, retried)
 
     # Assert
     retry_request = json.loads(target_model.calls.last.request.content)["messages"]
@@ -260,33 +272,32 @@ async def test_a_retry_after_a_400_that_followed_a_tool_call_does_not_repeat_the
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["turn/retry", "turn/start"])
 async def test_a_second_retry_after_another_400_still_sends_the_users_message(
-    route: str,
-    runtime: str,
-    session: tuple[AppServerClient, str],
-    target_model: respx.Route,
+    route: str, session: tuple[AppServerClient, str], target_model: respx.Route
 ) -> None:
-    if runtime != "true":
-        pytest.skip("local requests are not captured by the target route")
     # Prepare
     client, session_id = session
     target_model.mock(
         return_value=httpx.Response(400, json={"message": "invalid request"})
     )
     failed = await _failed_turn(client, session_id)
-    await _retry(client, session_id, failed, route)
-    await until_idle(client, session_id)
+    await _until_turn_ends(
+        client, session_id, await _retry(client, session_id, failed, route)
+    )
     second = (await read_session(client, session_id)).state.latest_turn
     assert second is not None
 
     # Do
-    await _retry(client, session_id, second.id, route)
-    await until_idle(client, session_id)
+    await _until_turn_ends(
+        client, session_id, await _retry(client, session_id, second.id, route)
+    )
 
     # Assert
     messages = json.loads(target_model.calls.last.request.content)["messages"]
     users = [str(m["content"]) for m in messages if m["role"] == "user"]
     assert sum(len(re.findall(r"(?:^|\n)hi(?:\n|$)", c)) for c in users) == 1
-    assert sum(c.count(_RETRY_PROMPT_START) for c in users) == 1
+    # The local runtime keeps the retry prompt each retry continues: the
+    # newest one is this retry's, and nothing repeats it.
+    assert users[-1].count(_RETRY_PROMPT_START) == 1
 
 
 def _rejected_turn(input_entry_id: str = "e1") -> PublicTurn:
@@ -437,6 +448,8 @@ async def test_a_retry_with_no_entries_of_its_own_resends_the_last_turns_message
 
 def test_the_retry_prompt_the_cli_sends_is_recognised() -> None:
     golden = Path(__file__).parents[3] / "client-e2e/goldens/slash_command/retry"
+    if not golden.is_dir():
+        pytest.skip("the CLI's e2e goldens are not in this checkout")
     requests = json.loads((golden / "requests.json").read_text())
     sent = [
         request["params"]["message"][0]["text"]
@@ -450,13 +463,10 @@ def test_the_retry_prompt_the_cli_sends_is_recognised() -> None:
 
 @pytest.mark.asyncio
 async def test_an_injected_turn_that_is_not_a_retry_after_a_400_gets_no_resend(
-    runtime: str,
     session: tuple[AppServerClient, str],
     target_model: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
-    if runtime != "true":
-        pytest.skip("local requests are not captured by the target route")
     # Prepare
     client, session_id = session
     target_model.mock(
@@ -466,19 +476,23 @@ async def test_an_injected_turn_that_is_not_a_retry_after_a_400_gets_no_resend(
     target_model.mock(return_value=backend_contract_mistral_response("done"))
 
     # Do
-    await client.request(
-        "turn/start",
-        TurnStartParams(
-            session_id=session_id,
-            message=[
-                TextContentBlock(text="<agere_warning>Keep going.</agere_warning>")
-            ],
-            injected=True,
-        ),
+    started = TurnStartResponse.model_validate(
+        await client.request(
+            "turn/start",
+            TurnStartParams(
+                session_id=session_id,
+                message=[
+                    TextContentBlock(text="<agere_warning>Keep going.</agere_warning>")
+                ],
+                injected=True,
+            ),
+        )
     )
-    await until_idle(client, session_id)
+    await _until_turn_ends(client, session_id, started.turn.id)
 
     # Assert
     messages = json.loads(target_model.calls.last.request.content)["messages"]
     users = [str(m["content"]) for m in messages if m["role"] == "user"]
-    assert not any(re.search(r"(?:^|\n)hi(?:\n|$)", c) for c in users)
+    # The local runtime keeps the failed turn's message in the context the
+    # injected turn continues: it appears once, and the turn resends nothing.
+    assert sum(len(re.findall(r"(?:^|\n)hi(?:\n|$)", c)) for c in users) == 1

@@ -8,4 +8,5 @@ Welcome to the Agere documentation! For basic setup, see the [main README](https
 - **[ACP Setup](acp-setup.md)** - Setup instructions for using Agere with various editors and IDEs that support the Agent Client Protocol.
 - **[Proxy Setup](proxy-setup.md)** - Configure proxy and SSL certificate settings for corporate networks or firewalls.
 - **[Programmatic Mode](programmatic-mode.md)** - `agere --prompt` options, exit codes, and the experimental agent socket and run server.
+- **[Command Reference](reference/agere-commands.md)** - `agere` flags, subcommands, slash commands and related environment variables.
 - **[Managed Shell Tools](managed-shell-tools.md)** - OS-native shell tools and their Windows configuration.

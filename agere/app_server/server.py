@@ -53,13 +53,17 @@ from agere.app_server._idle_release import (
 )
 from agere.app_server._imports import ImportsService
 from agere.app_server._left_turns import (
+    LeftTurnAction,
     LeftTurns,
     ListOnOwnChannel,
     LoopsOf,
     OpenLeftTurnChannel,
     Owner,
     RequestOnOwnChannel,
+    ResumeOne,
+    SignsInItself,
 )
+from agere.app_server._left_turns_claim import LeftTurnsClaim
 from agere.app_server._local_mcp_tools import LOCAL_MCP_METHODS
 from agere.app_server._local_projects import LocalProjectStore
 from agere.app_server._local_projects_controller import LOCAL_PROJECT_METHODS
@@ -3294,7 +3298,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             unsubscribe()
 
     def _account_left_turns(self) -> LeftTurns | None:
-        """Only an account's left turns are listed and resumed."""
+        """Only a client's left turns are listed and resumed: none without
+        ``initialize``.
+        """
         return None if self._owner_key() is None else self._left_turns
 
     def _send_notification_soon(self, method: str, params: ProtocolModel) -> None:
@@ -3945,7 +3951,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
     def _owner_scope_view(self) -> ProcessView:
         """The sessions an owner-wide write may reach from this connection:
         on the shared server, only the one it holds, since every terminal
-        without an account shares one owner.
+        of one entrypoint shares one owner.
         """
         if not self._enforces_ownership():
             return self._process_view()
@@ -4145,22 +4151,91 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         return status
 
     def _owner_key(self) -> Owner | None:
-        return None
-
-    def _activity_owner(self) -> Owner | None:
-        """Who the sessions of this channel run for."""
+        """The owner of this client's sessions and left turns: its entrypoint
+        alone, as no account is signed in. None before ``initialize``.
+        """
         if self._client_info is None:
             return None
         return (self._client_info.entrypoint, "", "", "")
 
+    def _activity_owner(self) -> Owner | None:
+        """Who the sessions of this channel run for."""
+        return self._owner_key()
+
+    def _left_turn_owner(
+        self,
+    ) -> tuple[Owner, ResumeOne, OpenSessions, InitializeParams] | None:
+        """This connection's owner, and how to resume one of its sessions on a
+        channel of its own, initialized as this connection was so that a
+        client of the same owner opening the session later attaches to it.
+        """
+        owner = self._owner_key()
+        if (
+            owner is None
+            or self._left_turns is None
+            or self._open_left_turn_channel is None
+            or self._open_sessions is None
+            or self._client_info is None
+        ):
+            return None
+        params = InitializeParams(
+            client_info=self._client_info,
+            capabilities=self._client_capabilities.model_copy(
+                update={
+                    "resume_left_turns": False,
+                    "session_states": False,
+                    "session_spawn_any_parent": False,
+                }
+            ),
+        )
+        open_channel = self._open_left_turn_channel
+
+        async def resume(session_id: str, left_turn: LeftTurnAction) -> None:
+            await open_channel(params, session_id, left_turn)
+
+        return owner, resume, self._open_sessions, params
+
     def _resume_left_turns(self) -> None:
-        return
+        found = self._left_turn_owner()
+        if (
+            found is None
+            or self._left_turns is None
+            or not self._client_capabilities.resume_left_turns
+        ):
+            return
+        owner, resume, sessions, params = found
+        list_on_own_channel = self._list_on_own_channel
+        if list_on_own_channel is None:
+            return
+
+        # On a channel of the process's own, as its resumes: this connection
+        # may have closed by the time the owner's claim lets it list.
+        async def list_left() -> list[str]:
+            return await list_on_own_channel(params, "turns")
+
+        host = self._session_backend_host
+        # Only a store shared with other processes needs a claim among them.
+        claim = (
+            LeftTurnsClaim(owner, host.storage_root)
+            if isinstance(host, SessionBackendHostStorageRoot)
+            else None
+        )
+        # No account and no platform sign-in: nothing to lend, so the lender is
+        # always durable and a resume never waits for one.
+        self._left_turns.resume_once(
+            owner,
+            list_left,
+            resume,
+            sessions,
+            lender=SignsInItself(),
+            claim=claim,
+            ready=self._first_listing_answered,
+        )
 
     async def _dispatch_left_turns(
         self, method: str, raw_params: dict[str, Any]
     ) -> DispatchResult:
         owner = self._owner_key()
-        # This server resumes no left turns (it is not multiplexed).
         unserved: LeftTurnsStatus = "no_account" if owner is None else "not_resuming"
         if method == "session/leftTurns/read":
             validate_wire(LeftTurnsReadParams, raw_params)

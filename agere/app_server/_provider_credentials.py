@@ -141,6 +141,12 @@ class ProviderCredentialService:
 
         async with self._lock:
             withheld = self._rejected.get(provider.name) == snapshot.revision
+        # HTTP header values are ASCII, so no request can carry a credential
+        # that is not: it reads as refused, without spending a turn on a call
+        # the provider is sure to reject.
+        sendable = _sendable(snapshot)
+        if not sendable:
+            withheld = True
         if not withheld:
             return snapshot
         # The provider refused exactly this material and nothing has changed
@@ -156,8 +162,15 @@ class ProviderCredentialService:
         return ProviderAuthRequired(
             reason="rejected",
             provider=provider.name,
-            message=self._rejected_message(
-                provider, snapshot.revision, api_key_source=snapshot.api_key_source
+            message=(
+                self._rejected_message(
+                    provider, snapshot.revision, api_key_source=snapshot.api_key_source
+                )
+                if sendable
+                else (
+                    f"The {provider.name} credential was rejected. "
+                    "Update the API key and retry."
+                )
             ),
         )
 
@@ -309,6 +322,15 @@ def _resolve_snapshot(
     return _snapshot(
         provider, token, _headers(provider, token), api_key_source=origin.describe()
     )
+
+
+def _sendable(snapshot: ProviderCredentialSnapshot) -> bool:
+    """Whether the credential can ride in a request: HTTP headers are ASCII.
+
+    AWS keys are left out: the Bedrock adapter decodes them itself, and a
+    snapshot that carries none has no header to check.
+    """
+    return all(value.isascii() for value in snapshot.headers.values())
 
 
 def _headers(provider: ProviderConfig, token: str) -> Mapping[str, str]:

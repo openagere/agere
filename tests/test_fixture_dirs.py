@@ -10,13 +10,15 @@ import pytest
 def test_keeps_fixture_files_in_a_fresh_directory_per_test(
     tmp_working_directory: Path,
     config_dir: Path,
+    _fixture_dirs: Path,
     tmp_path_factory: pytest.TempPathFactory,
     contents: str,
 ) -> None:
     base = tmp_path_factory.getbasetemp()
-    fixture_dir = tmp_working_directory.parent
+    fixture_dir = _fixture_dirs
     assert fixture_dir.parent == base
     assert config_dir.is_relative_to(fixture_dir)
+    assert tmp_working_directory.is_relative_to(fixture_dir)
     assert fixture_dir.name.startswith("t-")
     assert not (base / "tcurrent").exists(follow_symlinks=False)
 

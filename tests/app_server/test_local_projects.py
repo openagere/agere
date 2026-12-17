@@ -99,10 +99,6 @@ def _entry(project_id: str, root: Path, **extra: Any) -> dict[str, Any]:
     }
 
 
-def _links_file(config_dir: Path) -> Path:
-    return config_dir / "projects.toml"
-
-
 def _backed(cloud_id: str) -> LocalProjectCloudView:
     return LocalProjectCloudView(project_id=cloud_id, state="backed")
 
@@ -121,15 +117,11 @@ def test_project_methods_are_advertised() -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_without_a_store_file_is_empty_and_only_marks_the_import_done(
+async def test_list_without_a_store_file_is_empty_and_writes_nothing(
     config_dir: Path,
 ) -> None:
     assert await _list() == []
-    assert _read_store(config_dir) == {
-        "version": 1,
-        "projects": [],
-        "links_imported": True,
-    }
+    assert not _store_file(config_dir).exists()
 
 
 @pytest.mark.asyncio
@@ -160,7 +152,6 @@ async def test_create_writes_the_project_and_lists_it(
                 "updated_at": created.updated_at,
             }
         ],
-        "links_imported": True,
     }
 
 
@@ -229,7 +220,10 @@ async def test_listing_projects_again_starts_no_git_and_sees_a_first_commit(
         ("empty", False),
         ("repo", True),
     ]
-    assert started == []
+    if hasattr(os, "geteuid"):
+        # Without user IDs (Windows) owned_by_this_user() is never true, so git
+        # answers for every folder; the no-git path is POSIX only.
+        assert started == []
 
     repo = Repo(empty)
     repo.index.commit("initial", author=tester, committer=tester)
@@ -720,10 +714,11 @@ def test_a_store_backing_a_cloud_project_twice_is_merged_into_its_first_project(
         ("lp_first", (root / "a", root / "b")),
         ("lp_local", (root / "c",)),
     ]
-    # Saved by the one-time import.
+    # Listing merges in memory only; the file keeps its entries until a write.
     assert [entry["id"] for entry in _read_store(config_dir)["projects"]] == [
         "lp_first",
         "lp_local",
+        "lp_second",
     ]
 
 
@@ -786,7 +781,6 @@ def test_set_cloud_never_backs_a_cloud_project_twice(
                 _entry("lp_1", tmp_path / "a", cloud=backed),
                 _entry("lp_2", tmp_path / "b"),
             ],
-            "links_imported": True,
         },
     )
     before = _store_file(config_dir).read_bytes()
@@ -885,12 +879,7 @@ def test_set_cloud_never_takes_a_backed_project_from_its_cloud_project(
 ) -> None:
     backed = {"project_id": "cloud-1", "state": "backed", "owner": _STORED_OWNER}
     _write_store(
-        config_dir,
-        {
-            "version": 1,
-            "projects": [_entry("lp_1", tmp_path, cloud=backed)],
-            "links_imported": True,
-        },
+        config_dir, {"version": 1, "projects": [_entry("lp_1", tmp_path, cloud=backed)]}
     )
     before = _store_file(config_dir).read_bytes()
     store = LocalProjectStore(_store_file(config_dir))
@@ -1028,12 +1017,7 @@ async def test_link_keeps_a_folder_already_backed_by_the_cloud_project(
     root = tmp_path.resolve()
     cloud = {"project_id": "cloud-1", "state": "backed"}
     _write_store(
-        config_dir,
-        {
-            "version": 1,
-            "links_imported": True,
-            "projects": [_entry("lp_1", root, cloud=cloud)],
-        },
+        config_dir, {"version": 1, "projects": [_entry("lp_1", root, cloud=cloud)]}
     )
     before = _store_file(config_dir).read_bytes()
 
@@ -1054,12 +1038,7 @@ async def test_link_refuses_a_folder_another_cloud_project_backs(
     root = tmp_path.resolve()
     cloud = {"project_id": "cloud-other", "state": "backed"}
     _write_store(
-        config_dir,
-        {
-            "version": 1,
-            "links_imported": True,
-            "projects": [_entry("lp_1", root, cloud=cloud)],
-        },
+        config_dir, {"version": 1, "projects": [_entry("lp_1", root, cloud=cloud)]}
     )
     before = _store_file(config_dir).read_bytes()
 
@@ -1148,11 +1127,7 @@ async def test_retiring_a_cloud_project_nothing_backs_writes_nothing(
     retired = {"project_id": "cloud-gone", "state": "retired"}
     _write_store(
         config_dir,
-        {
-            "version": 1,
-            "links_imported": True,
-            "projects": [_entry("lp_1", tmp_path, cloud=retired)],
-        },
+        {"version": 1, "projects": [_entry("lp_1", tmp_path, cloud=retired)]},
     )
     before = _store_file(config_dir).read_bytes()
 

@@ -31,9 +31,11 @@ def test_a_leading_name_is_a_command_and_a_later_one_a_mention() -> None:
         skills,
     )
 
+    # The registry skill's id is not reported with the call: ``skill_identity``
+    # names only its source.
     assert [call.properties() for call in calls] == [
         {"trigger": "command", "skill_source": "local"},
-        {"trigger": "mention", "skill_source": "registry", "skill_id": "id-deploy"},
+        {"trigger": "mention", "skill_source": "registry"},
     ]
 
 

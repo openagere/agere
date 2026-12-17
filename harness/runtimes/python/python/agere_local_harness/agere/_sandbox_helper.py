@@ -2450,6 +2450,7 @@ async def collect_bash(
     command: str,
     timeout_seconds: int,
     output_encoding: str = "utf-8",
+    close_tree: Callable[[], None] | None = None,
     timeout_advice: str = "",
 ) -> dict[str, Any]:
     """Wait for a spawned command and return its decoded output.
@@ -2484,10 +2485,13 @@ async def collect_bash(
             exited.result()
         if not (exited.done() and readers.done()):
             timed_out = True
-            # Windows stops a process tree from its root: once the shell
-            # exited, what it left with ``&`` runs on.
-            left_running = sys.platform == "win32" and process.returncode is not None
-            await kill(process)
+            # Only a Windows shell without a Job needs a live root for taskkill.
+            left_running = (
+                sys.platform == "win32"
+                and close_tree is None
+                and process.returncode is not None
+            )
+            await kill(process, close_tree)
         # Output written just before the exit may still be in the pipes, and a
         # process that left the group may hold them open: wait only briefly.
         await asyncio.wait({readers}, timeout=_OUTPUT_DRAIN_SECONDS)
@@ -2513,7 +2517,7 @@ async def collect_bash(
             "timed_out": timed_out,
         }
     finally:
-        await kill(process)
+        await kill(process, close_tree)
         for task in (exited, readers):
             if not task.done():
                 task.cancel()
@@ -2620,7 +2624,9 @@ def decode_output(raw: bytes, encoding: str) -> str:
     return raw.decode(encoding, errors="replace")
 
 
-async def kill(process: ShellProcess) -> None:
+async def kill(
+    process: ShellProcess, close_tree: Callable[[], None] | None = None
+) -> None:
     """Kill the process and its group, tolerating one that already exited.
 
     The process must lead its own group (``start_new_session``). On POSIX the
@@ -2632,12 +2638,15 @@ async def kill(process: ShellProcess) -> None:
     be killed: a second signal after a delivered SIGKILL can still win on
     macOS for a multi-threaded process, which then reports -15 instead of -9.
     """
-    if process.returncode is not None:
+    if close_tree is not None:
+        # Closing the last Job handle also stops descendants of an exited shell.
+        close_tree()
+    elif process.returncode is not None:
         if sys.platform != "win32":
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(process.pid, signal.SIGKILL)
         return
-    if sys.platform == "win32":
+    elif sys.platform == "win32":
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             killer = await asyncio.create_subprocess_exec(
                 "taskkill",

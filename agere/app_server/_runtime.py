@@ -971,8 +971,12 @@ def _reopen_and_retry(
     # its directory is writable again.
     if not isinstance(exc, PermissionError):
         raise exc
-    parent = Path(path).parent
+    target = Path(path)
+    parent = target.parent
     parent.chmod(parent.stat().st_mode | stat.S_IRWXU)
+    # Windows refuses to remove a read-only file or folder whatever its parent allows.
+    if not target.is_symlink():
+        target.chmod(target.stat().st_mode | stat.S_IWRITE)
     func(path)
 
 
@@ -1680,6 +1684,7 @@ class HarnessProcess:
         from agere.app_server._subagent_runs import SubagentSteps
         from agere.app_server._unified_harness_backend_adapter import (
             CompletionBudgetSlot,
+            RequestSentQueue,
             UnifiedConfigCandidate,
             UnifiedRuntimeDerivation,
             UnifiedSessionContext,
@@ -2095,6 +2100,9 @@ class HarnessProcess:
         # The root and its subagents share the sink: it counts each subagent's
         # agent model calls for ``session/subagents/read``.
         subagent_steps = SubagentSteps()
+        # The same reports feed the stats the session publishes: the adapter
+        # drains this queue to count the session's own agent model calls.
+        request_sent = RequestSentQueue()
         # Shared the same way: the sizes of each session's newest model input,
         # which ``session/context/read`` splits the measured usage by.
         model_requests = ModelRequestLog()
@@ -2729,7 +2737,7 @@ class HarnessProcess:
                     permission_resolver=derived_permissions.resolve,
                     tool_policy=tool_policy,
                     skills=skills.model_payloads,
-                    request_sent_sink=subagent_steps.counting(lambda _payload: None),
+                    request_sent_sink=subagent_steps.counting(request_sent.record),
                     model_request_sink=model_requests.record,
                     sandbox=sandbox,
                     helper_crashes=helper_crashes,
@@ -2845,6 +2853,7 @@ class HarnessProcess:
             utility_credentials=self.utility_credentials,
             session_utility_credentials=session_utility_credentials,
             preflight=preflight,
+            request_sent=request_sent,
             subagent_steps=subagent_steps,
             model_requests=model_requests,
             saved_catalogue=saved_catalogue,

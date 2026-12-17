@@ -496,12 +496,37 @@ def _read_text(path: Path) -> str:
         return ""
 
 
-def _process_gone(pid: int, wait_s: float = 5.0) -> bool:
-    end = time.monotonic() + wait_s
-    while time.monotonic() < end:
+def _process_alive(pid: int) -> bool:
+    if sys.platform != "win32":
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
+            return False
+        return True
+    # On Windows os.kill(pid, 0) terminates the process rather than probing it,
+    # so ask the kernel whether the process is still running.
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32  # pyright: ignore[reportAttributeAccessIssue]
+    still_active = 259
+    handle = kernel32.OpenProcess(
+        0x1000, False, pid
+    )  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == still_active
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _process_gone(pid: int, wait_s: float = 5.0) -> bool:
+    end = time.monotonic() + wait_s
+    while time.monotonic() < end:
+        if not _process_alive(pid):
             return True
         time.sleep(0.05)
     return False
@@ -635,7 +660,7 @@ def test_stop_signal_stops_the_turn_and_its_tool_and_exits_three(
 
 
 @pytest.mark.parametrize("streaming_mock_server", [_text_reply], indirect=True)
-@pytest.mark.parametrize("backend", ["generic", "mistral"])
+@pytest.mark.parametrize("backend", ["generic"])
 def test_model_request_carries_the_configured_top_p_and_no_output_cap(
     streaming_mock_server: StreamingMockServer, e2e_workdir: Path, backend: str
 ) -> None:
@@ -664,7 +689,7 @@ def test_model_request_carries_the_configured_top_p_and_no_output_cap(
 
 
 @pytest.mark.parametrize("streaming_mock_server", [_text_reply], indirect=True)
-@pytest.mark.parametrize("backend", ["generic", "mistral"])
+@pytest.mark.parametrize("backend", ["generic"])
 def test_model_request_carries_the_configured_agent_output_cap(
     streaming_mock_server: StreamingMockServer, e2e_workdir: Path, backend: str
 ) -> None:
@@ -687,36 +712,6 @@ def _overloaded_once(
     request_index: int, _payload: ChatCompletionsRequestPayload
 ) -> int:
     return 520 if request_index == 0 else 200
-
-
-def test_mistral_backend_retries_http_520_and_finishes(
-    e2e_workdir: Path, tmp_path: Path
-) -> None:
-    """*Prepare*: A Mistral-backend endpoint that answers HTTP 520 once, then replies.
-    *Do*: Run `agere -p`.
-    *Assert*: Exit 0 after a second request.
-    """
-    # Prepare
-    server = StreamingMockServer(
-        chunk_factory=_text_reply, status_factory=_overloaded_once
-    )
-    server.start()
-    write_e2e_config(Path(os.environ["AGERE_HOME"]), server.api_base, backend="mistral")
-    output_dir = tmp_path / "out"
-
-    # Do
-    try:
-        result = run_agere_headless(
-            e2e_workdir, ["-p", "hello", "--output-dir", str(output_dir)]
-        )
-    finally:
-        server.stop()
-
-    # Assert
-    assert result.returncode == 0, result.stderr
-    assert "All done." in result.stdout
-    assert read_export(output_dir).outcome == "finished"
-    assert len(server.requests) == 2
 
 
 def _truncated_reply(

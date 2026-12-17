@@ -40,6 +40,9 @@ def test_extra_roots_are_listed_unchanged_off_windows(
 ) -> None:
     monkeypatch.setattr(system_prompt, "is_windows", lambda: False)
 
-    context = _with_extra_roots("context", [Path("/work/lib")])
+    root = Path("/work/lib")
 
-    assert context.endswith("\n - /work/lib")
+    context = _with_extra_roots("context", [root])
+
+    # str(Path) keeps the platform's spelling: `\work\lib` on Windows.
+    assert context.endswith(f"\n - {root}")

@@ -5,7 +5,16 @@ import re
 import shlex
 import stat
 import subprocess
+import sys
 from textwrap import dedent
+
+import pytest
+
+# The installer is a POSIX shell script: its tests run it under ``bash``, which
+# Windows has no reason to provide.
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="runs the POSIX install.sh script"
+)
 
 INSTALL_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "install.sh"
 

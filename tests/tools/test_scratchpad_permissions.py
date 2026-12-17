@@ -69,10 +69,11 @@ class TestFileToolScratchpadPermissions:
         assert isinstance(result, PermissionContext)
         assert result.permission is ToolPermission.ALWAYS
 
-    def test_non_scratchpad_outside_dir_still_asks(self):
+    def test_non_scratchpad_outside_dir_still_asks(self, tmp_path):
         tool = WriteFile(config_getter=lambda: WriteFileConfig(), state=BaseToolState())
+        outside = tmp_path / "not-scratchpad" / "file.txt"
         result = tool.resolve_permission(
-            WriteFileArgs(file_path="/tmp/not-scratchpad/file.txt", content="x")
+            WriteFileArgs(file_path=str(outside), content="x")
         )
         assert isinstance(result, PermissionContext)
         assert result.permission is ToolPermission.ASK

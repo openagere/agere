@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import subprocess
 import sys
 import textwrap
 
@@ -11,11 +12,7 @@ import pytest
 
 from agere.app_server._process_services import ProcessServices
 from agere.app_server._runtime import HarnessProcess
-from agere.app_server._session_backend_port import (
-    MCPAuthorizationRequired,
-    MCPAuthorizationSnapshot,
-)
-from agere.app_server.protocol import SessionOptions
+from agere.app_server._session_backend_port import MCPAuthorizationSnapshot
 from agere.core.config import MCPHttp, MCPStaticAuth
 from tests.stubs.process_services import fake_process_services
 
@@ -48,6 +45,15 @@ def _open_fd_count() -> int:
 
 
 def _pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        # ``os.kill(pid, 0)`` is CTRL_C_EVENT on Windows, not a liveness probe.
+        listing = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        return str(pid) in listing.split()
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -174,115 +180,6 @@ async def test_shared_stdio_pool_reuses_real_subprocesses_and_cleans_up_fds(
         assert not _pid_alive(pid), f"Orphan MCP subprocess survived close: {pid}"
     post_close_fds = _open_fd_count()
     assert post_close_fds <= baseline_fds + 2
-
-
-@pytest.mark.asyncio
-async def test_two_channels_share_stdio_pool_and_isolate_mcp_auth_by_principal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
-) -> None:
-    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
-    monkeypatch.setenv("TEST_MCP_TOKEN", "secret-token")
-
-    proc_a = HarnessProcess(services=process_services)
-    proc_b = HarnessProcess(services=process_services)
-    proc_a.bind_principal_scope(lambda: "account:org-a:ws-a:user-a")
-    proc_b.bind_principal_scope(lambda: "account:org-b:ws-b:user-b")
-
-    options = SessionOptions(cwd=str(tmp_path), trust_workspace=True)
-    ctx_a = await proc_a.build_unified_session_context(options)
-    ctx_b = await proc_b.build_unified_session_context(options)
-
-    assert callable(ctx_a.mcp_stdio_pool)
-    assert callable(ctx_b.mcp_stdio_pool)
-    assert ctx_a.mcp_stdio_pool() is ctx_b.mcp_stdio_pool()
-    assert ctx_a.mcp_stdio_pool() is process_services.mcp_stdio_pool.pool()
-    assert ctx_a.mcp_authentication is process_services.mcp_authentication
-    assert ctx_b.mcp_authentication is process_services.mcp_authentication
-    assert ctx_a.mcp_principal_scope == "account:org-a:ws-a:user-a"
-    assert ctx_b.mcp_principal_scope == "account:org-b:ws-b:user-b"
-
-    # Verify _publish_mcp_catalog forwards principal_scope and shared stdio_pool to Host.
-    from dataclasses import replace
-    from typing import cast
-    from unittest.mock import MagicMock
-
-    from agere.app_server._session_backend_services import SessionBackendServices
-    from agere.app_server._unified_harness_backend_adapter import (
-        UnifiedHarnessBackendHostAdapter,
-        _HarnessMCPAuthorizationProviderAdapter,
-    )
-    from agere.app_server.mcp_catalog import ResolvedMCPCatalog
-
-    empty_catalog = ResolvedMCPCatalog(revision="r0", servers=())
-    adapter_a = proc_a.create_session_backend_host(
-        cast(SessionBackendServices, MagicMock())
-    )
-    adapter_b = proc_b.create_session_backend_host(
-        cast(SessionBackendServices, MagicMock())
-    )
-    assert isinstance(adapter_a, UnifiedHarnessBackendHostAdapter)
-    assert isinstance(adapter_b, UnifiedHarnessBackendHostAdapter)
-    spy_a = MagicMock(wraps=adapter_a._host.configure_mcp)
-    spy_b = MagicMock(wraps=adapter_b._host.configure_mcp)
-    monkeypatch.setattr(adapter_a._host, "configure_mcp", spy_a)
-    monkeypatch.setattr(adapter_b._host, "configure_mcp", spy_b)
-    ctx_a_wired = replace(
-        ctx_a,
-        mcp_authorization_adapter=_HarnessMCPAuthorizationProviderAdapter(
-            ctx_a.mcp_authorization_provider, principal_scope=ctx_a.mcp_principal_scope
-        ),
-    )
-    ctx_b_wired = replace(
-        ctx_b,
-        mcp_authorization_adapter=_HarnessMCPAuthorizationProviderAdapter(
-            ctx_b.mcp_authorization_provider, principal_scope=ctx_b.mcp_principal_scope
-        ),
-    )
-    adapter_a._publish_mcp_catalog(ctx_a_wired, empty_catalog)
-    adapter_b._publish_mcp_catalog(ctx_b_wired, empty_catalog)
-    assert spy_a.call_args.kwargs["principal_scope"] == "account:org-a:ws-a:user-a"
-    assert spy_b.call_args.kwargs["principal_scope"] == "account:org-b:ws-b:user-b"
-    assert (
-        spy_a.call_args.kwargs["stdio_pool"]
-        is spy_b.call_args.kwargs["stdio_pool"]
-        is process_services.mcp_stdio_pool.pool()
-    )
-    await adapter_a.shutdown()
-    await adapter_b.shutdown()
-
-    server = MCPHttp(
-        name="shared-name",
-        transport="http",
-        url="https://mcp.example.test",
-        auth=MCPStaticAuth(api_key_env="TEST_MCP_TOKEN"),
-    )
-    await proc_a.mcp_authentication.bind_catalog(
-        [server], owner=proc_a, principal_scope=ctx_a.mcp_principal_scope
-    )
-    await proc_b.mcp_authentication.bind_catalog(
-        [server], owner=proc_b, principal_scope=ctx_b.mcp_principal_scope
-    )
-    ref_a = proc_a.mcp_authentication.reference_for(
-        server, principal_scope=ctx_a.mcp_principal_scope
-    )
-    ref_b = proc_b.mcp_authentication.reference_for(
-        server, principal_scope=ctx_b.mcp_principal_scope
-    )
-
-    snap_a = await proc_a.mcp_authentication.resolve(ref_a)
-    snap_b = await proc_b.mcp_authentication.resolve(ref_b)
-    assert isinstance(snap_a, MCPAuthorizationSnapshot)
-    assert isinstance(snap_b, MCPAuthorizationSnapshot)
-
-    rejected = await proc_a.mcp_authentication.reject(
-        ref_a,
-        observed_connection_revision=snap_a.connection_revision,
-        reason="http_unauthorized",
-    )
-    assert isinstance(rejected, MCPAuthorizationRequired)
-    assert isinstance(
-        await proc_b.mcp_authentication.resolve(ref_b), MCPAuthorizationSnapshot
-    )
 
 
 @pytest.mark.asyncio

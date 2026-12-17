@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import stat
+from typing import Any
 
 from git import Repo
 import pytest
@@ -15,6 +17,38 @@ from agere.core.git.worktree import (
     repository as worktree_repository,
 )
 from agere.core.trusted_folders import TrustedFoldersManager
+
+
+def _link(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
+    """A symlink at ``link`` to ``target``, skipping a host that may not make one."""
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as err:
+        pytest.skip(f"this host cannot create symlinks: {err}")
+
+
+def _write_git_file(path: Path, text: str | bytes) -> None:
+    """Write a worktree's ``.git`` pointer.
+
+    Git marks that file hidden on Windows, and the C runtime refuses to open a
+    hidden file for writing: a fresh file replaced over it works instead.
+    """
+    temporary = path.with_name(f"{path.name}.new")
+    if isinstance(text, bytes):
+        temporary.write_bytes(text)
+    else:
+        temporary.write_text(text, encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _rmtree(path: Path) -> None:
+    """Remove a git tree, clearing the read-only bit git leaves on Windows."""
+    shutil.rmtree(path, onexc=_make_writable)
+
+
+def _make_writable(function: Any, name: str, _error: BaseException) -> None:
+    os.chmod(name, stat.S_IWRITE)
+    function(name)
 
 
 def _init_repo(root: Path) -> Repo:
@@ -49,7 +83,7 @@ def _break(root: Path, mode: str) -> None:
         admin = Path(text.removeprefix("gitdir:").strip())
         shutil.rmtree(admin)
     elif mode == "corrupt_git_file":
-        git_file.write_text("not a gitdir pointer\n", encoding="utf-8")
+        _write_git_file(git_file, "not a gitdir pointer\n")
     elif mode == "missing_head":
         text = git_file.read_text(encoding="utf-8").strip()
         admin = Path(text.removeprefix("gitdir:").strip())
@@ -185,7 +219,7 @@ def test_remove_broken_succeeds_when_repo_root_was_deleted(tmp_path: Path) -> No
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     managed = _managed_worktree(repo_root, "gone-repo")
-    shutil.rmtree(repo_root)
+    _rmtree(repo_root)
     trust_store = TrustedFoldersManager.from_decisions({
         "trusted": [str(repo_root)],
         "untrusted": [],
@@ -234,7 +268,7 @@ def test_remove_broken_refuses_symlink_directory(tmp_path: Path) -> None:
     outside.mkdir()
     (outside / "precious.txt").write_text("do not delete\n")
     shutil.rmtree(managed.root)
-    managed.root.symlink_to(outside, target_is_directory=True)
+    _link(managed.root, outside, target_is_directory=True)
 
     release = managed.remove_broken()
 
@@ -290,7 +324,7 @@ def test_remove_broken_refuses_junction_and_sibling_redirect(
     (sibling.root / "precious.txt").write_text("keep\n")
     managed = _managed_worktree(repo_root, "redirected")
     shutil.rmtree(managed.root)
-    managed.root.symlink_to(sibling.root, target_is_directory=True)
+    _link(managed.root, sibling.root, target_is_directory=True)
 
     assert managed.remove_broken().outcome is WorktreeReleaseOutcome.KEPT_UNMANAGED
     assert (sibling.root / "precious.txt").read_text() == "keep\n"
@@ -375,7 +409,7 @@ def test_remove_broken_never_follows_symlink_admin_entry(tmp_path: Path) -> None
     (outside / "gitdir").write_text(f"{managed.root / '.git'}\n", encoding="utf-8")
     (outside / "precious.txt").write_text("keep\n", encoding="utf-8")
     shutil.rmtree(managed_admin)
-    managed_admin.symlink_to(outside, target_is_directory=True)
+    _link(managed_admin, outside, target_is_directory=True)
     _break(managed.root, "missing_git")
     trust_store = TrustedFoldersManager.from_decisions({
         "trusted": [str(repo_root)],
@@ -448,7 +482,7 @@ def test_mark_broken_and_marked_broken_survive_nul_byte_git_file(
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     managed = _managed_worktree(repo_root, "nul-gitdir")
-    (managed.root / ".git").write_bytes(b"gitdir: foo\x00bar\n")
+    _write_git_file(managed.root / ".git", b"gitdir: foo\x00bar\n")
 
     managed.mark_broken(BrokenCheckoutError("corrupt gitdir"))
 
@@ -518,7 +552,7 @@ def test_remove_broken_does_not_delete_sibling_admin_when_dot_git_is_symlink(
     managed_admin = repo_root / ".git" / "worktrees" / managed.claim.name
     shutil.rmtree(sibling)
     (managed.root / ".git").unlink()
-    (managed.root / ".git").symlink_to(sibling / ".git")
+    _link(managed.root / ".git", sibling / ".git")
     trust_store = TrustedFoldersManager.from_decisions({
         "trusted": [str(repo_root)],
         "untrusted": [],
@@ -540,7 +574,7 @@ def test_remove_broken_cleans_own_admin_when_dot_git_is_symlink_loop(
     managed_admin = repo_root / ".git" / "worktrees" / managed.claim.name
     assert managed_admin.is_dir()
     (managed.root / ".git").unlink()
-    (managed.root / ".git").symlink_to(managed.root / ".git")
+    _link(managed.root / ".git", managed.root / ".git")
     trust_store = TrustedFoldersManager.from_decisions({
         "trusted": [str(repo_root)],
         "untrusted": [],

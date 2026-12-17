@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from agere.app_server._model import ProtocolModel, validate_wire
 from agere.app_server.protocol import (
     SetupStatusResponse,
@@ -24,6 +26,10 @@ _FIXTURE = (
     .resolve()
     .parents[2]
     .joinpath("agere", "cli-rust", "tests", "onboarding_common", "setup_wire.json")
+)
+
+pytestmark = pytest.mark.skipif(
+    not _FIXTURE.exists(), reason="the Rust CLI's wire fixture is not in this checkout"
 )
 
 

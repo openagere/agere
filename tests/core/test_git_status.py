@@ -126,7 +126,9 @@ def test_refuses_a_bare_repository_without_stranding_the_open(
     )
 
     assert _status(bare) is None
-    assert closed == [True]
+    # Closed at least once: `_status` closes explicitly and GitPython closes
+    # again on garbage collection, so the exact count is not fixed.
+    assert closed
 
 
 @pytest.mark.parametrize(
@@ -193,7 +195,10 @@ def test_reads_commits_from_disk_without_starting_git(
 def test_reports_commits_without_reading_the_head_commit(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     head = repo.head.commit.hexsha
-    (tmp_path / ".git" / "objects" / head[:2] / head[2:]).unlink()
+    loose = tmp_path / ".git" / "objects" / head[:2] / head[2:]
+    # Git writes loose objects read-only, which Windows will not unlink.
+    loose.chmod(0o644)
+    loose.unlink()
 
     with GitRepo.open(tmp_path) as checkout:
         assert checkout.has_commits()

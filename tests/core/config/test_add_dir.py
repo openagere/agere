@@ -13,6 +13,7 @@ from agere.core.config.harness_files import (
 from agere.core.paths import AGENTS_MD_FILENAME
 from agere.core.tools.utils import is_path_within_workdir
 from agere.core.trusted_folders import trusted_folders_manager
+from tests.stubs.symlinks import symlink_or_skip
 
 
 class TestHarnessFilesManagerAdditionalDirs:
@@ -37,7 +38,7 @@ class TestHarnessFilesManagerAdditionalDirs:
         target = tmp_path / "target"
         target.mkdir()
         link = tmp_path / "link"
-        link.symlink_to(target, target_is_directory=True)
+        symlink_or_skip(link, target, target_is_directory=True)
 
         reset_harness_files_manager()
         init_harness_files_manager("user", "project", additional_dirs=[target])
@@ -176,7 +177,7 @@ class TestAdditionalDirsAgentsMd:
         sub = extra / "sub"
         sub.mkdir(parents=True)
         link = tmp_path / "extra_link"
-        link.symlink_to(extra, target_is_directory=True)
+        symlink_or_skip(link, extra, target_is_directory=True)
         agents_md = sub / AGENTS_MD_FILENAME
         agents_md.write_text("Sub instructions", encoding="utf-8")
 
@@ -210,7 +211,7 @@ class TestFilePermissionsAdditionalDirs:
         extra = tmp_path / "extra"
         extra.mkdir()
         link = tmp_path / "extra_link"
-        link.symlink_to(extra, target_is_directory=True)
+        symlink_or_skip(link, extra, target_is_directory=True)
         file_in_extra = extra / "some_file.py"
 
         reset_harness_files_manager()

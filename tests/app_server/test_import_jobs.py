@@ -948,7 +948,9 @@ async def test_agere_project_service_reuses_the_backed_project_holding_the_root(
     backed = store.link_cloud(
         root_path=root, cloud_project_id="cloud-one", name="One", owner=None
     )
-    project_links = RecordingProjectLinks(canonical_roots={"/workspace/one": str(root)})
+    # The service asks by the OS's spelling of the path (``\workspace\one`` on Windows).
+    workspace_one = str(Path("/workspace/one"))
+    project_links = RecordingProjectLinks(canonical_roots={workspace_one: str(root)})
     service = AgereProjectService(project_links, local_projects=_local_projects(store))
     projects = [ImportProject(name="One", cwd=Path("/workspace/one"))]
 
@@ -956,7 +958,7 @@ async def test_agere_project_service_reuses_the_backed_project_holding_the_root(
     resolved = await service.ensure_projects(projects)
 
     # Assert
-    assert project_links.calls == ["/workspace/one"]
+    assert project_links.calls == [workspace_one]
     assert resolved == [
         ImportProject(
             name="One",
@@ -975,7 +977,8 @@ async def test_agere_project_service_leaves_a_failed_folder_unlinked() -> None:
     """
     # Prepare
     store = LocalProjectStore()
-    project_links = RecordingProjectLinks(failing_roots={"/workspace/two"})
+    workspace_two = str(Path("/workspace/two"))
+    project_links = RecordingProjectLinks(failing_roots={workspace_two})
     service = AgereProjectService(project_links, local_projects=_local_projects(store))
     projects = [ImportProject(name="Two", cwd=Path("/workspace/two"))]
 
@@ -983,7 +986,7 @@ async def test_agere_project_service_leaves_a_failed_folder_unlinked() -> None:
     resolved = await service.ensure_projects(projects)
 
     # Assert
-    assert project_links.calls == ["/workspace/two"]
+    assert project_links.calls == [workspace_two]
     assert resolved == projects
     assert store.list_projects() == []
 

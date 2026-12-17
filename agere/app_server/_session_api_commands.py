@@ -810,10 +810,10 @@ def _is_model_switch(
     Smart Approve policy, whose counters and classifier route live in the
     Session context. So are the tool groups: a resident Core takes them from
     the Session's own MCP and connector snapshots, and ``apply_config`` never
-    pushes them to it, on either path. The classifier model and pricing stay
-    fixed: they configure a utility completion, not the active model being
-    switched. Only a resident Session gets here (``ephemeral`` is checked
-    first).
+    pushes them to it, on either path. The classifier model and pricing move
+    with the active model only while no utility model pins them: they configure
+    a utility completion, not the active model being switched. Only a resident
+    Session gets here (``ephemeral`` is checked first).
 
     ``config/write`` carries no price, so the Runtime keeps the previous
     model's. A switch that changes the price under a price budget therefore
@@ -830,6 +830,13 @@ def _is_model_switch(
     ):
         return False
     follows = local.compaction_model == local.active_model
+    # Smart Approve's classifier runs on the active model unless a utility
+    # model pins it, so a switch that leaves it unpinned moves it too. Both
+    # configurations must have it unpinned: one that pins it keeps its own.
+    classifier_follows = (
+        local.classifier_model == local.active_model.model
+        and config.local.classifier_model == config.local.active_model.model
+    )
     moved = replace(
         local,
         active_model=config.local.active_model,
@@ -837,6 +844,16 @@ def _is_model_switch(
         active_model_alias=config.local.active_model_alias,
         compaction_model=(
             config.local.active_model if follows else local.compaction_model
+        ),
+        classifier_model=(
+            config.local.active_model.model
+            if classifier_follows
+            else local.classifier_model
+        ),
+        classifier_pricing=(
+            config.local.active_model.pricing
+            if classifier_follows
+            else local.classifier_pricing
         ),
         affinity_id=config.local.affinity_id,
         completion_metadata=config.local.completion_metadata,

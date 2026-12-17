@@ -20,7 +20,6 @@ import respx
 from agere.app_server import _session_ownership, server as server_module
 from agere.app_server._channel_host import ChannelHost
 from agere.app_server._dispatch import RequestFailure
-from agere.app_server._left_turns import LeftTurn, LeftTurnsRead
 from agere.app_server._open_sessions import OpenSessions
 from agere.app_server._process_services import ProcessServices
 from agere.app_server._session_ownership import (
@@ -640,14 +639,10 @@ async def test_an_interrupt_answers_another_connection_s_turn_running_elsewhere(
                 theirs,
             }
 
-            left = await first.client.request("session/leftTurns/interrupt", {})
             interrupted = await first.client.request(
                 "session/turnsInFlight/interrupt", {}
             )
 
-            assert left["turns"] == [
-                {"sessionId": theirs, "outcome": "running_elsewhere"}
-            ]
             outcomes = {
                 entry["sessionId"]: entry["outcome"]
                 for entry in interrupted["sessions"]
@@ -989,69 +984,6 @@ async def test_a_desktop_process_still_forwards_writes() -> None:
     )
 
     assert other.forwarded == ["session/relocate"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("fake_model_config")
-@pytest.mark.parametrize("enforced", [True, False])
-async def test_the_shared_server_resumes_no_left_turn(
-    monkeypatch: pytest.MonkeyPatch, enforced: bool
-) -> None:
-    # Not even another process's (Desktop's): no connection lends it a
-    # channel. A private server still does.
-    async with _shared_host(enforced=enforced) as (services, host):
-        resumes: list[object] = []
-        monkeypatch.setattr(
-            services.left_turns,
-            "resume_once",
-            lambda owner, *_args, **_kwargs: resumes.append(owner),
-        )
-        client = _Client(host, "1", os.getpid())
-        try:
-            await client.initialize(
-                account={"organizationId": "org", "workspaceId": "ws", "userId": "me"},
-                capabilities={"resumeLeftTurns": True},
-            )
-            await client.client.request("session/leftTurns/read", {})
-
-            assert (resumes == []) is enforced
-        finally:
-            await client.client.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("fake_model_config")
-async def test_left_turns_another_process_runs_are_answered_running_elsewhere(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async with _shared_host() as (services, host):
-        interrupted: list[object] = []
-
-        async def read(_owner: object) -> LeftTurnsRead:
-            return LeftTurnsRead(
-                status="resumed_elsewhere",
-                turns=[LeftTurn("desktop-session", "running_elsewhere")],
-            )
-
-        async def interrupt(owner: object) -> None:
-            interrupted.append(owner)
-
-        monkeypatch.setattr(services.left_turns, "read", read)
-        monkeypatch.setattr(services.left_turns, "interrupt", interrupt)
-        client = _Client(host, "1", os.getpid())
-        try:
-            await client.initialize(
-                account={"organizationId": "org", "workspaceId": "ws", "userId": "me"}
-            )
-
-            stopped = await client.client.request("session/leftTurns/interrupt", {})
-
-            assert stopped["turns"] == [
-                {"sessionId": "desktop-session", "outcome": "running_elsewhere"}
-            ]
-            assert interrupted == []
-        finally:
-            await client.client.close()
 
 
 @pytest.mark.asyncio

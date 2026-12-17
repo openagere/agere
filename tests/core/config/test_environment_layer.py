@@ -13,6 +13,7 @@ import pytest
 from agere.core.config import build_default_orchestrator
 from agere.core.config.agere_schema import AgereConfigSchema
 from agere.core.config.layers.environment import EnvironmentLayer
+from tests.stubs.symlinks import symlink_or_skip
 
 
 @pytest.mark.asyncio
@@ -193,14 +194,14 @@ async def test_a_retargeted_link_in_a_path_variable_resolves_to_its_new_target(
     first.mkdir()
     second.mkdir()
     link = tmp_path / "skills"
-    link.symlink_to(first)
+    symlink_or_skip(link, first)
 
     with patch.dict(
         os.environ, {"AGERE_SKILL_PATHS": json.dumps([str(link)])}, clear=True
     ):
         before = await EnvironmentLayer(schema=AgereConfigSchema).load()
         link.unlink()
-        link.symlink_to(second)
+        symlink_or_skip(link, second)
         after = await EnvironmentLayer(schema=AgereConfigSchema).load()
 
     assert before.model_dump()["skill_paths"] == [first.resolve()]

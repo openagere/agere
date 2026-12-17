@@ -70,7 +70,7 @@ class _AlwaysAnswer:
     one_rule: bool
     # What the config could not take, kept in the store instead.
     held: GrantRecord
-    # ``time.monotonic_ns()`` when recorded: a read begun earlier cannot see
+    # ``time.perf_counter_ns()`` when recorded: a read begun earlier cannot see
     # its rules, so it never lets go of them.
     recorded_at: int
     # The ``permission`` each tool had before this answer set it to "always".
@@ -149,7 +149,7 @@ class RememberedApprovals:
                 calls=record.calls,
             ),
             replaced=dict(record.replaced_permissions),
-            recorded_at=time.monotonic_ns(),
+            recorded_at=time.perf_counter_ns(),
         )
         self._always.append(answer)
         config = self._config()
@@ -193,7 +193,7 @@ class RememberedApprovals:
         """Let go of this session's answers' rules ``config`` no longer holds.
 
         Called with the config files as a permission check read them, begun at
-        ``read_at`` (``time.monotonic_ns()``), so an answer whose rule was
+        ``read_at`` (``time.perf_counter_ns()``), so an answer whose rule was
         removed outside the session stops allowing its calls before the next
         one is decided.
         """
@@ -295,7 +295,7 @@ class RememberedApprovals:
             return []
         file = _file_of(layer)
         answers = {rule: answer for answer in self._always for rule in answer.rules}
-        read_at = time.monotonic_ns()
+        read_at = time.perf_counter_ns()
         try:
             data = (await layer.load(force=True)).model_dump()
         except Exception:

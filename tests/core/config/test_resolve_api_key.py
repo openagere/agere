@@ -140,7 +140,8 @@ def test_resolve_returns_none_for_empty_env_key(
 def test_check_api_key_accepts_keyring_only_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    # The suite's active provider is mistral (the autouse fixture sets its env var).
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setattr(
         keyring, "get_password", lambda service, username: "keyring-key"
     )
@@ -148,13 +149,14 @@ def test_check_api_key_accepts_keyring_only_key(
     # Should not raise MissingAPIKeyError despite the env var being unset.
     config = build_test_agere_config()
 
-    assert config.get_active_provider().api_key_env_var == "OPENAI_API_KEY"
+    assert config.get_active_provider().api_key_env_var == "MISTRAL_API_KEY"
+    config.require_active_provider_api_key()
 
 
 def test_check_api_key_raises_when_neither_env_nor_keyring(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
 
     config = build_test_agere_config()

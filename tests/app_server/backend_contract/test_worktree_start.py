@@ -1699,7 +1699,8 @@ async def test_a_rewind_past_the_move_tells_the_agent_where_it_runs(
         )
         assert worktree != checkout.resolve()
         assert _cwd(session) == worktree
-        assert str(worktree) in prompt
+        # ``prompt`` is JSON, so the path appears escaped (``\\`` on Windows).
+        assert json.dumps(str(worktree))[1:-1] in prompt
     finally:
         await connection.host.close()
 

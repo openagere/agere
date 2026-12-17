@@ -54,8 +54,9 @@ from agere_local_harness.session_api.app_server.session.models import (
 )
 
 SESSION_ID = "session-1"
-ROOT = Path("/work")
-FILE = "/work/src/app.py"
+# An absolute path on this platform: a drive-less "/work" is not one on Windows.
+ROOT = Path(Path.cwd().anchor, "work")
+FILE = str(ROOT / "src" / "app.py")
 
 type HistoryEvent = (
     HistoryEntryAddedEvent | HistoryEntryPatchedEvent | HistoryEntryCompletedEvent
@@ -433,7 +434,7 @@ def test_a_tool_result_changes_only_the_effect_it_settles() -> None:
     assert _raw_ids(changes) == ["effect-read"]
     state = _public(projection, "effect-read")["state"]
     assert state["status"] == "completed"
-    assert state["display"]["message"] == "1 line from src/app.py"
+    assert state["display"]["message"] == f"1 line from {Path('src', 'app.py')}"
 
 
 def test_a_tool_result_with_a_status_a_newer_host_added_shows_completed() -> None:
@@ -1612,7 +1613,7 @@ def _reset(
         pytest.param(
             [_tool_call(), _completed_result()],
             [_tool_call(), _completed_result()],
-            (Path("/work/src"),),
+            (ROOT / "src",),
             id="roots-move",
         ),
     ],

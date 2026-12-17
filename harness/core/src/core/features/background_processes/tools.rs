@@ -245,7 +245,7 @@ impl ToolName {
             },
             Self::Output => ToolSpec {
                 name: self,
-                description: "Read terminal output from a background process. Cursors and byte limits refer to raw stored terminal bytes. To read on, pass `cursor` set to the previous result's `nextCursor`. To wait, set `waitMs` (at most 30000); it returns when output arrives, the process exits, or the time runs out. `from: \"end\"` reads the current newest page without waiting.",
+                description: "Read terminal output from a background process. Cursors and byte limits refer to raw stored terminal bytes. The cursor defaults to 0. Always pass the previous `nextCursor` as `cursor` when polling: existing bytes return immediately, and repeated stale waits stop the program. To wait, set `waitMs` (at most 30000); it returns when output arrives, the process exits, or the time runs out. `from: \"end\"` reads the current newest page without waiting.",
                 input_schema: ProcessOutputInput::tool_schema(),
                 output_schema: ProcessOutputOutput::tool_schema(),
             },

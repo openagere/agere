@@ -1616,25 +1616,6 @@ def _listed_session(
 # ---------------------------------------------------------------------------
 
 
-def _artifact_events(
-    telemetry_events: list[dict[str, Any]], event_name: str
-) -> list[dict[str, Any]]:
-    return [e for e in telemetry_events if e["event_name"] == event_name]
-
-
-class TestServiceTelemetry:
-    """``agere.artifact_*`` emission from ``SessionArtifactService``."""
-
-    @pytest.mark.asyncio
-    async def test_no_telemetry_surface_emits_nothing(
-        self, service: SessionArtifactService, telemetry_events: list[dict[str, Any]]
-    ) -> None:
-        """The service built without telemetry (unit tests, other callers)."""
-        await service.on_shell_effect(GH_COMMAND, GH_STDOUT, "", "completed")
-
-        assert telemetry_events == []
-
-
 def _snapshot(
     *,
     state: str = "open",

@@ -687,11 +687,18 @@ def _changed_below(
                     entries += 1
                     if entries > max_entries:
                         return Freshness.UNVERIFIED
+                    # A Windows directory junction, followed by is_dir: never
+                    # walked, as its target is outside the folder.
+                    if entry.is_junction():
+                        continue
                     # lstat: a symlink's own time, never its target's.
                     info = entry.stat(follow_symlinks=False)
                     if info.st_mtime >= cutoff:
                         return Freshness.CHANGED
-                    if entry.is_dir(follow_symlinks=False) and info.st_dev == device:
+                    # 0: unknown (Windows directory entries), never another device.
+                    if info.st_dev not in {device, 0}:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
         except OSError:
             return Freshness.CHANGED

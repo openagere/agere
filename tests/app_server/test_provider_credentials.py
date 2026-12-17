@@ -759,7 +759,7 @@ async def _run_completion_against_response(
     service: ProviderCredentialService,
     response: Any,
     *,
-    backend: str = "mistral",
+    backend: str = "generic",
     provider: str = "mistral",
     model: str = "chat-model",
     api_style: str = "openai",

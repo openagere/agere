@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 import os
 from pathlib import Path
+import sys
 from typing import IO, Any
 
 import pytest
@@ -100,6 +101,11 @@ class TestOpenFingerprintedFile:
         assert first_fingerprint
         assert first_fingerprint == second_fingerprint
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Windows refuses to replace or unlink a file that is open; "
+        "the reader keeps its descriptor only on POSIX rename semantics",
+    )
     def test_keeps_serving_the_opened_version_when_the_path_is_replaced(
         self, tmp_working_directory: Path
     ) -> None:
@@ -123,6 +129,11 @@ class TestOpenFingerprintedFile:
 
         assert fingerprint != later_fingerprint
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Windows refuses to unlink a file that is open; "
+        "the reader keeps its descriptor only on POSIX unlink semantics",
+    )
     def test_keeps_serving_the_opened_version_when_the_file_is_unlinked(
         self, tmp_working_directory: Path
     ) -> None:
@@ -204,9 +215,10 @@ class TestCreateDictFingerprint:
             "tool_paths": [Path("/tmp/custom-tools")],
             "agent_paths": [Path("agents")],
         })
+        # A Path serializes as its platform string form (``\tmp\...`` on Windows).
         fp2 = create_dict_fingerprint({
-            "tool_paths": ["/tmp/custom-tools"],
-            "agent_paths": ["agents"],
+            "tool_paths": [str(Path("/tmp/custom-tools"))],
+            "agent_paths": [str(Path("agents"))],
         })
         assert fp1 == fp2
 
@@ -236,6 +248,11 @@ class TestSnapshotReadUnderConcurrentWrites:
     on CI as whole test suites losing a turn to it.
     """
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="a save replaces the file by rename, which Windows refuses while "
+        "a reader holds it open, so the saves placed mid-read cannot land",
+    )
     def test_a_fingerprint_always_describes_the_data_returned_with_it(
         self, tmp_working_directory: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

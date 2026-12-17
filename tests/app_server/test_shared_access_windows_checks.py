@@ -106,7 +106,7 @@ def test_a_windows_connect_takes_this_builds_cli_by_file_id(
     ("image", "refused"),
     [
         (Path("C:/Users/me/.agere/bin/agere-tui.exe"), None),
-        (Path("C:/Users/me/.agere/bin/AGERE-RS.EXE"), None),
+        (Path("C:/Users/me/.agere/bin/AGERE-TUI.EXE"), None),
         (Path("C:/Windows/System32/cmd.exe"), "not_agere_cli"),
         (None, "not_agere_cli"),
     ],

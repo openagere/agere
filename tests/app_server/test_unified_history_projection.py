@@ -265,42 +265,41 @@ def test_an_entry_that_cannot_be_projected_keeps_its_place_and_status(
     assert one.id == project_raw_history_entry(first, [], session_id="s")[0].id
 
 
-def test_an_unreadable_entry_is_reported_once(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_unreadable_entry_is_reported_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """*Prepare*: An entry whose projection fails, as every read projects it again.
-    *Do*: Project it three times.
-    *Assert*: It is reported once, grouped by its kind and type, and the same
-        ID in another Session is reported too.
+    *Do*: Project it three times, then once more in another Session.
+    *Assert*: It is logged once per Session, however often it is projected.
     """
 
     # Prepare
     def failing(value: object, display_roots: object) -> PublicHistoryEntry:
         raise RuntimeError("a projection bug")
 
-    reported: list[list[str] | None] = []
     monkeypatch.setattr(_unified_history_projection, "project_history_entry", failing)
     monkeypatch.setattr(_unified_history_projection, "_REPORTED_UNREADABLE", set())
-    monkeypatch.setattr(
-        _unified_history_projection,
-        "capture_cli_exception",
-        lambda exc, *, tags, fingerprint=None: reported.append(fingerprint),
-    )
 
     # Do
-    for _ in range(3):
+    with caplog.at_level("WARNING", logger=_unified_history_projection.logger.name):
+        for _ in range(3):
+            project_raw_history_entry(
+                {"type": "effect", "id": "effect-1"}, [], session_id="session-1"
+            )
         project_raw_history_entry(
-            {"type": "effect", "id": "effect-1"}, [], session_id="session-1"
+            {"type": "effect", "id": "effect-1", "sessionId": "session-2"},
+            [],
+            session_id="session-2",
         )
-    project_raw_history_entry(
-        {"type": "effect", "id": "effect-1", "sessionId": "session-2"},
-        [],
-        session_id="session-2",
-    )
 
     # Assert
-    assert (
-        reported
-        == [["history.unreadable", "history_entry", "effect", "RuntimeError"]] * 2
-    )
+    reports = [
+        record
+        for record in caplog.records
+        if record.name == _unified_history_projection.logger.name
+        and record.getMessage().startswith("Could not project ")
+    ]
+    assert len(reports) == 2
 
 
 def test_a_live_update_turns_an_unreadable_generating_entry_into_its_entry() -> None:

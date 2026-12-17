@@ -11,6 +11,7 @@ from agere.core.skills.models import SkillInfo, SkillScope, SkillSource
 from agere.core.trusted_folders import trusted_folders_manager
 from tests.conftest import build_test_agere_config
 from tests.skills.conftest import create_skill
+from tests.stubs.symlinks import symlink_or_skip
 
 
 @pytest.fixture
@@ -44,12 +45,12 @@ class TestSkillManagerDiscovery:
         first = create_skill(tmp_path / "first", "linked", "Linked skill")
         second = create_skill(tmp_path / "second", "linked", "Linked skill")
         link = skills_dir / "linked"
-        link.symlink_to(first, target_is_directory=True)
+        symlink_or_skip(link, first, target_is_directory=True)
         config = build_test_agere_config(skill_paths=[skills_dir])
         before = SkillManager(lambda: config).available_skills["linked"]
 
         link.unlink()
-        link.symlink_to(second, target_is_directory=True)
+        symlink_or_skip(link, second, target_is_directory=True)
         after = SkillManager(lambda: config).available_skills["linked"]
 
         assert before.skill_dir == first.resolve()

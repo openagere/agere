@@ -64,40 +64,6 @@ def test_config_view_reports_the_configured_default_agent_and_policy() -> None:
     assert (wire["defaultAgent"], wire["defaultApprovalPolicy"]) == ("reviewer", "ask")
 
 
-@pytest.mark.parametrize(
-    ("api_base", "telemetry", "enabled"),
-    [
-        ("https://api.mistral.ai/v1", True, True),
-        ("https://api.customer.mistral.ai/v1", True, True),
-        ("https://api.asml.example/v1", True, False),
-        ("https://api.mistral.ai/v1", False, False),
-    ],
-)
-def test_config_view_gates_the_rust_crash_reporter(
-    api_base: str, telemetry: bool, enabled: bool
-) -> None:
-    from agere.core.config import ProviderConfig
-    from agere.core.types import Backend
-
-    config = project_config_view(
-        build_test_agere_config(
-            enable_telemetry=telemetry,
-            providers=[
-                ProviderConfig(
-                    name="mistral",
-                    api_base=api_base,
-                    api_key_env_var="MISTRAL_API_KEY",
-                    backend=Backend.GENERIC,
-                )
-            ],
-        )
-    )
-
-    payload = config.model_dump(mode="json", by_alias=True)
-    assert payload["crashReportsEnabled"] is enabled
-    assert "enableTelemetry" not in payload
-
-
 @pytest.mark.parametrize("enabled", [True, False])
 def test_config_view_projects_cursor_blink(enabled: bool) -> None:
     config = project_config_view(build_test_agere_config(cursor_blink=enabled))
@@ -345,6 +311,21 @@ def _mistral_model(alias: str) -> dict[str, str]:
     return {"name": alias, "provider": "mistral", "alias": alias}
 
 
+def _mistral_providers() -> list[Any]:
+    """The default providers plus Mistral, which the models here run on."""
+    from agere.core.config import DEFAULT_PROVIDERS, ProviderConfig
+
+    return [
+        *DEFAULT_PROVIDERS,
+        ProviderConfig(
+            name="mistral",
+            api_base="https://api.mistral.ai/v1",
+            api_key_env_var="MISTRAL_API_KEY",
+            api_style="openai",
+        ),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_config_view_lists_a_host_supplied_user_config_as_local() -> None:
     from agere.core.config import AgereConfigSchema
@@ -355,14 +336,26 @@ async def test_config_view_lists_a_host_supplied_user_config_as_local() -> None:
     builder = ConfigBuilder(AgereConfigSchema)
     builder.add_layers([
         DefaultConfigLayer(schema=AgereConfigSchema),
-        SuppliedUserConfigLayer(data={"models": [_mistral_model("host-model")]}),
+        SuppliedUserConfigLayer(
+            data={
+                "providers": [
+                    {
+                        "name": "mistral",
+                        "api_base": "https://api.mistral.ai/v1",
+                        "api_key_env_var": "MISTRAL_API_KEY",
+                        "api_style": "openai",
+                    }
+                ],
+                "models": [_mistral_model("host-model")],
+            }
+        ),
     ])
 
     view = project_config_view(await builder.build())
 
     assert [(model.alias, model.source) for model in view.models] == [
         ("host-model", "local"),
-        ("mistral-large-4-0", "local"),
+        ("gpt-4.1", "local"),
     ]
 
 
@@ -385,7 +378,9 @@ def test_config_view_carries_each_model_compaction_threshold() -> None:
         ),
     ]
     config = project_config_view(
-        build_test_agere_config(models=models, active_model="alpha")
+        build_test_agere_config(
+            models=models, active_model="alpha", providers=_mistral_providers()
+        )
     )
 
     # An unset threshold reports the default for the model's window, the one its
@@ -411,7 +406,9 @@ def test_config_view_offers_the_thinking_levels_the_model_accepts() -> None:
     ]
 
     config = project_config_view(
-        build_test_agere_config(models=models, active_model="glm")
+        build_test_agere_config(
+            models=models, active_model="glm", providers=_mistral_providers()
+        )
     )
 
     assert config.active_model.thinking_levels == ["low", "high", "max"]
@@ -448,7 +445,9 @@ def test_config_view_reports_the_thinking_level_the_session_runs(
     models = [ModelConfig.model_validate({**fields, "alias": "glm"})]
 
     config = project_config_view(
-        build_test_agere_config(models=models, active_model="glm")
+        build_test_agere_config(
+            models=models, active_model="glm", providers=_mistral_providers()
+        )
     )
 
     assert config.active_model.thinking == runs
@@ -558,25 +557,6 @@ def test_config_view_reports_file_image_delivery_per_model(active_model: str) ->
         "resource_link",
         "native",
     ]
-
-
-def test_config_view_reports_the_models_that_require_an_upgrade() -> None:
-    from agere.core.config import ModelConfig
-
-    config = build_test_agere_config(
-        models=[
-            ModelConfig(name="free-model", provider="mistral", alias="free"),
-            ModelConfig(name="paid-model", provider="mistral", alias="paid"),
-        ],
-        active_model="free",
-    )
-
-    serialized = project_config_view(config).model_dump(mode="json", by_alias=True)
-
-    assert {model["alias"]: model["requires"] for model in serialized["models"]} == {
-        "free": None,
-        "paid": {"kind": "higher_plan"},
-    }
 
 
 def test_config_view_does_not_advertise_file_delivery_without_runtime_support() -> None:

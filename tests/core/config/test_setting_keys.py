@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 from typing import Any
 from unittest.mock import patch
 
@@ -312,8 +313,10 @@ async def test_a_strict_value_that_is_not_a_boolean_refuses_a_clean_config(
     ):
         await _supplied({"api_timeout": 12.0})
 
+    # Windows upper-cases environment keys, so the process reports the name as upper-case there.
+    reported = name.upper() if sys.platform == "win32" else name
     assert str(raised.value).startswith(
-        f"Config refused because {name}={value!r} is not a boolean."
+        f"Config refused because {reported}={value!r} is not a boolean."
     )
     assert isinstance(raised.value, UnusedConfigKeysError)
 

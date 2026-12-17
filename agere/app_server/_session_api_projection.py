@@ -1019,7 +1019,11 @@ def _visible_user_blocks(blocks: Sequence[Any]) -> list[JsonValue]:
 
 
 def _display_field(blocks: Sequence[Any]) -> JsonObject:
-    del blocks
+    """A target Session's user display content, kept on a block's meta."""
+    for block in blocks:
+        meta = getattr(block, "meta", None)
+        if isinstance(meta, dict) and USER_DISPLAY_CONTENT in meta:
+            return agere_fields(meta, (USER_DISPLAY_CONTENT,))
     return {}
 
 

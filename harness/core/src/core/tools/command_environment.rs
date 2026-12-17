@@ -14,7 +14,7 @@ macro_rules! timeout_text {
         "Use `timeout_seconds` to control how long the command may run."
     };
     (background) => {
-        "The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`."
+        "Never poll background work with shell sleeps or `Start-Sleep`: a sleeping shell cannot wake on completion. Preserve the command exit code when redirecting output or using pipelines. The call blocks until the command exits, and a command still running after `timeout_seconds` is stopped. Start long-running commands, such as servers and long builds, with `tools.process.start` and read their output with `tools.process.output`."
     };
 }
 

@@ -49,7 +49,7 @@ def test_file_source_round_trips_through_json() -> None:
     )
 
     dumped = att.model_dump(exclude_none=True, mode="json")
-    assert dumped["source"] == {"kind": "file", "path": "/tmp/a.png"}
+    assert dumped["source"] == {"kind": "file", "path": str(Path("/tmp/a.png"))}
     assert ImageAttachment.model_validate(dumped) == att
 
 

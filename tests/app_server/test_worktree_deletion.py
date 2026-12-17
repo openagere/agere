@@ -333,12 +333,12 @@ async def test_a_reused_worktree_name_never_overwrites_an_earlier_snapshot(
     server = _server(process_services)
     _session("first")
     earlier = _worktree(tmp_path / "repo", "fix-tests", "first")
-    (earlier.root / "notes.txt").write_text("first\n")
+    (earlier.root / "notes.txt").write_text("first\n", newline="\n")
     await server._dispatch_request("session/delete", {"sessionId": "first"})
     _session("second")
     later = _worktree(tmp_path / "repo", "fix-tests", "second")
     assert later.claim.name == earlier.claim.name
-    (later.root / "notes.txt").write_text("second\n")
+    (later.root / "notes.txt").write_text("second\n", newline="\n")
 
     # Do
     await server._dispatch_request("session/delete", {"sessionId": "second"})

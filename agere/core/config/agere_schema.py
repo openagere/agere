@@ -47,6 +47,11 @@ from agere.core.config._shared_app_server import (
     ignored_shared_app_server_warning,
     without_shared_app_server_outside_user_config,
 )
+from agere.core.config._telemetry_off_only import (
+    ignored_telemetry_opt_in_warning,
+    sets_telemetry_on_off_only,
+    without_telemetry_opt_ins,
+)
 from agere.core.config.harness_files import get_harness_files_manager
 from agere.core.config.models import (
     ACTIVE_MODEL_SELECTOR,
@@ -542,9 +547,11 @@ class AgereConfigSchema(ConfigSchema):
     def prepare_layers(
         cls, layers: list[tuple[str, dict[str, Any]]]
     ) -> list[tuple[str, dict[str, Any]]]:
-        layers = without_shared_app_server_outside_user_config([
-            (name, _with_policy_default(data)) for name, data in layers
-        ])
+        layers = without_shared_app_server_outside_user_config(
+            without_telemetry_opt_ins([
+                (name, _with_policy_default(data)) for name, data in layers
+            ])
+        )
         targets = catalog_alias_index(layers).targets
         if not targets:
             return layers
@@ -679,6 +686,10 @@ class AgereConfigSchema(ConfigSchema):
         )
 
         for name, data in layers:
+            if sets_telemetry_on_off_only(name, data):
+                warning = ignored_telemetry_opt_in_warning(name)
+                logger.warning(warning)
+                self._validation_warnings.append(warning)
             if warning := ignored_shared_app_server_warning(name, data):
                 logger.warning(warning)
                 self._validation_warnings.append(warning)
