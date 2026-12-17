@@ -5,6 +5,28 @@ Agere is derived from Mistral Vibe (https://github.com/mistralai/mistral-vibe),
 Copyright Mistral AI, licensed under the Apache License, Version 2.0.
 Agere is distributed under the same license, which is in LICENSE.
 
+Changes from Mistral Vibe
+-------------------------
+
+Agere is based on Mistral Vibe 3.2.3 (commit 35af010). As section 4(b) of the
+Apache License, Version 2.0 requires, this notice states that Agere changes
+that work. The changes are:
+
+- The package, module, command, configuration and environment names change from
+  `vibe` to `agere` (`~/.agere`, `.agere/`, `AGERE_*`).
+- The terminal UI is a separate program, `agere-tui`
+  (https://github.com/openagere/agere-tui), which has its own release schedule
+  and reaches users through npm packages.
+- Mistral account, sign-in, organization, billing and credential-lending
+  services are removed, as is the `mistralai` client library. Models are
+  reached through Anthropic, OpenAI, Bedrock and Vertex adapters.
+- The connector tool catalog, the web-search tool, the model catalog service,
+  the experiment service, Sentry reporting, and the narration and voice
+  implementations are removed. Telemetry is off by default.
+- Onboarding runs in `agere-tui --setup`.
+
+docs/agere-vs-mistral-vibe.md describes the differences in more detail.
+
 Third-party notices for Agere
 
 This notice covers third-party components bundled in Agere wheels and
