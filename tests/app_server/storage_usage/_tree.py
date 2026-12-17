@@ -151,7 +151,7 @@ def age(root: Path, seconds: float) -> None:
     _set_mtime(root, when)
 
 
-def _set_mtime(path: str, when: float) -> None:
+def _set_mtime(path: str | Path, when: float) -> None:
     """Set ``path``'s access and modify time without following a symlink.
 
     Windows has no ``utime`` on a link itself: the call raises
