@@ -172,8 +172,10 @@ async def test_a_connection_with_no_account_is_told_so(
     stopped = await server.rpc("1", "session/turnsInFlight/interrupt", {})
     await server.close()
 
-    assert read == {"status": "no_account", "sessions": [], "unanswered": []}
-    assert stopped == {"status": "no_account", "sessions": [], "unanswered": []}
+    # This build signs no account in, so an owner is a client's entrypoint
+    # alone and nothing resumes its turns: `not_resuming`, not `no_account`.
+    assert read == {"status": "not_resuming", "sessions": [], "unanswered": []}
+    assert stopped == {"status": "not_resuming", "sessions": [], "unanswered": []}
 
 
 class _Root:
@@ -338,13 +340,13 @@ async def test_an_offline_chat_s_turn_is_read_and_stopped_with_no_account(
     stopped = await server.rpc("2", "session/turnsInFlight/interrupt", {})
     await server.close()
 
-    # Assert: still `no_account`, so nothing is resumed, but the turn is named.
-    assert read["status"] == "no_account"
+    # Assert: still `not_resuming`, so nothing is resumed, but the turn is named.
+    assert read["status"] == "not_resuming"
     assert [(e["sessionId"], e["holder"], e["state"]) for e in read["sessions"]] == [
         (session_id, "client", "running")
     ]
     # Its title may still settle after the interrupt: either answer stops it.
-    assert stopped["status"] == "no_account"
+    assert stopped["status"] == "not_resuming"
     assert [(e["sessionId"], e["holder"]) for e in stopped["sessions"]] == [
         (session_id, "client")
     ]
