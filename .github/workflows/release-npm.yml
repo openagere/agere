@@ -18,10 +18,13 @@ on:
     paths:
       - ".github/workflows/release-npm.yml"
       - "agere-app-server.spec"
-      - "pyinstaller/**"
+      # ``dir/*``, not ``dir/**``: action-validator globs with the Rust glob
+      # crate, whose trailing ``**`` matches subdirectories only, and both of
+      # these hold files at the top level alone.
+      - "pyinstaller/*"
       - "scripts/build_npm_package.py"
       - "scripts/npm/**"
-      - "scripts/ci/**"
+      - "scripts/ci/*"
   workflow_dispatch:
     inputs:
       publish:
