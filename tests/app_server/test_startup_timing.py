@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 import time
 
 import pytest
@@ -27,17 +26,10 @@ def test_first_successful_initialize_keeps_process_timing(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason=(
-        "the venv's python.exe launcher runs the interpreter in a child process, "
-        "so the processId it reports is not the spawned pid"
-    ),
-)
 @pytest.mark.parametrize(
     ("enabled", "credentials"), [(True, True), (False, True), (True, False)]
 )
-async def test_real_process_ready_exports_startup_timing_only_when_enabled(
+async def test_real_process_reports_startup_timing_without_exporting_events(
     enabled, credentials
 ):
     from pathlib import Path
@@ -47,22 +39,11 @@ async def test_real_process_ready_exports_startup_timing_only_when_enabled(
         lambda r, w: fixture_request(r, w, events), "127.0.0.1", 0
     )
     async with server:
-        await sample(
+        timings = await sample(
             Path(__file__).resolve().parents[2],
             server.sockets[0].getsockname()[1],
             enabled,
             credentials=credentials,
         )
-    ready = [event for event in events if event["event"] == "agere.ready"]
-    if not enabled or not credentials:
-        assert events == []
-        return
-    assert len(ready) == 1
-    properties = ready[0]["properties"]
-    assert properties["app_server_entrypoint"] == "stdio"
-    assert properties["app_server_entrypoint_to_initialize_ms"] > 0
-    assert properties["init_duration_ms"] >= 0
-    assert properties["client_name"] == "benchmark"
-    assert properties["session_id"]
-    assert properties["harness_backend"] == "unified"
-    assert properties["version"]
+    assert timings["init_duration_ms"] >= 0
+    assert events == []
