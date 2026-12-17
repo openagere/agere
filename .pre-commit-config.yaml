@@ -35,11 +35,16 @@ repos:
         require_serial: true
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 5e2fb545eba1ea9dc051f6f962d52fe8f76a9794 # v0.15.13
+    # Same ruff the lockfile pins, so a hook and `uv run ruff` agree on rules.
+    rev: 38633d9dcfcefeec97cfd6ca7d3466f08dd696d4 # v0.17.7
     hooks:
+      # The synced harness/ is linted in dashboard CI against its own project,
+      # and the root [tool.ruff] include leaves it out.
       - id: ruff-check
         args: [--fix, --unsafe-fixes]
+        exclude: ^harness/
       - id: ruff-format
+        exclude: ^harness/
         args: [--check]
 
   - repo: https://github.com/crate-ci/typos

@@ -105,9 +105,7 @@ def build_platform(
         vendor = staging / "vendor"
         vendor.mkdir()
         shutil.copy2(tui, vendor / f"agere-tui{exe}")
-        shutil.copytree(
-            app_server_dir, vendor / "agere-app-server-dir", symlinks=False
-        )
+        shutil.copytree(app_server_dir, vendor / "agere-app-server-dir", symlinks=False)
         _copy_common(staging)
         manifest = {
             "name": PACKAGE_NAME,
@@ -131,7 +129,9 @@ def build_platform(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build the npm tarballs of @openagere/agere.")
+    parser = argparse.ArgumentParser(
+        description="Build the npm tarballs of @openagere/agere."
+    )
     sub = parser.add_subparsers(dest="kind", required=True)
     main_parser = sub.add_parser("main", help="the launcher package")
     platform_parser = sub.add_parser("platform", help="one platform package")
@@ -142,7 +142,10 @@ def main() -> None:
     platform_parser.add_argument("--tui", type=Path, required=True)
     platform_parser.add_argument("--app-server-dir", type=Path, required=True)
     args = parser.parse_args()
-    if args.version != runpy.run_path(str(ROOT / "agere" / "__init__.py"))["__version__"]:
+    if (
+        args.version
+        != runpy.run_path(str(ROOT / "agere" / "__init__.py"))["__version__"]
+    ):
         parser.error("npm version must match the Agere server version")
     if args.kind == "main":
         build_main(args.version, args.out)
