@@ -113,7 +113,7 @@ def available_path_scopes(
 def with_grant_scope(
     detail: ApprovalCallbackDetail,
     *,
-    home: Path,
+    home: PurePath,
     fold_case: bool = FOLDS_CASE,
     call_scoped_tools: Collection[str] = (),
 ) -> ApprovalCallbackDetail:
@@ -251,7 +251,7 @@ def granted_scope_kinds(
 
 
 def _answer_scopes(
-    detail: ApprovalCallbackDetail, decision: ApprovalDecision, *, home: Path
+    detail: ApprovalCallbackDetail, decision: ApprovalDecision, *, home: PurePath
 ) -> list[GrantScope]:
     session = decision.type is ApprovalDecisionType.APPROVE_FOR_SESSION
     return _grant_scopes(
@@ -374,7 +374,7 @@ def _remembers(choice: ApprovalDecisionType) -> bool:
 
 
 def _widened(
-    permission: RequiredPermission, home: Path, fold_case: bool
+    permission: RequiredPermission, home: PurePath, fold_case: bool
 ) -> RequiredPermission:
     if permission.scope is not PermissionScope.OUTSIDE_DIRECTORY:
         return permission
@@ -415,7 +415,7 @@ def _unwidened_home_dirs(home: PurePath, fold_case: bool) -> list[PurePath]:
 
 
 def _touches_credentials(
-    permission: RequiredPermission, home: Path, fold_case: bool
+    permission: RequiredPermission, home: PurePath, fold_case: bool
 ) -> bool:
     if permission.scope is not PermissionScope.OUTSIDE_DIRECTORY:
         return False
@@ -438,7 +438,7 @@ def _grant_scopes(
     granted: Sequence[RequiredPermission],
     *,
     reads: bool,
-    home: Path,
+    home: PurePath,
 ) -> list[GrantScope]:
     path = _file_path(detail.effect.input)
     if (
@@ -483,7 +483,7 @@ def _grant_scopes(
 
 
 def _permission_scope(
-    permission: RequiredPermission, *, reads: bool, home: Path
+    permission: RequiredPermission, *, reads: bool, home: PurePath
 ) -> GrantScope:
     match permission.scope:
         case PermissionScope.OUTSIDE_DIRECTORY:
@@ -521,7 +521,7 @@ def _permission_scope(
 
 
 def exact_call_scopes(
-    tool_name: str, arguments: Mapping[str, object], *, home: Path
+    tool_name: str, arguments: Mapping[str, object], *, home: PurePath
 ) -> list[GrantScope]:
     """How a remembered exact call is listed: its command, its file, or its tool."""
     arguments = dict(arguments)
@@ -585,7 +585,7 @@ def escaped_subject(text: str) -> str:
     )
 
 
-def _display(path: str, home: Path) -> str:
+def _display(path: str, home: PurePath) -> str:
     target = PurePath(path)
     if target == home:
         return "~"

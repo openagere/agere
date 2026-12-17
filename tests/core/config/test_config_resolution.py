@@ -795,10 +795,11 @@ class TestActiveModelValidation:
         assert cfg.validation_warnings == ()
 
     def test_no_models_raises(self) -> None:
-        # The test builder fills in a default model for an empty list, so the
-        # schema is built directly to reach the validator.
+        # The test builder fills in a default model for no models, so the
+        # schema is built directly to reach the validator. An empty alias map
+        # is what a [[models]] list with no entry normalizes to.
         with pytest.raises(ValueError, match="No models are configured"):
-            AgereConfigSchema(models=[])
+            AgereConfigSchema(models={})
 
     def test_duplicate_model_alias_last_wins(self, build_config: ConfigBuilder) -> None:
         models = [
