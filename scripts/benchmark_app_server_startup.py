@@ -28,11 +28,6 @@ name = "fake"
 api_base = "http://127.0.0.1:PORT/v1"
 api_key_env_var = "TEST_FAKE_API_KEY"
 api_style = "openai"
-[[providers]]
-name = "mistral"
-backend = "mistral"
-api_base = "http://127.0.0.1:PORT/v1"
-api_key_env_var = "MISTRAL_API_KEY"
 [[models]]
 name = "fake-model"
 provider = "fake"
