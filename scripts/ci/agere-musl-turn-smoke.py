@@ -199,7 +199,6 @@ name = "stack-smoke"
 api_base = "{url}/v1"
 api_key_env_var = "STACK_SMOKE_API_KEY"
 api_style = "openai"
-backend = "mistral"
 [models.stack-smoke]
 name = "stack-smoke"
 provider = "stack-smoke"
