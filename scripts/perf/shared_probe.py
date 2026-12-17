@@ -383,7 +383,9 @@ def install_from_env() -> SharedProbe | None:
     control = os.environ.get("AGERE_SHARED_PROBE_DIR")
     if not control:
         return None
-    _limit_idle_child_unload(os.environ.get("AGERE_SHARED_PROBE_SUBAGENT_IDLE_UNLOAD_S"))
+    _limit_idle_child_unload(
+        os.environ.get("AGERE_SHARED_PROBE_SUBAGENT_IDLE_UNLOAD_S")
+    )
     if _active is None:
         traced = os.environ.get("AGERE_SHARED_PROBE_TRACED") == "1"
         count_bytes = os.environ.get("AGERE_SHARED_PROBE_BYTES") == "1"

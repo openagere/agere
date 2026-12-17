@@ -78,9 +78,7 @@ def collect_unified_runtime(
         require_windows_pty()
     # PyInstaller is only importable in a packaging environment
     # (uv sync --group build), so it stays a lazy, dev-env-optional import.
-    from PyInstaller.utils.hooks import (  # pyright: ignore[reportMissingModuleSource]
-        collect_all,
-    )
+    from PyInstaller.utils.hooks import collect_all  # pyright: ignore[reportMissingModuleSource]
 
     packages = [_RUNTIME_PACKAGE]
     if platform == "win32":

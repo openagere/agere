@@ -777,7 +777,9 @@ def session_id_of(started: dict[str, Any], failure: str | None) -> str:
 def check_agere_source(sources: dict[str, str]) -> None:
     agere = sources.get("agere")
     if agere is None or not Path(agere).is_relative_to(AGERE_ROOT):
-        raise RuntimeError(f"The app server imported agere from {agere}, not {AGERE_ROOT}")
+        raise RuntimeError(
+            f"The app server imported agere from {agere}, not {AGERE_ROOT}"
+        )
 
 
 def _status(state: dict[str, Any]) -> str | None:
