@@ -228,16 +228,50 @@ jobs:
         run: |
           publish() {
             local tarball="$1" tag="$2" spec="$3"
-            if npm view "$spec" version >/dev/null 2>&1; then
+            local output
+            if npm view --prefer-online "$spec" version >/dev/null 2>&1; then
               echo "$spec is already published"
-              return
+              return 0
             fi
-            npm publish "$tarball" --access public --tag "$tag"
+            if output="$(npm publish "$tarball" --access public --tag "$tag" 2>&1)"; then
+              printf '%s\n' "$output"
+              return 0
+            fi
+            # The check above reads a CDN-cached packument, so it misses a
+            # version this run published a moment ago.
+            if printf '%s' "$output" | grep -q "previously published versions"; then
+              echo "$spec is already published"
+              return 0
+            fi
+            printf '%s\n' "$output" >&2
+            return 1
           }
           for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64; do
             publish "dist/npm/openagere-agere-${VERSION}-${platform}.tgz" "$platform" "@openagere/agere@${VERSION}-${platform}"
           done
           publish "dist/npm/openagere-agere-${VERSION}.tgz" latest "@openagere/agere@${VERSION}"
+
+      # A green publish has to mean the versions are readable, not just that
+      # the uploads were accepted: the verify jobs install straight from here.
+      - name: Wait for the registry to serve the new versions
+        run: |
+          specs="@openagere/agere@${VERSION}"
+          for platform in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64; do
+            specs="$specs @openagere/agere@${VERSION}-${platform}"
+          done
+          for spec in $specs; do
+            for attempt in $(seq 1 40); do
+              if npm view --prefer-online "$spec" version >/dev/null 2>&1; then
+                break
+              fi
+              if [ "$attempt" = 40 ]; then
+                echo "$spec is still not in the registry after 10 minutes" >&2
+                exit 1
+              fi
+              sleep 15
+            done
+            echo "$spec is published"
+          done
 
   verify:
     name: "Verify npm install: ${{ matrix.runner }}"
@@ -262,6 +296,19 @@ jobs:
       - name: Install and run agere
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -1)"
+          # The registry serves the packument through a CDN with a five-minute
+          # max-age, so a version published a moment ago can still 404 on a
+          # fresh runner: wait for it to resolve before installing.
+          for attempt in $(seq 1 40); do
+            if npm view --prefer-online "@openagere/agere@${version}" version >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$attempt" = 40 ]; then
+              echo "@openagere/agere@${version} is still not in the registry after 10 minutes" >&2
+              exit 1
+            fi
+            sleep 15
+          done
           for attempt in 1 2 3 4 5; do
             npm install -g "@openagere/agere@${version}" && break
             if [ "$attempt" = 5 ]; then exit 1; fi
