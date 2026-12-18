@@ -29,7 +29,19 @@ curl -fsSL --retry 3 --max-time 180 "https://github.com/openagere/agere-tui/rele
     echo "$sha  $asset" | shasum -a 256 -c -
   fi
   if [[ "$asset" == *.zip ]]; then
-    unzip -p "$asset" "$name/agere-tui.exe" > binary
+    # The Windows runner's Git Bash has no unzip, and its GNU tar cannot read a
+    # zip, so fall back to the Python that uv already provides there.
+    if command -v unzip >/dev/null; then
+      unzip -p "$asset" "$name/agere-tui.exe" > binary
+    else
+      uv run --no-project python -I - "$asset" binary "$name/agere-tui.exe" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as archive, open(sys.argv[2], "wb") as out:
+    out.write(archive.read(sys.argv[3]))
+PY
+    fi
   else
     tar -xOzf "$asset" "$name/agere-tui" > binary
   fi
