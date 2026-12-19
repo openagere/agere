@@ -154,6 +154,22 @@ def is_disk_unwritable(error: ProtocolError) -> bool:
     return match is not None and int(match[2]) in _UNWRITABLE_DISK_CODES[match[1]]
 
 
+# The app server's PromptPreparationError messages: the user's prompt is refused.
+_PROMPT_INPUT_REFUSAL = re.compile(
+    r"Too many file mentions: |Too many image attachments \(|"
+    r"Failed to attach (file|image) "
+)
+
+
+def is_prompt_input_refusal(error: ProtocolError) -> bool:
+    # These refusals carry no data; a schema rejection carries its issues.
+    return (
+        error.code is ProtocolErrorCode.INVALID_PARAMS
+        and error.data is None
+        and _PROMPT_INPUT_REFUSAL.match(error.message) is not None
+    )
+
+
 def _model_data(provider: str | None, model: str | None) -> dict[str, Any]:
     data: dict[str, Any] = {}
     if provider is not None:
@@ -337,6 +353,23 @@ _USAGE_LIMIT_CODES = frozenset({TurnErrorCode.USAGE_LIMIT, "model_billing_denied
 
 def is_usage_limit(error: PublicError) -> bool:
     return error.code in _USAGE_LIMIT_CODES
+
+
+# HTTPX errors of a model call that could not reach the API: DNS, refused or reset.
+_NETWORK_FAILURE_TYPES = frozenset({
+    "ConnectError",
+    "ConnectTimeout",
+    "ReadError",
+    "WriteError",
+})
+
+
+def is_network_failure(error: PublicError) -> bool:
+    details = error.details if isinstance(error.details, dict) else {}
+    return (
+        error.code == TurnErrorCode.BACKEND_ERROR
+        and details.get("exceptionType") in _NETWORK_FAILURE_TYPES
+    )
 
 
 def _is_forbidden_turn_error(details: dict[str, Any]) -> bool:

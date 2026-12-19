@@ -63,6 +63,7 @@ REQUESTS_A_VIEW_SENDS = PROCESS_SUBSCRIBE_REQUESTS | frozenset({
     "session/markAsUnseen",
     "session/pendingCallbacks/read",
     "session/read",
+    "session/sideQuestion",
     "session/states/subscribe",
     "session/suggestPrompt",
     "session/turn/queue/read",

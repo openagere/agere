@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from math import ceil, floor
 
+from .types import MAXIMUM_IMAGE_LIMIT as MAXIMUM_IMAGE_LIMIT
 from .types import ProfileError
 
 THRESHOLD_MIN_CAP = 50_000

@@ -25,6 +25,7 @@ from http import HTTPStatus
 import math
 import os
 from pathlib import Path
+import secrets
 import sys
 import time
 from types import CoroutineType, EllipsisType
@@ -124,6 +125,7 @@ from agere.app_server._error_message_cap import bounded_error_message
 from agere.app_server._event_id_ceilings import EventIdCeilings
 from agere.app_server._execution import log_failure, raise_if_cancelled, run_to_the_end
 from agere.app_server._goal import GOAL_TOOL_NAMES, GoalController
+from agere.app_server._goal_cost import GoalSpend, GoalSpendMeter, ModelRates
 from agere.app_server._goal_engine import (
     TurnEnd,
     TurnOrigin,
@@ -146,6 +148,7 @@ from agere.app_server._harness_errors import (
     raise_session_backend_error,
     raise_unsupported,
 )
+from agere.app_server._history_pages import is_history_cursor
 from agere.app_server._host import config_schema_response
 from agere.app_server._host_effect_rows import HostEffectRows, HostRow
 from agere.app_server._host_hooks import (
@@ -514,6 +517,7 @@ from agere.app_server._shell import (
     shell_effect_error,
     shell_effect_state,
 )
+from agere.app_server._side_question import SideQuestionAnswerer, SideQuestionError
 from agere.app_server._skill_invocation import (
     invoked_skill_names,
     mentioned_skill_names,
@@ -605,11 +609,13 @@ from agere.app_server._unified_scheduled_loops import (
     stored_loops_path,
     unified_session_dir,
 )
+from agere.app_server._unified_scratchpad import read_scratchpad, scratchpad_dir
 from agere.app_server._unified_subscriptions import (
     SubscriptionsAdapter,
     auto_fixable_keys,
     publish_subscribed_keys,
 )
+from agere.app_server._utility_call_context import UtilityCallContext
 from agere.app_server._utils import iso_from_time_ms, now_ms, optional_time_ms
 from agere.app_server._vision import SessionImageDescriber
 from agere.app_server._wake_entry import WakeEntry
@@ -857,9 +863,14 @@ from agere.app_server.protocol import (
     SessionRewindResponse,
     SessionRewindSummarizeParams,
     SessionRewindSummarizeResponse,
+    SessionScratchpadReadParams,
+    SessionScratchpadReadResponse,
     SessionSettingsUpdateParams,
     SessionShellCommandParams,
     SessionShellCommandResponse,
+    SessionSideQuestionDeltaParams,
+    SessionSideQuestionParams,
+    SessionSideQuestionResponse,
     SessionSpawnCheckout,
     SessionSpawnDirectory,
     SessionSpawnManagedWorktree,
@@ -1818,6 +1829,7 @@ def _is_user_notice(code: WarningCode) -> bool:
             WarningCode.WINDOW_GUESSED
             | WarningCode.IMAGES_REPLACED
             | WarningCode.REASONING_BUDGET_UNAVAILABLE
+            | WarningCode.SAMPLING_LEFT_OFF
         ):
             return True
         case _:
@@ -2549,6 +2561,9 @@ class _McpPublishConfig:
     # Where the session's MCP stdio servers start, and what they inherit, when
     # its client sent an environment of its own.
     mcp_stdio_defaults: _MCPStdioDefaults | None = None
+    # The session's folder: a stdio server with no ``cwd`` of its own starts in
+    # it, and a relative one is taken under it.
+    mcp_session_folder: Path | None = None
 
 
 def _mcp_publish_config(context: UnifiedSessionContext) -> _McpPublishConfig:
@@ -2564,6 +2579,7 @@ def _mcp_publish_config(context: UnifiedSessionContext) -> _McpPublishConfig:
         mcp_stdio_pool=context.mcp_stdio_pool,
         mcp_principal_scope=context.mcp_principal_scope,
         mcp_stdio_defaults=_mcp_stdio_defaults(context),
+        mcp_session_folder=_mcp_session_folder(context),
     )
 
 
@@ -4344,6 +4360,7 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
                     snapshot,
                     result.cwd,
                     metadata=metadata,
+                    runtime_type=host.runtime_type,
                     pins=pins,
                     scheduled_loops=scheduled_loops,
                     goal=goal,
@@ -4394,6 +4411,7 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
             else None
         )
         live = adapter if adapter is not None and not adapter._closed else None
+        _refuse_a_position_cursor(params)
         storage_root = (await self._read_context(SessionOptions())).storage_root
         host = await self._host_for(storage_root, params.session_id)
         stored: StoredToolCalls | None = None
@@ -4427,6 +4445,7 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
             state = read_response(
                 without_probe(result.snapshot, history_limit),
                 result.cwd,
+                runtime_type=host.runtime_type,
                 workspace_roots=workspace_roots,
                 scheduled_loops=scheduled_loops,
                 goal=goal,
@@ -5495,6 +5514,7 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
             response = read_response(
                 relocated.snapshot,
                 relocated.cwd,
+                runtime_type=prepared.host.runtime_type,
                 scheduled_loops=(),
                 goal=await asyncio.to_thread(
                     read_stored_goal,
@@ -8043,6 +8063,7 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
                 catalog,
                 _mcp_tool_filter(publish.config_orchestrator.config),
                 stdio=publish.mcp_stdio_defaults,
+                session_folder=publish.mcp_session_folder,
             ),
             publish.mcp_authorization_adapter,
             cache_root=publish.mcp_cache_root,
@@ -8171,6 +8192,7 @@ class _UnifiedHarnessMCPAdapter:
                     configuration,
                     _mcp_tool_filter(self.mcp_config_orchestrator.config),
                     stdio=_mcp_stdio_defaults(self._context),
+                    session_folder=_mcp_session_folder(self._context),
                 ),
                 force_remote_discovery=force_remote_discovery,
             )
@@ -8944,6 +8966,7 @@ class _UnifiedScheduledLoopsAdapter(_UnifiedSessionPersistence):
     _scheduled_loop_fire_lock: asyncio.Lock
     _goal: UnifiedSessionGoal
     _goal_clock: GoalTurnClock
+    _goal_spend: GoalSpendMeter
     _events_subscribed: bool
     _commands: SessionCommands
     # Turns this adapter started itself, by origin, so the goal can tell them
@@ -8963,6 +8986,7 @@ class _UnifiedScheduledLoopsAdapter(_UnifiedSessionPersistence):
     _scheduled_loops_wake: asyncio.Event
     _relocation_active: bool
     _summarizing: bool
+    _running_shells: int
     _turn_starts: TurnStartGate
     _scheduled_turn_opening: bool
     # A turn already running as a loop's turn opens is not that loop's turn.
@@ -9198,6 +9222,7 @@ class _UnifiedScheduledLoopsAdapter(_UnifiedSessionPersistence):
             self._session.active_turn_id is not None
             or self._defer_event_flush
             or self._summarizing
+            or self._running_shells > 0
         )
 
     def _wake_scheduled_loops(self) -> None:
@@ -10402,6 +10427,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         self._setup_abandoned = False
         self._relocation_active = False
         self._summarizing = False
+        self._running_shells = 0
         self._relocation_trust_root: Path | None = None
         self._install_context(context)
         self._worktree_trust_store = context.harness_files.trust_store
@@ -10620,7 +10646,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         self._observing_approval_callbacks = False
         # Titles this root Session; set by the Host that opened it.
         self._titler: SessionTitler | None = None
-        self._history_generation = 0
+        self._history_generation = secrets.randbits(31)
         self._unfollow_titler: Callable[[], None] | None = None
         self._release_title_ownership: Callable[[], None] | None = None
         self._keep_awake_task: asyncio.Task[None] | None = None
@@ -10683,6 +10709,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         self._root_turn_ids: set[str] = set()
         self._host_turn_origins: dict[str, TurnOrigin] = {}
         self._goal_clock = GoalTurnClock()
+        self._goal_spend = GoalSpendMeter()
         # Why each recent root turn was interrupted, by turn id. Kept per turn:
         # a turn can end in the same update a queued one starts, and is settled
         # after the newer turn is already the latest.
@@ -10763,6 +10790,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 http_transport_pool=getattr(self._context, "http_transport_pool", None),
             )
         )
+        self._side_question_answerer = SideQuestionAnswerer(self._side_question_context)
         self._image_describer = SessionImageDescriber(
             lambda: self._context.config_orchestrator.config,
             notice=lambda message: self._publish_notice(message),
@@ -10875,6 +10903,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             max_token_budget=lambda: (
                 self._context.config_orchestrator.config.max_goal_token_budget
             ),
+            cost_budget_available=lambda: self._goal_rates(self.session_id).priced,
             persistent=self._persists_to_disk,
         )
         self._goal_notices = GoalNoticeStore(
@@ -11782,6 +11811,10 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 response = await self._stop_background_process(raw_params)
             case "session/suggestPrompt":
                 response = await self._suggest_prompt(raw_params)
+            case "session/scratchpad/read":
+                response = await self._read_scratchpad(raw_params)
+            case "session/sideQuestion":
+                response = await self._answer_side_question(raw_params)
             case "session/mcpApp/readResource" | "session/mcpApp/callTool":
                 response = await self._dispatch_mcp_app(method, raw_params)
             case _ if method.startswith("session/rememberedApprovals/"):
@@ -11954,40 +11987,63 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             raise SessionBackendError(
                 ProtocolErrorCode.INVALID_PARAMS, "Shell command cannot be empty"
             )
-        operation_id = params.operation_id or str(uuid4())
-        if params.operation_id is not None:
-            await self._reject_recorded_shell_operation(operation_id)
-        run_params = ShellRunParams(
-            session_id=params.session_id,
-            operation_id=operation_id,
-            command=command,
-            timeout_seconds=params.timeout_seconds or 30.0,
-            cwd=self._workspace_cwd(params.cwd),
-        )
-        limit = manual_shell_output_limit(self._context.config_orchestrator.config)
-        result, entry = await self._run_manual_shell(run_params)
-
+        # Set before the first await: a prompt queued from here on waits for
+        # the command's output to reach the model.
+        self._running_shells += 1
+        # A request refused before its command runs stops nothing.
+        stopped = False
         try:
-            injected = await self.inject_context(
-                ContextInjectParams(
-                    session_id=params.session_id,
-                    input=[
-                        TextContentBlock(
-                            text=manual_shell_context(result, max_output_bytes=limit)
-                        )
-                    ],
-                )
+            operation_id = params.operation_id or str(uuid4())
+            if params.operation_id is not None:
+                await self._reject_recorded_shell_operation(operation_id)
+            run_params = ShellRunParams(
+                session_id=params.session_id,
+                operation_id=operation_id,
+                command=command,
+                timeout_seconds=params.timeout_seconds or 30.0,
+                cwd=self._workspace_cwd(params.cwd),
             )
-        except BaseException:
-            # The command ran and the terminal saw it, so its record must
-            # survive even when the inject failed and the model saw nothing.
-            await self._record_shell_effect_best_effort(entry, limit)
-            raise
-        await self._record_shell_effect(entry, limit)
-        return DispatchResult(
-            SessionShellCommandResponse(last_event_id=self._event_id),
-            after_response=injected.after_response,
-        )
+            limit = manual_shell_output_limit(self._context.config_orchestrator.config)
+            result, entry = await self._run_manual_shell(run_params)
+
+            try:
+                injected = await self.inject_context(
+                    ContextInjectParams(
+                        session_id=params.session_id,
+                        input=[
+                            TextContentBlock(
+                                text=manual_shell_context(
+                                    result, max_output_bytes=limit
+                                )
+                            )
+                        ],
+                    )
+                )
+            except BaseException:
+                # The command ran and the terminal saw it, so its record must
+                # survive even when the inject failed and the model saw nothing.
+                await self._record_shell_effect_best_effort(entry, limit)
+                raise
+            await self._record_shell_effect(entry, limit)
+            stopped = True
+            return DispatchResult(
+                SessionShellCommandResponse(last_event_id=self._event_id),
+                after_response=injected.after_response,
+            )
+        finally:
+            self._running_shells -= 1
+            self._after_manual_shell(stopped=stopped)
+
+    def _after_manual_shell(self, *, stopped: bool) -> None:
+        """Queued prompts start once a `!` command's output reached the model,
+        whatever its exit code or timeout. One the user interrupted, or whose
+        run or inject raised, holds them for the user, as an interrupted Turn
+        does.
+        """
+        if stopped and (queue := self._prompt_queue) is not None:
+            queue.pause_for_user()
+        else:
+            self._wake_prompt_queue()
 
     async def _run_manual_shell(
         self, params: ShellRunParams
@@ -12371,6 +12427,66 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             )
         )
 
+    async def _read_scratchpad(
+        self, raw_params: dict[str, Any]
+    ) -> SessionScratchpadReadResponse:
+        params = validate_wire(SessionScratchpadReadParams, raw_params)
+        self._require_session(params.session_id)
+        return await asyncio.to_thread(
+            read_scratchpad, scratchpad_dir(self._storage_root, params.session_id)
+        )
+
+    def _side_question_context(self) -> UtilityCallContext:
+        return UtilityCallContext(
+            config=self._context.config_orchestrator.config,
+            session_id=self.session_id,
+            launch_context=None,
+            telemetry=None,
+            credentials=None
+            if self._context.utility_credentials is None
+            else self._context.utility_credentials(self._context.config_orchestrator),
+            http_transport_pool=getattr(self._context, "http_transport_pool", None),
+        )
+
+    async def _answer_side_question(
+        self, raw_params: dict[str, Any]
+    ) -> SessionSideQuestionResponse:
+        params = validate_wire(SessionSideQuestionParams, raw_params)
+        self._require_session(params.session_id)
+        # /btw skips the hook, so it would send the model the prompts the hook keeps from it.
+        if self.rewrites_user_messages:
+            raise SessionBackendError(
+                ProtocolErrorCode.FORBIDDEN,
+                "/btw is unavailable while a pre_agent_turn hook rewrites prompts.",
+                expected=True,
+            )
+        state = await self._read_page_state(self.session_id)
+        stream = (
+            None
+            if params.request_id is None
+            else partial(self._stream_side_answer, params.request_id)
+        )
+        try:
+            answer = await self._side_question_answerer.answer(
+                state.history or [],
+                params.question,
+                previous=[(item.question, item.answer) for item in params.previous],
+                from_session_start=state.history_before_cursor is None,
+                on_text=stream,
+            )
+        except SideQuestionError as exc:
+            # A provider failure (rate limit, auth, timeout) is no crash: the client words it.
+            raise SessionBackendError(
+                ProtocolErrorCode.INTERNAL_ERROR, str(exc), expected=True
+            ) from exc
+        return SessionSideQuestionResponse(answer=answer)
+
+    async def _stream_side_answer(self, request_id: str, text: str) -> None:
+        delta = SessionSideQuestionDeltaParams(
+            session_id=self.session_id, request_id=request_id, text=text
+        )
+        await self._notify_client("session/sideQuestion/delta", delta)
+
     async def _wait_for_subagents(
         self, timeout_ms: int
     ) -> SessionSubagentsWaitResponse:
@@ -12467,6 +12583,36 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 deadline=deadline,
                 statuses=statuses,
             )
+        )
+
+    def _goal_rates(self, session_id: str) -> ModelRates:
+        """The rates ``session_id``'s new usage is booked at for the goal.
+
+        The root's model now; a subagent's own model when it called exactly
+        one configured model, else the root's, as its cost is priced.
+        """
+        try:
+            root = self._session_model()
+        except ValueError:
+            return ModelRates(model="Unknown model")
+        if session_id == self.session_id:
+            return ModelRates.of(root)
+        model = self._subagent_pricing().model_of(
+            self._context.subagent_steps.models_of(session_id)
+        )
+        return ModelRates.of(root if model is None else model)
+
+    def _goal_spend_now(self, state: PublicSessionState) -> GoalSpend:
+        """The session's total spend so far, root and subagents, by model."""
+        return self._goal_spend.observe(
+            [
+                (self.session_id, state.session.token_usage),
+                *(
+                    (child.id, child.token_usage)
+                    for child in self._known_child_sessions()
+                ),
+            ],
+            self._goal_rates,
         )
 
     def _subagent_pricing(self) -> SubagentPricing:
@@ -17548,6 +17694,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         """A compaction or a summary rewrites the history: queued prompts wait."""
         return self._defer_event_flush or self._summarizing
 
+    def queue_running_shell(self) -> bool:
+        return self._running_shells > 0
+
     async def _start_runtime_turn_uninterruptible(self, params: TurnStartParams) -> Any:
         """Finish the runtime turn-start call once begun, then report cancellation."""
         task = asyncio.ensure_future(harness_call(self._commands.start_turn(params)))
@@ -19842,6 +19991,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             await self.flush_events()
             before, after = _turns_around(history, anchor)
             await harness_call(cut())
+            # A cursor made since the rewind started names positions of the
+            # history the cut removed.
+            self._history_reset()
             # Right as the rewind lands, before anything a cancelled request
             # could stop: the follower then reconciles on its own task, until
             # the Session closes. The response does not wait for it: a read and
@@ -21205,7 +21357,11 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         self, params: SessionHistoryListParams
     ) -> SessionHistoryListResponse:
         if self._api_path is not None and params.session_id == self.session_id:
+            older = await self._api_path.list_older(params)
+            if older is not None:
+                return older
             return await self._history_windows.list(params, self._api_path.read_window)
+        _refuse_a_position_cursor(params)
         return await self._history_windows.list(
             params, partial(self._read_page_state, params.session_id)
         )
@@ -21275,6 +21431,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             without_probe(result.snapshot, history_limit),
             self.cwd,
             metadata=self._metadata,
+            runtime_type=self.runtime_host.runtime_type,
             pins=self._live_session_pins(),
             workspace_roots=self._workspace_roots(),
             scheduled_loops=self._scheduled_loops.snapshot(),
@@ -21450,6 +21607,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 else self._event_floor(params.session_id, snapshot.watermark)
             ),
             metadata=metadata,
+            runtime_type=self.runtime_host.runtime_type,
             workspace_roots=self._workspace_roots(),
             scheduled_loops=(),
             goal=None,
@@ -21519,6 +21677,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             self.cwd,
             event_id=self._event_id if event_id is None else event_id,
             metadata=self._numbered_metadata,
+            runtime_type=self.runtime_host.runtime_type,
             pins=self._live_session_pins(),
             worktree=self._public_worktree(),
             workspace_roots=self._workspace_roots(),
@@ -22052,9 +22211,15 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             return [], root_state
         with self._translating_goal_update():
             tokens = billable_tokens(root_state, self._known_child_sessions())
+            spend = self._goal_spend_now(root_state)
             used, time_ms = self._goal_clock.progress(active, tokens)
             try:
-                await self._goal.turn_progressed(active, tokens=used, time_ms=time_ms)
+                await self._goal.turn_progressed(
+                    active,
+                    tokens=used,
+                    time_ms=time_ms,
+                    spend=self._goal_clock.spent(active, spend),
+                )
             except Exception as exc:
                 # The goal and loop changes held meanwhile still go out below.
                 logger.exception("Goal bookkeeping failed", exc_info=exc)
@@ -22267,6 +22432,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 else self._event_floor(child_session_id, snapshot.watermark)
             ),
             metadata=metadata,
+            runtime_type=self.runtime_host.runtime_type,
             workspace_roots=self._workspace_roots(),
             scheduled_loops=(),
             goal=None,
@@ -22421,6 +22587,21 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
     ) -> PublicSessionState:
         self._goal_clock.observe_callbacks(bool(self._open_callbacks))
         tokens = billable_tokens(current, self._known_child_sessions())
+        # The spend before this update, for a turn that ran entirely within
+        # it: the root's previous usage and the subagents' current usage, as
+        # `billable_tokens(previous, ...)` counts its tokens. The meter books
+        # each usage once, however often seen.
+        spend_before = self._goal_spend.observe(
+            [
+                (self.session_id, previous.session.token_usage),
+                *(
+                    (child.id, child.token_usage)
+                    for child in self._known_child_sessions()
+                ),
+            ],
+            self._goal_rates,
+        )
+        spend = self._goal_spend_now(current)
         # Every turn is clocked from its start, so a goal the model creates
         # mid-turn is charged the whole turn.
         idle = (
@@ -22439,7 +22620,14 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             origin = self._host_turn_origins.get(turn.id, TurnOrigin.USER)
             started = turn.id not in self._goal_clock.turns
             if started:
-                self._start_goal_clock(turn, previous, previous_turns, tokens)
+                self._start_goal_clock(
+                    turn,
+                    previous,
+                    previous_turns,
+                    tokens,
+                    spend=spend,
+                    spend_before=spend_before,
+                )
             if idle:
                 if turn.status is not PublicTurnStatus.IN_PROGRESS:
                     self._goal_clock.forget(turn.id)
@@ -22447,8 +22635,8 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             await self._goal.track_turn(turn.id, origin, started=started)
             if turn.status is PublicTurnStatus.IN_PROGRESS:
                 continue
-            await self._end_goal_turn(turn, origin, current, tokens)
-        await self._settle_superseded_goal_turns(current, tokens)
+            await self._end_goal_turn(turn, origin, current, tokens, spend)
+        await self._settle_superseded_goal_turns(current, tokens, spend)
         if idle:
             return current
         active = self._session.active_turn_id
@@ -22456,7 +22644,12 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             origin = self._host_turn_origins.get(active, TurnOrigin.USER)
             await self._goal.track_turn(active, origin, started=False)
             used, time_ms = self._goal_clock.progress(active, tokens)
-            await self._goal.turn_progressed(active, tokens=used, time_ms=time_ms)
+            await self._goal.turn_progressed(
+                active,
+                tokens=used,
+                time_ms=time_ms,
+                spend=self._goal_clock.spent(active, spend),
+            )
         await self._goal.flush_notices()
         return current
 
@@ -22466,6 +22659,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         previous: PublicSessionState,
         previous_turns: Mapping[str, PublicTurn],
         tokens: int,
+        *,
+        spend: GoalSpend,
+        spend_before: GoalSpend,
     ) -> None:
         """Clock a turn seen for the first time.
 
@@ -22474,11 +22670,14 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         start and end times.
         """
         if turn.status is PublicTurnStatus.IN_PROGRESS or turn.id in previous_turns:
-            self._goal_clock.start(turn.id, tokens)
+            self._goal_clock.start(turn.id, tokens, spend=spend)
             return
         before = billable_tokens(previous, self._known_child_sessions())
         self._goal_clock.start(
-            turn.id, min(before, tokens), elapsed_s=_turn_duration_ms(turn) / 1000
+            turn.id,
+            min(before, tokens),
+            spend=spend_before,
+            elapsed_s=_turn_duration_ms(turn) / 1000,
         )
 
     def _goal_turns_to_settle(self, state: PublicSessionState) -> set[str]:
@@ -22517,6 +22716,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             return state
         shown = {turn.id: turn for turn in state.turns or []}
         tokens = billable_tokens(state, self._known_child_sessions())
+        spend = self._goal_spend_now(state)
         with self._translating_goal_update():
             for turn_id in sorted(pending):
                 turn = shown.get(turn_id)
@@ -22529,13 +22729,17 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                     )
                     # The counts kept from the last update before the gap stand.
                     spent = (0, 0)
+                    turn_spend = None
                 else:
                     spent = self._goal_clock.ended(
                         turn_id, tokens, duration_ms=_turn_duration_ms(turn)
                     )
+                    turn_spend = spend
                 origin = self._host_turn_origins.get(turn_id, TurnOrigin.USER)
                 try:
-                    await self._end_goal_turn(turn, origin, state, tokens, spent=spent)
+                    await self._end_goal_turn(
+                        turn, origin, state, tokens, turn_spend, spent=spent
+                    )
                 except Exception as exc:
                     logger.exception("Goal bookkeeping failed", exc_info=exc)
             await self._goal.flush_notices()
@@ -22551,7 +22755,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         )
 
     async def _settle_superseded_goal_turns(
-        self, current: PublicSessionState, tokens: int
+        self, current: PublicSessionState, tokens: int, spend: GoalSpend
     ) -> None:
         """End the clocked turns a newer turn replaced before their end was seen.
 
@@ -22574,7 +22778,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 status=PublicTurnStatus.INTERRUPTED,
                 started_at=0,
             )
-            await self._end_goal_turn(ended, origin, current, tokens)
+            await self._end_goal_turn(ended, origin, current, tokens, spend)
 
     async def _end_goal_turn(
         self,
@@ -22582,6 +22786,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         origin: TurnOrigin,
         current: PublicSessionState,
         tokens: int,
+        spend: GoalSpend | None,
         *,
         spent: tuple[int, int] | None = None,
     ) -> None:
@@ -22589,15 +22794,20 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
 
         ``spent`` replaces the live clock's count when the turn ended earlier
         than now; a turn's charge never goes below what it was last reported.
+        ``spend`` is the session's total spend now, None to keep the turn's
+        last reported spend.
         """
         used, time_ms = (
             self._goal_clock.progress(turn.id, tokens) if spent is None else spent
         )
+        turn_spend = None if spend is None else self._goal_clock.spent(turn.id, spend)
         # A clocked turn holds continuations back: it stays clocked until its
         # end has settled (it may stop the goal, and both steps yield), and is
         # forgotten even if that fails, so it never holds them back for good.
         try:
-            await self._goal.turn_progressed(turn.id, tokens=used, time_ms=time_ms)
+            await self._goal.turn_progressed(
+                turn.id, tokens=used, time_ms=time_ms, spend=turn_spend
+            )
             self._host_turn_origins.pop(turn.id, None)
             calls, succeeded, failed = count_tools(
                 turn_tool_effects(current.history or [], turn.id),
@@ -22692,6 +22902,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             cwd,
             event_id=self._event_id,
             metadata=metadata,
+            runtime_type=self.runtime_host.runtime_type,
             pins=self._live_session_pins() if record_root_telemetry else SessionPins(),
             worktree=self._public_worktree() if record_root_telemetry else None,
             projections=projections,
@@ -24678,6 +24889,20 @@ def _session_api_commands(
     return SessionApiCommands.local(session, host)
 
 
+def _refuse_a_position_cursor(params: SessionHistoryListParams) -> None:
+    """This route serves a Session the connection has not opened, which has only
+    latest windows and entry IDs for cursors: a cursor into its history reads
+    from the Session once it is open.
+    """
+    if params.cursor is not None and is_history_cursor(params.cursor):
+        raise SessionBackendError(
+            ProtocolErrorCode.STALE_CURSOR,
+            "The history cursor needs the Session open: read it again.",
+            data={"reason": "cursor_stale", "anchorCursor": None},
+            expected=True,
+        )
+
+
 def _session_api_path(
     adapter: UnifiedHarnessBackendAdapter, api: SessionApiCommands | None
 ) -> SessionApiPath | None:
@@ -25053,11 +25278,27 @@ def _mcp_stdio_defaults(context: UnifiedSessionContext) -> _MCPStdioDefaults | N
     return _MCPStdioDefaults(cwd=context.workspace.workspace.cwd, env=inherited)
 
 
+def _mcp_session_folder(context: UnifiedSessionContext) -> Path | None:
+    return None if context.workspace is None else context.workspace.workspace.cwd
+
+
+def _stdio_cwd(server: ResolvedMCPServerConfig, folder: Path | None) -> Path | None:
+    """The folder a stdio server starts in, for a session in ``folder``: its
+    config ``cwd``, a relative one taken under ``folder``, else ``folder``.
+    """
+    if server.transport != "stdio" or folder is None:
+        return server.cwd
+    if server.cwd is None:
+        return folder
+    return server.cwd if server.cwd.is_absolute() else folder / server.cwd
+
+
 def _harness_mcp_catalog(
     catalog: ResolvedMCPCatalog,
     tool_filter: MCPToolFilter | None,
     *,
     stdio: _MCPStdioDefaults | None = None,
+    session_folder: Path | None = None,
 ) -> HarnessResolvedMCPCatalog:
     """``stdio``, for a session with an environment of its own, fills what a
     stdio server's config leaves out. Both join the server's identity, so two
@@ -25065,9 +25306,7 @@ def _harness_mcp_catalog(
     """
 
     def cwd(server: ResolvedMCPServerConfig) -> Path | None:
-        if stdio is None or server.transport != "stdio" or server.cwd is not None:
-            return server.cwd
-        return stdio.cwd
+        return _stdio_cwd(server, session_folder if stdio is None else stdio.cwd)
 
     def env(server: ResolvedMCPServerConfig) -> Mapping[str, str]:
         if stdio is None or server.transport != "stdio":

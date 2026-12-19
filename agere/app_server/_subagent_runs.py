@@ -112,6 +112,12 @@ class SubagentPricing:
     root_alias: str | None
     root_prices: AgentStatsSnapshot
 
+    def model_of(self, called: Sequence[str]) -> ModelConfig | None:
+        """The configured model a child whose agent called ``called`` is priced
+        at, or None when it falls back to the root's rates.
+        """
+        return self._configured(called[0]) if len(called) == 1 else None
+
     def price(self, called: Sequence[str]) -> _Price:
         """The rates for a child whose agent called ``called``.
 

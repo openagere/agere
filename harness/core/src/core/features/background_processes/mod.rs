@@ -4,7 +4,7 @@ mod tools;
 use crate::core::tools::command_environment::CommandEnvironmentProfile;
 
 pub(crate) use settings::Mode;
-pub(crate) use tools::{explain_write_schema_error, is_sandbox_name, tools};
+pub(crate) use tools::{explain_write_schema_error, sandbox_names, tools};
 
 pub(crate) const NAMESPACE: &str = "process";
 pub(crate) const SEARCH_DESCRIPTION: &str =
@@ -23,7 +23,7 @@ pub(crate) fn prompt_section(
         r#"## Background processes
 
 Use background processes through the programmatic `tools.process` namespace when a command must keep running while you continue other work:
-- `tools.process.start` accepts the same command syntax as `tools.file_system.{tool_name}`.
+- `tools.process.start` takes one object, `{{ command, cwd?, env? }}`: `command` accepts the same command syntax as `tools.file_system.{tool_name}`, omit `cwd` to run in the current working directory (a relative `cwd` resolves from it), and `env` adds environment variables.
 - `tools.process.start` starts a command and returns a stable process ID immediately.
 - `tools.process.output` reads incremental output from a raw byte cursor: pass `cursor` set to the previous result's `nextCursor`, and set `waitMs` (at most {max_wait_ms}) to wait for new output or termination. `from: "end"` reads the current newest page without waiting. `hasMore` reports unread retained output and `truncatedBefore` reports discarded history.
 - Omitting `cursor` starts at byte 0. Already available bytes return immediately even with `waitMs`. For each poll use `const page = await tools.process.output({{ processId, cursor, waitMs: {max_wait_ms} }}); cursor = page.nextCursor;` Initialize `let cursor = 0` once per process and carry it across calls. Stop polling when `page.status !== "running" && !page.hasMore`.

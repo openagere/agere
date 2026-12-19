@@ -166,7 +166,11 @@ from agere.app_server._session_states import (
     SessionStatesWatch,
     followed_state,
 )
-from agere.app_server._storage_usage import StorageUsageService, touch_stale_marker
+from agere.app_server._storage_usage import (
+    DuplicateCleanOperationError,
+    StorageUsageService,
+    touch_stale_marker,
+)
 from agere.app_server._turns_in_flight import (
     ProcessView,
     held_roots,
@@ -305,7 +309,9 @@ from agere.app_server.protocol import (
     SetupStoreCredentialResponse,
     StoppedLeftTurnEntry,
     StoppedTurnInFlightEntry,
+    StorageLeftoversCleanCancelParams,
     StorageLeftoversCleanParams,
+    StorageLeftoversCleanProgressParams,
     StorageSessionKept,
     StorageSessionKeptReason,
     StorageSessionsDeleteParams,
@@ -3082,7 +3088,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             and self._initialization is InitializationState.INITIALIZED
             and isinstance(
                 params,
-                MCPAuthUrlParams | ImportJobUpdatedParams | StorageUsageUpdatedParams,
+                MCPAuthUrlParams
+                | ImportJobUpdatedParams
+                | StorageUsageUpdatedParams
+                | StorageLeftoversCleanProgressParams,
             )
         )
         if not self._connection_attached and not sessionless_notification:
@@ -3137,6 +3146,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self._stop_storage_updates = None
         if stop is not None:
             stop()
+        if self._storage_usage is not None:
+            self._storage_usage.cancel_owner_cleans(self)
 
     async def _dispatch_storage_usage(
         self, method: str, raw_params: dict[str, Any]
@@ -3157,7 +3168,17 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             return DispatchResult(await self._delete_stored_sessions(delete))
         if method == "storage/leftovers/clean":
             clean = validate_wire(StorageLeftoversCleanParams, raw_params)
-            return DispatchResult(await service.clean_leftovers(clean))
+            try:
+                return DispatchResult(
+                    await service.clean_leftovers(
+                        clean, owner=self, notify=self._route_notification
+                    )
+                )
+            except DuplicateCleanOperationError as exc:
+                raise RequestFailure(ProtocolErrorCode.CONFLICT, str(exc)) from exc
+        if method == "storage/leftovers/clean/cancel":
+            cancel = validate_wire(StorageLeftoversCleanCancelParams, raw_params)
+            return DispatchResult(service.cancel_clean_leftovers(cancel, owner=self))
         raise method_not_found(method)
 
     async def _delete_stored_sessions(

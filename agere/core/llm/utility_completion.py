@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 
 from agere.config_values import ThinkingLevel
@@ -50,6 +51,7 @@ async def run_utility_completion(  # noqa: PLR0913
     temperature: float | None = None,
     thinking: ThinkingLevel | None = None,
     http_transport_pool: object | None = None,
+    on_text: Callable[[str], Awaitable[None]] | None = None,
 ) -> str | None:
     """Run a single completion for a background utility task."""
     del launch_context, telemetry
@@ -88,6 +90,7 @@ async def run_utility_completion(  # noqa: PLR0913
         credentials=None
         if credentials is None
         else credentials.for_provider(provider.name),
+        on_text=on_text,
     )
     return result.text
 

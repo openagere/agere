@@ -4,6 +4,7 @@ from collections.abc import Iterable, Sequence
 import hashlib
 from typing import Literal, NamedTuple
 
+from agere.app_server._goal_cost import ModelRates
 from agere.app_server._skill_toggles import SkillToggles
 from agere.app_server.config import (
     ConfigView,
@@ -213,6 +214,7 @@ def _project_model_config(
         thinking_levels=thinking_levels,
         source=source,
         missing_api_key=missing_api_key,
+        cost_budget_available=ModelRates.of(model).priced,
     )
 
 

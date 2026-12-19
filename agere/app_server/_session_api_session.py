@@ -38,6 +38,7 @@ from agere.app_server._approval_prompts import (
     ShownApproval,
 )
 from agere.app_server._content_text import text_block_texts
+from agere.app_server._earlier_inputs import EarlierInputs
 from agere.app_server._provided_tools import USER_QUESTION
 from agere.app_server._session_api_projection import (
     USER_QUESTION_TITLE,
@@ -161,6 +162,16 @@ def _opened_at(details: Mapping[str, JsonValue], fallback: int) -> int:
     return opened_at if isinstance(opened_at, int) else fallback
 
 
+class StampedRead(SessionReadResponse):
+    """A read with the history generation the app server was in before it began.
+
+    Entry positions of the read are those of that generation: a cursor made
+    from it carries it, whatever the generation is when the cursor is made.
+    """
+
+    history_epoch: int
+
+
 class ApiSessionState:
     """One Session's state, from a read and then stream batches."""
 
@@ -176,6 +187,7 @@ class ApiSessionState:
         root: bool = True,
         read_projections: ReadProjections | None = None,
         inputs_from_history: bool = False,
+        earlier_inputs: EarlierInputs | None = None,
     ) -> None:
         """``approvals`` is set when the approval gate decides approvals.
         ``root`` says whether the Session is the root, the only one whose
@@ -200,10 +212,14 @@ class ApiSessionState:
             root=root,
             read_projections=read_projections,
             inputs_from_history=inputs_from_history,
+            earlier_inputs=earlier_inputs,
         )
         self._session: Session | None = None
         self._turn: TurnState | None = None
         self._read_active_turn_id: str | None = None
+        # The history generation the read that built this state was taken in,
+        # None for a state not built from one.
+        self.history_epoch: int | None = None
         self._callbacks: dict[str, _OpenCallback] = {}
         # The API callback ID of each question, by the ID clients know it by.
         self._question_ids: dict[str, str] = {}
@@ -232,6 +248,9 @@ class ApiSessionState:
         one (a read that asked for no Turns), only the active Turn's ID is known.
         """
         state = read.state
+        self.history_epoch = (
+            read.history_epoch if isinstance(read, StampedRead) else None
+        )
         entries = list(state.history.items) if state.history is not None else []
         self._session = state.session
         self._read_active_turn_id = state.active_turn_id

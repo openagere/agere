@@ -8,6 +8,7 @@ table below is the only place this Runtime states its capabilities.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from urllib.parse import urlsplit
 
 from agere_local_harness.protocol import (
     RustFixedImageCostRule,
@@ -82,7 +83,35 @@ def compile_route_profile(
 ) -> CompiledProfile:
     """Compile the profile of ``route`` (the active one by default) on ``config``."""
     model = (route or config.active_model).model
-    return compile_profile(model, adapter_capabilities(config), explicit)
+    return compile_profile(
+        model,
+        adapter_capabilities(config),
+        explicit,
+        mistral_public_api=is_public_mistral_api(config.base_url),
+    )
+
+
+# The servers of Mistral's public API, as the Mistral SDK lists them.
+_MISTRAL_API_HOSTS = frozenset({
+    "api.mistral.ai",
+    "api.eu.mistral.ai",
+    "api.us.mistral.ai",
+})
+
+
+def is_public_mistral_api(base_url: str) -> bool:
+    """Whether ``base_url`` is a public server of Mistral's API; a URL with no
+    readable origin is not one.
+    """
+    try:
+        parts = urlsplit(base_url)
+        return (
+            parts.scheme == "https"
+            and parts.hostname in _MISTRAL_API_HOSTS
+            and parts.port in {None, 443}
+        )
+    except ValueError:
+        return False
 
 
 def _rust_input_modality(modality: InputModality) -> RustInputModality:
@@ -108,6 +137,7 @@ def rust_model_facts(facts: ModelFacts) -> RustModelFacts:
         compaction_threshold_max=facts.compaction_threshold_max,
         input_modalities=rust_input_modalities(facts.input_modalities),
         image_cost=RustFixedImageCostRule(tokens=facts.image_cost.tokens),
+        max_images=facts.max_images,
     )
 
 

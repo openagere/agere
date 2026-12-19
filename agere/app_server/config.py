@@ -49,6 +49,10 @@ class ModelConfigView(ProtocolModel):
     # Set while the model's provider key cannot be resolved: the picker asks
     # for it before switching. None from an older server (ADR 0014).
     missing_api_key: MissingApiKeyView | None = None
+    # Whether a goal on this model can take a cost budget: the model has a
+    # configured price, the rule ``goal/set`` enforces. Absent from an older
+    # server, which also has no cost budget (ADR 0014): clients read it as false.
+    cost_budget_available: bool = False
 
 
 class ProxySettingsView(ProtocolModel):

@@ -175,7 +175,10 @@ impl Step {
 pub(crate) fn turn_outcome(state: &HarnessState) -> Option<&TurnOutcome> {
     match &state.turn {
         TurnState::Terminal { outcome, .. } => Some(outcome),
-        TurnState::Idle | TurnState::Compacting { .. } | TurnState::Active(_) => None,
+        TurnState::Idle
+        | TurnState::PostCompaction(_)
+        | TurnState::Compacting { .. }
+        | TurnState::Active(_) => None,
     }
 }
 
@@ -260,6 +263,7 @@ pub(crate) fn test_model_facts() -> ModelFacts {
         compaction_threshold_max: 238_144,
         input_modalities: vec![InputModality::Text, InputModality::Image],
         image_cost: ImageCostRule::Fixed { tokens: 8_192 },
+        max_images: None,
     }
 }
 
@@ -284,6 +288,7 @@ pub(crate) fn config() -> HarnessConfig {
             turn: TurnSettings {
                 max_iterations: Some(8),
                 max_identical_tool_failures: None,
+                post_compaction_context_percent: None,
                 output_limit_recovery: Default::default(),
             },
             context: ContextSettings {
@@ -296,6 +301,7 @@ pub(crate) fn config() -> HarnessConfig {
                 model_facts: test_model_facts(),
                 compaction_model_input_modalities: None,
                 compaction_model_window: None,
+                compaction_model_max_images: None,
                 instructions: Default::default(),
                 catalogs: Default::default(),
             },
@@ -309,6 +315,7 @@ pub(crate) fn config() -> HarnessConfig {
                     max_operations: 1024,
                     max_elapsed_ms: 60_000,
                     max_sleep_ms: 30_000,
+                    max_round_ms: None,
                 },
                 large_output: crate::core::features::large_output::Policy::Disabled,
                 subagents: SubagentMode::enabled(),
@@ -323,6 +330,7 @@ pub(crate) fn config() -> HarnessConfig {
                 }),
                 bash: Default::default(),
                 permissions: None,
+                sessions: Default::default(),
             },
             prompts: Default::default(),
         },
@@ -419,6 +427,7 @@ pub(crate) fn awaiting_action_id(state: &HarnessState) -> String {
     };
     match &active.phase {
         ActivePhase::AwaitingCompletion { action_id } => action_id.clone(),
+        ActivePhase::PostCompaction(hook) => hook.id(),
         ActivePhase::AwaitingCompaction { pending } => pending.action_id().to_string(),
         ActivePhase::AwaitingHook { pending } => pending.action_id().to_string(),
         ActivePhase::AwaitingToolBatch { batch, .. } => batch

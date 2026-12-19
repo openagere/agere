@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
@@ -6,11 +8,12 @@ use crate::core::features::compaction::{
     CompactionTrigger, PartialSummary, PendingCompaction, Prompts as CompactionPrompts,
 };
 use crate::core::features::repeated_tool_failure::ProgramCalls;
-use crate::core::hooks::{HookContextMessage, HookPoint, hook_action_id};
+use crate::core::hooks::{HookContextMessage, HookContextUsage, HookPoint, hook_action_id};
 use crate::core::model_context::{ModelContext, normalize_images};
 use crate::core::state::{ActivePhase, ActiveTurn, TurnState};
 use crate::core::step_protocol::ToolDefinition;
 use crate::core::turn::{PendingLifecycleHook, TurnOutcome};
+use crate::core::wire::completion::CompletionCandidate;
 use crate::core::wire::completion::validate_token_usage;
 use crate::core::wire::content::{ContentBlock, validate_non_empty_content};
 use crate::core::wire::message::StoredMessage;
@@ -31,6 +34,11 @@ pub(super) struct CompactionRestore<'a> {
     pub prompts: &'a CompactionPrompts,
 }
 
+/// Measures what a pending `post_llm_call` or `post_agent_turn` hook reads of the restored
+/// context, which the checkpoint does not keep, from the hook's candidate.
+pub(super) type MeasureReplyContext<'a> =
+    &'a dyn Fn(&CompletionCandidate) -> Result<HookContextUsage, String>;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(transparent)]
 pub(super) struct CheckpointTurnState(CheckpointTurnStateRepr);
@@ -39,6 +47,9 @@ pub(super) struct CheckpointTurnState(CheckpointTurnStateRepr);
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum CheckpointTurnStateRepr {
+    PostCompaction {
+        pending: Box<CheckpointPostCompaction>,
+    },
     Idle,
     Compacting {
         compaction_id: String,
@@ -73,6 +84,10 @@ enum CheckpointTurnStateRepr {
         input_reduced: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         program_calls: Vec<ProgramCalls>,
+        /// Omitted when empty. A checkpoint written before the field existed restores it empty,
+        /// so the Turn's next search prints the guidance again.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        connector_guidance_shown: BTreeSet<String>,
     },
     Terminal {
         turn_id: String,
@@ -84,6 +99,11 @@ impl CheckpointTurnState {
     pub(super) fn capture(turn: &TurnState) -> Result<Self, String> {
         match turn {
             TurnState::Idle => Ok(Self(CheckpointTurnStateRepr::Idle)),
+            TurnState::PostCompaction(pending) => {
+                Ok(Self(CheckpointTurnStateRepr::PostCompaction {
+                    pending: Box::new(CheckpointPostCompaction::capture(pending)),
+                }))
+            }
             TurnState::Compacting { pending } => {
                 let trigger = pending.between_turns_trigger().ok_or_else(|| {
                     "between-turn compaction contains an in-turn continuation".to_string()
@@ -114,6 +134,7 @@ impl CheckpointTurnState {
                     delivered_steering: active.delivered_steering,
                     input_reduced: active.input_reduced,
                     program_calls: active.program_calls.clone(),
+                    connector_guidance_shown: active.connector_guidance_shown.clone(),
                 }))
             }
             TurnState::Terminal { turn_id, outcome } => {
@@ -139,8 +160,12 @@ impl CheckpointTurnState {
         self,
         context: &ModelContext,
         compaction: CompactionRestore<'_>,
+        measure_reply: MeasureReplyContext<'_>,
     ) -> Result<TurnState, String> {
         match self.0 {
+            CheckpointTurnStateRepr::PostCompaction { pending } => {
+                Ok(TurnState::PostCompaction(Box::new(pending.restore()?)))
+            }
             CheckpointTurnStateRepr::Idle => Ok(TurnState::Idle),
             CheckpointTurnStateRepr::Compacting {
                 compaction_id,
@@ -169,6 +194,7 @@ impl CheckpointTurnState {
                 delivered_steering,
                 input_reduced,
                 program_calls,
+                connector_guidance_shown,
             } => {
                 if !matches!(queued, CheckpointQueuedTurn::Empty) {
                     return Err("checkpoint contains pending queued requests; resume with the previous build before upgrading".to_string());
@@ -177,7 +203,8 @@ impl CheckpointTurnState {
                 if turn_id.trim().is_empty() {
                     return Err("active checkpoint turn ID must not be empty".to_string());
                 }
-                let phase = phase.restore(&turn_id, iterations, context, compaction)?;
+                let phase =
+                    phase.restore(&turn_id, iterations, context, compaction, measure_reply)?;
                 Ok(TurnState::Active(ActiveTurn {
                     turn_id,
                     iterations,
@@ -185,10 +212,13 @@ impl CheckpointTurnState {
                     pending_context: restore_pending_context(pending_context)?,
                     model_input_ready,
                     output_limit_retries,
+                    // Not saved: a restored turn starts the count again.
+                    text_tool_call_retries: 0,
                     output_type,
                     delivered_steering,
                     input_reduced,
                     program_calls,
+                    connector_guidance_shown,
                 }))
             }
             CheckpointTurnStateRepr::Terminal { turn_id, outcome } => {
@@ -360,6 +390,70 @@ impl CheckpointCompactionProjection {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct CheckpointPostCompaction {
+    input: CheckpointPostCompactionInput,
+    bindings: Vec<String>,
+    usage: Option<CheckpointTokenUsage>,
+    summary_action_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct CheckpointPostCompactionInput {
+    compaction_id: String,
+    trigger: CheckpointCompactionTrigger,
+    attempt: u32,
+    summary: String,
+    tokens_before: u64,
+    tokens_after: u64,
+    compaction_threshold: Option<u64>,
+}
+
+impl CheckpointPostCompaction {
+    fn capture(hook: &crate::core::hooks::PendingPostCompaction) -> Self {
+        let input = &hook.input;
+        Self {
+            input: CheckpointPostCompactionInput {
+                compaction_id: input.compaction_id.clone(),
+                trigger: CheckpointCompactionTrigger::capture(input.trigger),
+                attempt: input.attempt,
+                summary: input.summary.clone(),
+                tokens_before: input.tokens_before,
+                tokens_after: input.tokens_after,
+                compaction_threshold: input.compaction_threshold,
+            },
+            bindings: hook.bindings.clone(),
+            usage: hook.usage.as_ref().map(CheckpointTokenUsage::capture),
+            summary_action_id: hook.summary_action_id.clone(),
+        }
+    }
+
+    fn restore(self) -> Result<crate::core::hooks::PendingPostCompaction, String> {
+        let input = self.input;
+        validate_identity(&input.compaction_id, "compaction ID")?;
+        validate_identity(&self.summary_action_id, "summary action ID")?;
+        if input.attempt == 0 || input.summary.is_empty() {
+            return Err("invalid post-compaction attempt or summary".to_string());
+        }
+        Ok(crate::core::hooks::PendingPostCompaction {
+            input: crate::core::hooks::PostCompactionInput {
+                compaction_id: input.compaction_id,
+                trigger: input.trigger.restore(),
+                attempt: input.attempt,
+                summary: input.summary,
+                tokens_before: input.tokens_before,
+                tokens_after: input.tokens_after,
+                compaction_threshold: input.compaction_threshold,
+            },
+            bindings: self.bindings,
+            usage: self.usage.map(CheckpointTokenUsage::restore),
+            summary_action_id: self.summary_action_id,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 enum CheckpointCompactionTrigger {
     #[serde(rename = "manual")]
@@ -388,6 +482,9 @@ impl CheckpointCompactionTrigger {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum CheckpointActivePhase {
+    PostCompaction {
+        pending: Box<CheckpointPostCompaction>,
+    },
     AwaitingCompletion {
         action_id: String,
     },
@@ -408,6 +505,9 @@ impl CheckpointActivePhase {
         match phase {
             ActivePhase::AwaitingCompletion { action_id } => Ok(Self::AwaitingCompletion {
                 action_id: action_id.clone(),
+            }),
+            ActivePhase::PostCompaction(pending) => Ok(Self::PostCompaction {
+                pending: Box::new(CheckpointPostCompaction::capture(pending)),
             }),
             ActivePhase::AwaitingCompaction { pending } => {
                 let Some((pending_turn_id, pending_iterations)) = pending.in_turn_identity() else {
@@ -441,10 +541,14 @@ impl CheckpointActivePhase {
         iterations: u32,
         context: &ModelContext,
         compaction: CompactionRestore<'_>,
+        measure_reply: MeasureReplyContext<'_>,
     ) -> Result<ActivePhase, String> {
         match self {
             Self::AwaitingCompletion { action_id } => {
                 Ok(ActivePhase::AwaitingCompletion { action_id })
+            }
+            Self::PostCompaction { pending } => {
+                Ok(ActivePhase::PostCompaction(Box::new(pending.restore()?)))
             }
             Self::AwaitingCompaction {
                 compaction_id,
@@ -461,7 +565,7 @@ impl CheckpointActivePhase {
                 batch: batch.restore(super::tool_batch_calls_from_context(context)?)?,
             }),
             Self::AwaitingHook { pending } => Ok(ActivePhase::AwaitingHook {
-                pending: pending.restore(turn_id)?,
+                pending: pending.restore(turn_id, measure_reply)?,
             }),
         }
     }
@@ -633,6 +737,7 @@ impl CheckpointPendingLifecycleHook {
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
+                context: _,
             } => {
                 validate_derived_hook_action_id(
                     action_id,
@@ -650,6 +755,7 @@ impl CheckpointPendingLifecycleHook {
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
+                context: _,
             } => {
                 validate_derived_hook_action_id(
                     action_id,
@@ -665,7 +771,11 @@ impl CheckpointPendingLifecycleHook {
         }
     }
 
-    fn restore(self, active_turn_id: &str) -> Result<PendingLifecycleHook, String> {
+    fn restore(
+        self,
+        active_turn_id: &str,
+        measure_reply: MeasureReplyContext<'_>,
+    ) -> Result<PendingLifecycleHook, String> {
         match self {
             Self::PreAgentTurn {
                 hook_binding_ids,
@@ -704,22 +814,30 @@ impl CheckpointPendingLifecycleHook {
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
-            } => Ok(PendingLifecycleHook::PostLlmCall {
-                action_id: hook_action_id(&completion_action_id, HookPoint::PostLlmCall),
-                hook_binding_ids,
-                completion_action_id,
-                candidate: candidate.restore()?,
-            }),
+            } => {
+                let candidate = candidate.restore()?;
+                Ok(PendingLifecycleHook::PostLlmCall {
+                    action_id: hook_action_id(&completion_action_id, HookPoint::PostLlmCall),
+                    hook_binding_ids,
+                    completion_action_id,
+                    context: measure_reply(&candidate)?,
+                    candidate,
+                })
+            }
             Self::PostAgentTurn {
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
-            } => Ok(PendingLifecycleHook::PostAgentTurn {
-                action_id: hook_action_id(&completion_action_id, HookPoint::PostAgentTurn),
-                hook_binding_ids,
-                completion_action_id,
-                candidate: candidate.restore()?,
-            }),
+            } => {
+                let candidate = candidate.restore()?;
+                Ok(PendingLifecycleHook::PostAgentTurn {
+                    action_id: hook_action_id(&completion_action_id, HookPoint::PostAgentTurn),
+                    hook_binding_ids,
+                    completion_action_id,
+                    context: measure_reply(&candidate)?,
+                    candidate,
+                })
+            }
         }
     }
 }

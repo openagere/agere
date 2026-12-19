@@ -69,6 +69,7 @@ from agere.app_server._effect_models import (
     effect_input_json as effect_input_json,
 )
 from agere.app_server._model import ProtocolModel
+from agere.app_server._session_capabilities import SessionCapabilities
 from agere.config_values import ThinkingLevel
 from agere.permissions import PathGrantScope, RequiredPermission
 from agere.questions import (
@@ -1087,6 +1088,29 @@ type GoalNoticeEvent = Literal[
 ]
 
 
+class GoalModelCost(ProtocolModel):
+    """One model's share of a goal's estimated cost."""
+
+    # The model's display name, else its alias.
+    model: str
+    # None when the model has no configured rates: its usage is not counted.
+    amount_usd: float | None = None
+
+
+class GoalCost(ProtocolModel):
+    """A goal's estimated cost, from the configured rates of the models it used.
+
+    Only present once a model with configured rates was used: a goal that only
+    used unpriced models has no cost rather than a misleading $0.
+    """
+
+    amount_usd: float
+    # Some model used has no configured rates: its usage is not counted.
+    is_partial: bool = False
+    # Every model used, priced or not, in first-used order.
+    models: list[GoalModelCost] = Field(default_factory=list)
+
+
 class GoalNoticeDetail(ProtocolModel):
     """A goal event the transcript shows where it happened."""
 
@@ -1112,6 +1136,15 @@ class GoalNoticeDetail(ProtocolModel):
     # On the goal's first ``continued``: ``session/rewind`` can take the
     # goal's ``set`` notice, to go back to before the goal.
     starts_goal: bool | None = None
+    # The goal's estimated cost at this point, when it has one.
+    cost: GoalCost | None = Field(default=None, exclude_if=lambda value: value is None)
+    cost_budget_usd: float | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # As in ``PublicGoal``, at this point.
+    reached_budget: GoalBudget | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class UnreadableEntryNoticeDetail(ProtocolModel):
@@ -1335,6 +1368,13 @@ class PublicSession(ProtocolModel):
     # Set when the session can be read and forked here but takes no turn;
     # omitted otherwise so old clients and old servers keep working (ADR 0014).
     read_only_reason: ReadOnlyReason | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # What the session supports, whichever runtime runs it. Carried by the
+    # states a session is opened or read with, not by listing rows; omitted
+    # otherwise so old clients and old servers keep working (ADR 0014): a client
+    # without it gates nothing and lets the server refuse.
+    capabilities: SessionCapabilities | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -1570,6 +1610,13 @@ class GoalStatus(StrEnum):
     USAGE_LIMITED = auto()
 
 
+class GoalBudget(StrEnum):
+    """The budget that stopped a ``budget_limited`` goal."""
+
+    TOKEN = auto()
+    COST = auto()
+
+
 class GoalStatusReason(StrEnum):
     """Why a goal left ``active``; ``None`` on a goal the user set active."""
 
@@ -1596,3 +1643,15 @@ class PublicGoal(ProtocolModel):
     time_used_seconds: int = 0
     created_at: int
     updated_at: int
+    # Estimated from the configured rates of the models the goal used; omitted
+    # until one of them has rates.
+    cost: GoalCost | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The spend limit in US dollars, checked against ``cost``; omitted when unset.
+    cost_budget_usd: float | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # On a ``budget_limited`` goal, the budget that stopped it, recorded when
+    # it stopped: the token budget when it reached both. Omitted otherwise.
+    reached_budget: GoalBudget | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )

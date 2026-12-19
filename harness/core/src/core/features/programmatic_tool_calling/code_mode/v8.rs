@@ -43,6 +43,7 @@ use super::EvaluationOutcome as TypeScriptRunResult;
 use super::EvaluationRequest;
 #[cfg(test)]
 use crate::core::features::programmatic_tool_calling::ProgrammaticName;
+use crate::core::features::programmatic_tool_calling::RoundCut;
 use crate::core::features::programmatic_tool_calling::TypeScriptTool;
 use crate::core::features::programmatic_tool_calling::model::PartialEvaluation;
 use crate::core::features::programmatic_tool_calling::model::ToolState;
@@ -53,7 +54,8 @@ use crate::core::step_protocol::DeterminismContext;
 use crate::core::tools::arguments::{ArgumentsRejection, validate_arguments};
 
 static INITIALIZE_V8: Once = Once::new();
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const DEFAULT_TIMEOUT: Duration = super::super::settings::DEFAULT_ROUND_DEADLINE;
 const INITIAL_HEAP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEAP_BYTES: usize = 16 * 1024 * 1024;
 /// Largest program source that is evaluated, measured in V8's string
@@ -98,7 +100,7 @@ const ARRAY_BUFFER_ALIGNMENT: usize = 16;
 /// an isolate exists.
 ///
 /// Evaluations wait for each other instead of running in parallel. Most finish
-/// in milliseconds; one that runs until `DEFAULT_TIMEOUT` delays the others by
+/// in milliseconds; one that runs until its round deadline delays the others by
 /// at most that long.
 const MAX_LIVE_ISOLATES: usize = 1;
 /// Longest time an evaluation waits for an isolate permit. Each permit is held
@@ -148,8 +150,17 @@ impl IsolatePermits {
         }
     }
 
-    fn acquire(&self) -> Result<IsolatePermit<'_>, String> {
-        let deadline = Instant::now() + self.wait_timeout;
+    /// Waits for a permit until `round_end` or for `wait_timeout`, whichever
+    /// comes first. `None` when the round's deadline passes first: the
+    /// program stops with the round's execution-limit error, as if it had
+    /// run that long.
+    fn acquire_before(&self, round_end: Instant) -> Result<Option<IsolatePermit<'_>>, String> {
+        let now = Instant::now();
+        if now >= round_end {
+            return Ok(None);
+        }
+        let wait_end = now + self.wait_timeout;
+        let deadline = wait_end.min(round_end);
         let mut state = self.state();
         let ticket = state.next_ticket;
         state.next_ticket += 1;
@@ -160,13 +171,16 @@ impl IsolatePermits {
                 state.live += 1;
                 // The next waiter may also fit under the limit.
                 self.released.notify_all();
-                return Ok(IsolatePermit { permits: self });
+                return Ok(Some(IsolatePermit { permits: self }));
             }
             let now = Instant::now();
             if now >= deadline {
                 state.waiting.retain(|waiting| *waiting != ticket);
                 // This waiter may have been first in line.
                 self.released.notify_all();
+                if deadline < wait_end {
+                    return Ok(None);
+                }
                 return Err(format!(
                     "TypeScript execution waited {:?} for an isolate; the process runs at most {} at once",
                     self.wait_timeout, self.limit
@@ -178,6 +192,13 @@ impl IsolatePermits {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+
+    #[cfg(test)]
+    fn acquire(&self) -> Result<IsolatePermit<'_>, String> {
+        let no_round_end = Instant::now() + self.wait_timeout + Duration::from_secs(1);
+        self.acquire_before(no_round_end)
+            .map(|permit| permit.expect("the wait ends before the round"))
     }
 
     #[cfg(test)]
@@ -437,31 +458,35 @@ macro_rules! v8_exception_result {
 }
 
 pub(super) fn evaluate(request: EvaluationRequest<'_>) -> Result<TypeScriptRunResult, String> {
-    run_typescript_with_permits(request, DEFAULT_TIMEOUT, &ISOLATE_PERMITS)
-}
-
-#[cfg(test)]
-fn run_typescript_with_timeout(
-    request: EvaluationRequest<'_>,
-    timeout: Duration,
-) -> Result<TypeScriptRunResult, String> {
-    run_typescript_with_permits(request, timeout, &ISOLATE_PERMITS)
+    run_typescript_with_permits(request, &ISOLATE_PERMITS)
 }
 
 /// Runs a program in fresh isolates, one per validation replay. Each isolate
 /// holds a permit from `permits` from before it is created until it is
-/// disposed. The wait for a permit does not count toward `timeout`, which
-/// bounds only execution.
+/// disposed. `request.deadline` bounds all the replays together, including
+/// the waits for a permit and the time spent building their sources,
+/// creating and disposing their isolates and validating tool arguments: each
+/// isolate runs only for what is left.
 fn run_typescript_with_permits(
     request: EvaluationRequest<'_>,
-    timeout: Duration,
     permits: &IsolatePermits,
 ) -> Result<TypeScriptRunResult, String> {
+    let deadline = request.deadline;
     let transpiled = match transpile(&request.partial_evaluation.code) {
         Ok(code) => code,
         Err(error) => return Ok(error_result("SyntaxError", error)),
     };
     let mut evaluation = request.partial_evaluation.clone();
+    // Whether the program ran in this round. A deadline that passes before it
+    // does was spent by other work, not by the program.
+    let mut ran = false;
+    let out_of_time = |tool_state, ran| {
+        if ran {
+            deadline_result(tool_state, deadline.limit())
+        } else {
+            no_time_left_result(tool_state, deadline.limit())
+        }
+    };
     for _ in 0..=request.max_program_operations {
         let source = match build_source(&evaluation, &request, &transpiled) {
             Ok(source) => source,
@@ -474,7 +499,9 @@ fn run_typescript_with_permits(
         initialize_v8();
         // Declared before the isolate so that it is dropped after the isolate
         // is disposed.
-        let _permit = permits.acquire()?;
+        let Some(_permit) = permits.acquire_before(deadline.at())? else {
+            return Ok(out_of_time(evaluation.tool_state, ran));
+        };
         let array_buffer_budget = ArrayBufferBudget::new();
         let params = v8::CreateParams::default()
             .heap_limits(INITIAL_HEAP_BYTES, MAX_HEAP_BYTES)
@@ -487,7 +514,12 @@ fn run_typescript_with_permits(
             isolate_handle: isolate_handle.clone(),
         };
         let mut isolate = HeapLimitedIsolate::new(isolate, &heap_limit_monitor);
-        let _watchdog = ExecutionWatchdog::start(isolate_handle, timeout);
+        let remaining = deadline.time_left();
+        if remaining.is_zero() {
+            return Ok(out_of_time(evaluation.tool_state, ran));
+        }
+        let _watchdog = ExecutionWatchdog::start(isolate_handle, remaining);
+        ran = true;
         let result = execute(isolate.isolate_mut(), &source);
         let stopped = isolate.isolate_mut().remove_slot::<StoppedProgram>();
         let memory_limit_reached = isolate.limit_reached();
@@ -499,7 +531,7 @@ fn run_typescript_with_permits(
         }
         // The process safety deadline is the only error `execute` returns.
         let Ok(result) = result else {
-            return Ok(deadline_result(evaluation.tool_state, timeout));
+            return Ok(deadline_result(evaluation.tool_state, deadline.limit()));
         };
         let TypeScriptRunResult::PartialEvaluation {
             mut partial_evaluation,
@@ -1127,11 +1159,35 @@ fn deadline_result(tool_state: Vec<ToolState>, timeout: Duration) -> TypeScriptR
         stderr: None,
         tool_state,
         log_positions: Vec::new(),
-        result: CodeResult::Error {
+        result: CodeResult::RoundCut {
+            cut: RoundCut::RanPastDeadline,
             error: json!({
                 "name": "ExecutionTimeoutError",
                 "message": format!(
                     "run_typescript exceeded its {timeout_s} s execution limit. Each time tool results arrive, the program runs again from the start and replays the earlier calls, so the limit covers all the work before the next new tool call. Do less computation in one run_typescript call, or split the work across multiple run_typescript calls."
+                ),
+            }),
+        },
+    }
+}
+
+/// The deadline passed before the program ran in this round: earlier
+/// programs of the same Host step, or the wait for a free isolate, used it.
+/// The same error name as [`deadline_result`] and a cut round of its own
+/// kind, with a message that does not send the model to rewrite working code.
+fn no_time_left_result(tool_state: Vec<ToolState>, timeout: Duration) -> TypeScriptRunResult {
+    let timeout_s = timeout.as_secs_f64();
+    TypeScriptRunResult::CodeResult {
+        stdout: None,
+        stderr: None,
+        tool_state,
+        log_positions: Vec::new(),
+        result: CodeResult::RoundCut {
+            cut: RoundCut::NoTimeLeft,
+            error: json!({
+                "name": "ExecutionTimeoutError",
+                "message": format!(
+                    "run_typescript had no time left to run: other work before it, such as earlier programs in the same step or the wait for a free sandbox, used up its {timeout_s} s execution limit. The program was not at fault: run it again unchanged. If it stops at the same point again, split the work across multiple run_typescript calls."
                 ),
             }),
         },
@@ -1795,6 +1851,299 @@ const RUNTIME_TEMPLATE: &str = r#"
       return __runDurableSync(function () { return __timeUnixMs; });
     },
   });
+  // The WHATWG text and base64 codecs: TextEncoder, TextDecoder (UTF-8 only),
+  // atob() and btoa(). They do no I/O and their output depends only on their
+  // input, so replay needs no record of them. Output strings are built from
+  // fixed-size chunks so that a large input costs no more than its result.
+  const __fromCharCode = String.fromCharCode;
+  const __reflectApply = Reflect.apply;
+  const __isArrayBufferView = ArrayBuffer.isView;
+  // A brand check that runs no user code: `instanceof` would call a
+  // user-defined `Symbol.hasInstance` with the original, unguarded
+  // ArrayBuffer constructor as `this`.
+  const __arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
+  function __arrayBufferLength(value) {
+    try {
+      return __reflectApply(__arrayBufferByteLength, value, []);
+    } catch {
+      return undefined;
+    }
+  }
+  function __codeUnitWriter() {
+    const units = new Uint16Array(8192);
+    let length = 0;
+    let text = "";
+    return {
+      push(unit) {
+        units[length] = unit;
+        length += 1;
+        if (length === units.length) {
+          text += __reflectApply(__fromCharCode, null, units);
+          length = 0;
+        }
+      },
+      finish() {
+        const rest = length === 0 ? "" : __reflectApply(__fromCharCode, null, units.slice(0, length));
+        const result = text + rest;
+        text = "";
+        length = 0;
+        return result;
+      },
+    };
+  }
+  function __invalidCharacterError(message) {
+    const error = new Error(message);
+    error.name = "InvalidCharacterError";
+    return error;
+  }
+  const __base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const __base64Values = new Uint8Array(128).fill(255);
+  for (let index = 0; index < __base64Alphabet.length; index += 1) {
+    __base64Values[__base64Alphabet.charCodeAt(index)] = index;
+  }
+  globalThis.atob = function atob(data) {
+    if (arguments.length === 0) throw new TypeError("atob() requires one argument.");
+    let text = String(data).replace(/[\t\n\f\r ]/g, "");
+    if (text.length % 4 === 0) text = text.replace(/==?$/, "");
+    if (/[-_]/.test(text)) {
+      throw __invalidCharacterError(
+        "atob() received base64url ('-' or '_'). Replace '-' with '+' and '_' with '/' first.",
+      );
+    }
+    if (text.length % 4 === 1) {
+      throw __invalidCharacterError("atob() received a string that is not valid base64.");
+    }
+    const output = __codeUnitWriter();
+    let bits = 0;
+    let bitCount = 0;
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      const value = code < 128 ? __base64Values[code] : 255;
+      if (value === 255) {
+        throw __invalidCharacterError("atob() received a string that is not valid base64.");
+      }
+      bits = ((bits << 6) | value) & 0xffffff;
+      bitCount += 6;
+      if (bitCount >= 8) {
+        bitCount -= 8;
+        output.push((bits >> bitCount) & 0xff);
+      }
+    }
+    return output.finish();
+  };
+  globalThis.btoa = function btoa(data) {
+    if (arguments.length === 0) throw new TypeError("btoa() requires one argument.");
+    const text = String(data);
+    const output = __codeUnitWriter();
+    for (let index = 0; index < text.length; index += 3) {
+      const first = text.charCodeAt(index);
+      const second = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
+      const third = index + 2 < text.length ? text.charCodeAt(index + 2) : 0;
+      if (first > 0xff || second > 0xff || third > 0xff) {
+        throw __invalidCharacterError(
+          "btoa() accepts only characters up to U+00FF. Encode the text to UTF-8 bytes with TextEncoder first.",
+        );
+      }
+      const triple = (first << 16) | (second << 8) | third;
+      output.push(__base64Alphabet.charCodeAt(triple >> 18));
+      output.push(__base64Alphabet.charCodeAt((triple >> 12) & 63));
+      output.push(index + 1 < text.length ? __base64Alphabet.charCodeAt((triple >> 6) & 63) : 61);
+      output.push(index + 2 < text.length ? __base64Alphabet.charCodeAt(triple & 63) : 61);
+    }
+    return output.finish();
+  };
+  // The code point at `index`, with a lone surrogate read as U+FFFD.
+  function __codePointAt(text, index) {
+    const unit = text.charCodeAt(index);
+    if (unit < 0xd800 || unit > 0xdfff) return unit;
+    if (unit <= 0xdbff && index + 1 < text.length) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) return 0x10000 + ((unit - 0xd800) << 10) + (next - 0xdc00);
+    }
+    return 0xfffd;
+  }
+  function __utf8Length(codePoint) {
+    if (codePoint < 0x80) return 1;
+    if (codePoint < 0x800) return 2;
+    if (codePoint < 0x10000) return 3;
+    return 4;
+  }
+  function __writeUtf8(codePoint, bytes, offset) {
+    if (codePoint < 0x80) {
+      bytes[offset] = codePoint;
+    } else if (codePoint < 0x800) {
+      bytes[offset] = 0xc0 | (codePoint >> 6);
+      bytes[offset + 1] = 0x80 | (codePoint & 63);
+    } else if (codePoint < 0x10000) {
+      bytes[offset] = 0xe0 | (codePoint >> 12);
+      bytes[offset + 1] = 0x80 | ((codePoint >> 6) & 63);
+      bytes[offset + 2] = 0x80 | (codePoint & 63);
+    } else {
+      bytes[offset] = 0xf0 | (codePoint >> 18);
+      bytes[offset + 1] = 0x80 | ((codePoint >> 12) & 63);
+      bytes[offset + 2] = 0x80 | ((codePoint >> 6) & 63);
+      bytes[offset + 3] = 0x80 | (codePoint & 63);
+    }
+  }
+  class TextEncoder {
+    get encoding() {
+      return "utf-8";
+    }
+    encode(input = "") {
+      const text = String(input);
+      let byteLength = 0;
+      for (let index = 0; index < text.length; index += 1) {
+        const codePoint = __codePointAt(text, index);
+        if (codePoint > 0xffff) index += 1;
+        byteLength += __utf8Length(codePoint);
+      }
+      const bytes = new Uint8Array(byteLength);
+      let offset = 0;
+      for (let index = 0; index < text.length; index += 1) {
+        const codePoint = __codePointAt(text, index);
+        if (codePoint > 0xffff) index += 1;
+        __writeUtf8(codePoint, bytes, offset);
+        offset += __utf8Length(codePoint);
+      }
+      return bytes;
+    }
+    encodeInto(source, destination) {
+      if (!(destination instanceof Uint8Array)) {
+        throw new TypeError("TextEncoder.encodeInto() expects a Uint8Array destination.");
+      }
+      const text = String(source);
+      let read = 0;
+      let written = 0;
+      while (read < text.length) {
+        const codePoint = __codePointAt(text, read);
+        const size = __utf8Length(codePoint);
+        if (written + size > destination.length) break;
+        __writeUtf8(codePoint, destination, written);
+        written += size;
+        read += codePoint > 0xffff ? 2 : 1;
+      }
+      return { read, written };
+    }
+  }
+  const __utf8Labels = ["unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "utf-8", "utf8", "x-unicode20utf8"];
+  class TextDecoder {
+    #fatal;
+    #ignoreBOM;
+    #pending = { codePoint: 0, needed: 0, seen: 0, lower: 0x80, upper: 0xbf };
+    #bomChecked = false;
+    #doNotFlush = false;
+    constructor(label = "utf-8", options = {}) {
+      const name = String(label).replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase();
+      if (!__utf8Labels.includes(name)) {
+        throw new RangeError(`The "${label}" encoding is not supported in the sandbox. TextDecoder supports only UTF-8.`);
+      }
+      this.#fatal = Boolean(options && options.fatal);
+      this.#ignoreBOM = Boolean(options && options.ignoreBOM);
+    }
+    get encoding() {
+      return "utf-8";
+    }
+    get fatal() {
+      return this.#fatal;
+    }
+    get ignoreBOM() {
+      return this.#ignoreBOM;
+    }
+    decode(input, options = {}) {
+      let bytes;
+      const bufferLength = __arrayBufferLength(input);
+      if (input === undefined || bufferLength === 0) {
+        bytes = new Uint8Array(0);
+      } else if (bufferLength !== undefined) {
+        bytes = new Uint8Array(input);
+      } else if (__isArrayBufferView(input)) {
+        bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      } else {
+        throw new TypeError("TextDecoder.decode() expects an ArrayBuffer or a typed array.");
+      }
+      const stream = Boolean(options && options.stream);
+      if (!this.#doNotFlush) {
+        this.#resetSequence();
+        this.#bomChecked = false;
+      }
+      this.#doNotFlush = stream;
+      const state = this.#pending;
+      const output = __codeUnitWriter();
+      const emit = (codePoint) => {
+        if (!this.#bomChecked) {
+          this.#bomChecked = true;
+          if (codePoint === 0xfeff && !this.#ignoreBOM) return;
+        }
+        if (codePoint > 0xffff) {
+          const offset = codePoint - 0x10000;
+          output.push(0xd800 + (offset >> 10));
+          output.push(0xdc00 + (offset & 0x3ff));
+        } else {
+          output.push(codePoint);
+        }
+      };
+      const fail = () => {
+        if (this.#fatal) {
+          throw new TypeError("TextDecoder.decode() received bytes that are not valid UTF-8.");
+        }
+        emit(0xfffd);
+      };
+      for (let index = 0; index < bytes.length; index += 1) {
+        const byte = bytes[index];
+        if (state.needed === 0) {
+          if (byte <= 0x7f) {
+            emit(byte);
+          } else if (byte >= 0xc2 && byte <= 0xdf) {
+            state.needed = 1;
+            state.codePoint = byte & 0x1f;
+          } else if (byte >= 0xe0 && byte <= 0xef) {
+            if (byte === 0xe0) state.lower = 0xa0;
+            if (byte === 0xed) state.upper = 0x9f;
+            state.needed = 2;
+            state.codePoint = byte & 0xf;
+          } else if (byte >= 0xf0 && byte <= 0xf4) {
+            if (byte === 0xf0) state.lower = 0x90;
+            if (byte === 0xf4) state.upper = 0x8f;
+            state.needed = 3;
+            state.codePoint = byte & 0x7;
+          } else {
+            fail();
+          }
+          continue;
+        }
+        if (byte < state.lower || byte > state.upper) {
+          this.#resetSequence();
+          index -= 1;
+          fail();
+          continue;
+        }
+        state.lower = 0x80;
+        state.upper = 0xbf;
+        state.codePoint = (state.codePoint << 6) | (byte & 0x3f);
+        state.seen += 1;
+        if (state.seen === state.needed) {
+          const codePoint = state.codePoint;
+          this.#resetSequence();
+          emit(codePoint);
+        }
+      }
+      if (!stream && state.needed !== 0) {
+        this.#resetSequence();
+        fail();
+      }
+      return output.finish();
+    }
+    #resetSequence() {
+      const state = this.#pending;
+      state.codePoint = 0;
+      state.needed = 0;
+      state.seen = 0;
+      state.lower = 0x80;
+      state.upper = 0xbf;
+    }
+  }
+  globalThis.TextEncoder = TextEncoder;
+  globalThis.TextDecoder = TextDecoder;
   Promise.race = function (values) {
     // An explicit step already records the complete selection result.
     if (__stepDepth > 0) return __OriginalPromiseRace(values);
@@ -1911,7 +2260,39 @@ const RUNTIME_TEMPLATE: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::features::programmatic_tool_calling::RoundDeadline;
     use crate::core::tools::external::RuntimeBuiltinToolName;
+
+    /// Execution limit for tests whose claim is about memory, not time. Their
+    /// programs allocate up to the memory limit, and the garbage collections
+    /// this takes can pass `DEFAULT_TIMEOUT` on a loaded machine.
+    const MEMORY_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Execution limit of test requests that do not set their own. Tests
+    /// evaluate on concurrent threads and share the process's isolate
+    /// permits, and the wait for one counts toward the limit, so it matches
+    /// the longest permit wait rather than the default round deadline.
+    const TEST_TIMEOUT: Duration = ISOLATE_PERMIT_WAIT;
+
+    /// Isolate permits of the evaluator's own tests. Core's tests evaluate
+    /// programs through the process's permits, and the wait for one counts
+    /// toward a round's deadline, so these tests neither wait behind them nor
+    /// make them wait. The tests still run one isolate at a time.
+    static TEST_ISOLATE_PERMITS: IsolatePermits =
+        IsolatePermits::new(MAX_LIVE_ISOLATES, ISOLATE_PERMIT_WAIT);
+
+    fn evaluate(request: EvaluationRequest<'_>) -> Result<TypeScriptRunResult, String> {
+        run_typescript_with_permits(request, &TEST_ISOLATE_PERMITS)
+    }
+
+    fn run_typescript_with_timeout(
+        request: EvaluationRequest<'_>,
+        timeout: Duration,
+    ) -> Result<TypeScriptRunResult, String> {
+        evaluate(EvaluationRequest {
+            deadline: deadline_from_now(timeout),
+            ..request
+        })
+    }
 
     fn build_request<'a>(
         partial_evaluation: &'a PartialEvaluation,
@@ -1928,7 +2309,12 @@ mod tests {
             max_program_effects: 128,
             max_program_operations: 1024,
             budget_error: None,
+            deadline: deadline_from_now(TEST_TIMEOUT),
         }
+    }
+
+    fn deadline_from_now(limit: Duration) -> RoundDeadline {
+        RoundDeadline::new(Instant::now(), limit)
     }
 
     fn run_typescript(
@@ -3988,6 +4374,142 @@ async function main() {
         }
     }
 
+    fn success_value(result: TypeScriptRunResult) -> Value {
+        let TypeScriptRunResult::CodeResult {
+            result: CodeResult::Success { value },
+            ..
+        } = result
+        else {
+            panic!("expected the program to return, got {result:?}");
+        };
+        value
+    }
+
+    /// *Prepare*: A program that converts text between UTF-8 bytes and base64
+    /// with the WHATWG codecs, including malformed input.
+    /// *Do*: Evaluate it.
+    /// *Assert*: Each result matches the WHATWG Encoding and base64 rules.
+    #[test]
+    fn provides_text_and_base64_codecs() {
+        let source = r#"
+async function main() {
+  const bytes = (...values) => Uint8Array.from(values);
+  const decode = (input, label, options) => new TextDecoder(label, options).decode(input);
+  const thrown = (callback) => {
+    try {
+      callback();
+      return null;
+    } catch (error) {
+      return error.name;
+    }
+  };
+  const streaming = new TextDecoder();
+  const strict = new TextDecoder("utf-8", { fatal: true });
+  const into = new Uint8Array(4);
+  return {
+    decoded: new TextDecoder().decode(Uint8Array.from(atob("aMOpbGxvIOKCrCDwn5iA"), (c) => c.charCodeAt(0))),
+    encoded: Array.from(new TextEncoder().encode("é€😀")),
+    loneSurrogate: Array.from(new TextEncoder().encode("\uD800")),
+    encodeInto: new TextEncoder().encodeInto("a😀", into),
+    encoding: [new TextEncoder().encoding, new TextDecoder("UTF8").encoding],
+    btoa: [btoa("hi"), btoa("\xff"), btoa("")],
+    atob: [atob(" aGk= "), atob("aGk"), atob("/w=="), atob("")],
+    bom: [decode(bytes(0xef, 0xbb, 0xbf, 0x61)), decode(bytes(0xef, 0xbb, 0xbf, 0x61), "utf-8", { ignoreBOM: true })],
+    replaced: [
+      decode(bytes(0x61, 0xf0, 0x9f, 0x98)),
+      decode(bytes(0xc0, 0x80)),
+      decode(bytes(0xed, 0xa0, 0x80)),
+      decode(bytes(0xe2, 0x41)),
+    ],
+    streamed: streaming.decode(bytes(0xf0, 0x9f), { stream: true }) + streaming.decode(bytes(0x98, 0x80)),
+    strictStream: [
+      strict.decode(bytes(0x41), { stream: true }),
+      thrown(() => strict.decode(bytes(0xff), { stream: true })),
+      strict.decode(bytes(0xef, 0xbb, 0xbf, 0x42)),
+      strict.decode(bytes(0xef, 0xbb, 0xbf, 0x43)),
+    ],
+    views: [
+      decode(new DataView(bytes(0x68, 0x69).buffer)),
+      decode(bytes(0x68, 0x69).buffer),
+      decode(new ArrayBuffer(2)),
+      decode(),
+    ],
+    errors: [
+      thrown(() => atob("a")),
+      thrown(() => atob("aG!k")),
+      thrown(() => atob("a-_k")),
+      thrown(() => btoa("€")),
+      thrown(() => new TextDecoder("latin1")),
+      thrown(() => decode(bytes(0xff), "utf-8", { fatal: true })),
+      thrown(() => new TextDecoder().decode("text")),
+    ],
+  };
+}
+"#;
+
+        let value = success_value(run(&partial(source), &[], "run"));
+
+        assert_eq!(
+            value,
+            json!({
+                "decoded": "héllo € 😀",
+                "encoded": [0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80],
+                "loneSurrogate": [0xef, 0xbf, 0xbd],
+                "encodeInto": {"read": 1, "written": 1},
+                "encoding": ["utf-8", "utf-8"],
+                "btoa": ["aGk=", "/w==", ""],
+                "atob": ["hi", "hi", "\u{ff}", ""],
+                "bom": ["a", "\u{feff}a"],
+                "replaced": ["a\u{fffd}", "\u{fffd}\u{fffd}", "\u{fffd}\u{fffd}\u{fffd}", "\u{fffd}A"],
+                "streamed": "😀",
+                "strictStream": ["A", "TypeError", "\u{feff}B", "C"],
+                "views": ["hi", "hi", "\u{0}\u{0}", ""],
+                "errors": [
+                    "InvalidCharacterError",
+                    "InvalidCharacterError",
+                    "InvalidCharacterError",
+                    "InvalidCharacterError",
+                    "RangeError",
+                    "TypeError",
+                    "TypeError",
+                ],
+            })
+        );
+    }
+
+    /// *Prepare*: A program that round-trips 700 KB of UTF-8 text through
+    /// TextEncoder, btoa, atob and TextDecoder.
+    /// *Do*: Evaluate it within the sandbox's memory limit.
+    /// *Assert*: The text comes back unchanged.
+    #[test]
+    fn round_trips_large_text_through_the_codecs() {
+        let source = r#"
+async function main() {
+  const text = "é😀a".repeat(100000);
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  const base64 = btoa(binary);
+  const decoded = atob(base64);
+  const raw = new Uint8Array(decoded.length);
+  for (let i = 0; i < decoded.length; i += 1) raw[i] = decoded.charCodeAt(i);
+  const back = new TextDecoder().decode(raw);
+  return { same: back === text, bytes: bytes.length, base64: base64.length };
+}
+"#;
+
+        let result = run_typescript_with_timeout(
+            build_request(&partial(source), &[], "run"),
+            MEMORY_TEST_TIMEOUT,
+        )
+        .expect("TypeScript host execution should succeed");
+
+        assert_eq!(
+            success_value(result),
+            json!({"same": true, "bytes": 700_000, "base64": 933_336})
+        );
+    }
+
     /// *Prepare*: A program that looks for WebAssembly on the global object.
     /// *Do*: Evaluate it.
     /// *Assert*: No WebAssembly binding is reachable.
@@ -4807,7 +5329,7 @@ async function main() {
         )
         .unwrap();
         let TypeScriptRunResult::CodeResult {
-            result: CodeResult::Error { error },
+            result: CodeResult::RoundCut { error, .. },
             ..
         } = timeout
         else {
@@ -4820,6 +5342,182 @@ async function main() {
                 .unwrap()
                 .contains("execution limit")
         );
+    }
+
+    /// *Prepare*: A program that never yields, and a request whose deadline is
+    /// shorter than the default.
+    /// *Do*: Evaluate it through the shared isolate permits.
+    /// *Assert*: The request's deadline stops it and the error names that limit.
+    #[test]
+    fn the_request_deadline_bounds_the_round() {
+        // Prepare
+        let program = partial("async function main() { while (true) {} }");
+        let request = EvaluationRequest {
+            deadline: deadline_from_now(Duration::from_millis(100)),
+            ..build_request(&program, &[], "run")
+        };
+
+        // Do
+        // Permits of its own, so no other test's isolate delays it.
+        let result =
+            run_typescript_with_permits(request, &IsolatePermits::new(1, Duration::from_secs(60)))
+                .unwrap();
+
+        // Assert
+        let TypeScriptRunResult::CodeResult {
+            result: CodeResult::RoundCut { error, cut },
+            ..
+        } = result
+        else {
+            panic!("expected a code error, got {result:?}");
+        };
+        assert_eq!(error["name"], "ExecutionTimeoutError");
+        assert_eq!(cut, RoundCut::RanPastDeadline);
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("its 0.1 s execution limit")
+        );
+    }
+
+    /// *Prepare*: A program that works a little, then makes a call with
+    /// invalid arguments, again and again. Each invalid call starts a
+    /// validation replay, which runs the earlier work again, so every isolate
+    /// runs longer than the one before.
+    /// *Do*: Evaluate it with a 200 ms deadline.
+    /// *Assert*: The deadline stops it. With a fresh deadline for each
+    /// isolate, each would end well within 200 ms and the program would
+    /// return.
+    #[test]
+    fn the_request_deadline_bounds_all_validation_replays_together() {
+        // Prepare
+        let search = tool_with_schema(
+            "search",
+            json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            }),
+        );
+        let program = partial(
+            r#"
+async function main() {
+  let sink = 0;
+  for (let call = 0; call < 50; call++) {
+    for (let i = 0; i < 2000000; i++) {
+      sink += i % 7;
+    }
+    try {
+      await tools.test.search({});
+    } catch {}
+  }
+  return sink;
+}
+"#,
+        );
+        let request = EvaluationRequest {
+            deadline: deadline_from_now(Duration::from_millis(200)),
+            ..build_request(&program, std::slice::from_ref(&search), "run")
+        };
+
+        let permits = IsolatePermits::new(1, Duration::from_millis(50));
+
+        // Do
+        let result = run_typescript_with_permits(request, &permits).unwrap();
+
+        // Assert
+        let TypeScriptRunResult::CodeResult {
+            result: CodeResult::RoundCut { error, .. },
+            ..
+        } = result
+        else {
+            panic!("expected a code error, got {result:?}");
+        };
+        assert_eq!(error["name"], "ExecutionTimeoutError");
+    }
+
+    /// *Prepare*: Isolate permits whose only permit another evaluation holds,
+    /// with a wait timeout far past the round deadline.
+    /// *Do*: Evaluate a program with a 100 ms deadline.
+    /// *Assert*: The round deadline ends the wait: the program stops with its
+    /// execution-limit error, not the permit wait error, and never got an
+    /// isolate.
+    #[test]
+    fn the_request_deadline_bounds_the_wait_for_an_isolate() {
+        // Prepare
+        let permits = IsolatePermits::new(1, Duration::from_secs(60));
+        let held = permits.acquire().expect("the first permit is free");
+        let program = partial("async function main() { console.log('ran'); return 42; }");
+        let request = EvaluationRequest {
+            deadline: deadline_from_now(Duration::from_millis(100)),
+            ..build_request(&program, &[], "run")
+        };
+
+        // Do
+        let result = run_typescript_with_permits(request, &permits).unwrap();
+
+        // Assert
+        let TypeScriptRunResult::CodeResult {
+            stdout,
+            result: CodeResult::RoundCut { error, cut },
+            ..
+        } = result
+        else {
+            panic!("expected a code error, got {result:?}");
+        };
+        assert_eq!(error["name"], "ExecutionTimeoutError");
+        assert_eq!(cut, RoundCut::NoTimeLeft);
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("its 0.1 s execution limit")
+        );
+        assert_eq!(stdout, None);
+        assert_eq!(permits.live(), 1);
+        drop(held);
+        assert_eq!(permits.live(), 0);
+    }
+
+    /// *Prepare*: A request whose deadline has already passed, and free
+    /// isolate permits.
+    /// *Do*: Evaluate a program.
+    /// *Assert*: It stops with its execution-limit error before it runs, with
+    /// the message that says it had no time left, not that it ran too long.
+    #[test]
+    fn a_request_past_its_deadline_does_not_run() {
+        // Prepare
+        let permits = IsolatePermits::new(1, Duration::from_secs(60));
+        let program = partial("async function main() { console.log('ran'); return 42; }");
+        let request = EvaluationRequest {
+            deadline: RoundDeadline::new(
+                Instant::now() - Duration::from_millis(200),
+                Duration::from_millis(100),
+            ),
+            ..build_request(&program, &[], "run")
+        };
+
+        // Do
+        let result = run_typescript_with_permits(request, &permits).unwrap();
+
+        // Assert
+        assert!(
+            matches!(
+                &result,
+                TypeScriptRunResult::CodeResult {
+                    stdout: None,
+                    result: CodeResult::RoundCut { error, cut: RoundCut::NoTimeLeft },
+                    ..
+                } if error["name"] == "ExecutionTimeoutError"
+                    && error["message"].as_str().is_some_and(|message| {
+                        message.starts_with("run_typescript had no time left to run")
+                            && message.contains("its 0.1 s execution limit")
+                    })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(permits.live(), 0);
     }
 
     #[test]
@@ -4865,7 +5563,7 @@ async function main() {
         // Do
         let result = run_typescript_with_timeout(
             build_request(&memory_exhausting_program, &[], "run"),
-            Duration::from_secs(2),
+            MEMORY_TEST_TIMEOUT,
         );
         let subsequent_result = run(
             &partial("async function main() { return 42; }"),
@@ -4939,10 +5637,8 @@ async function main() {
         let program = partial(&format!("async function main() {{ {body} }}"));
 
         // Do
-        let result = run_typescript_with_timeout(
-            build_request(&program, &[], "run"),
-            Duration::from_secs(10),
-        );
+        let result =
+            run_typescript_with_timeout(build_request(&program, &[], "run"), MEMORY_TEST_TIMEOUT);
         let subsequent_result = run(
             &partial("async function main() { return 42; }"),
             &[],
@@ -4981,6 +5677,10 @@ async function main() {
     #[case::array_buffer_from_an_instance(
         "const b = new (new Uint8Array(1).buffer.constructor)(0, { maxByteLength: 2 ** 31 }); return b.resizable;",
         "ArrayBuffer maxByteLength is not supported in the sandbox."
+    )]
+    #[case::array_buffer_through_text_decoder(
+        "let leaked = null; Object.defineProperty(ArrayBuffer, Symbol.hasInstance, { configurable: true, value() { leaked = this; return false; } }); try { new TextDecoder().decode(new ArrayBuffer(1)); } catch {} const b = new leaked(0, { maxByteLength: 2 ** 31 }); b.resize(256 * 1024 * 1024); new Uint8Array(b).fill(1); return b.byteLength;",
+        "leaked is not a constructor"
     )]
     #[case::growable_shared_array_buffer(
         "const b = new SharedArrayBuffer(0, { maxByteLength: 2 ** 31 }); b.grow(256 * 1024 * 1024); new Uint8Array(b).fill(1); return b.byteLength;",
@@ -5031,16 +5731,17 @@ async function main() {
         );
 
         // Do
-        let result = run(&program, &[], "run");
+        let result =
+            run_typescript_with_timeout(build_request(&program, &[], "run"), MEMORY_TEST_TIMEOUT);
 
         // Assert
         assert!(
             matches!(
                 &result,
-                TypeScriptRunResult::CodeResult {
+                Ok(TypeScriptRunResult::CodeResult {
                     result: CodeResult::Success { value },
                     ..
-                } if *value == json!(64)
+                }) if *value == json!(64)
             ),
             "expected the program to succeed, got {result:?}"
         );
@@ -5055,16 +5756,19 @@ async function main() {
 
         for attempt in 1..=20 {
             // Do
-            let result = run(&program, &[], "run");
+            let result = run_typescript_with_timeout(
+                build_request(&program, &[], "run"),
+                MEMORY_TEST_TIMEOUT,
+            );
 
             // Assert
             assert!(
                 matches!(
                     &result,
-                    TypeScriptRunResult::CodeResult {
+                    Ok(TypeScriptRunResult::CodeResult {
                         result: CodeResult::Success { value },
                         ..
-                    } if *value == json!(300)
+                    }) if *value == json!(300)
                 ),
                 "expected attempt {attempt} to succeed, got {result:?}"
             );
@@ -5093,11 +5797,7 @@ async function main() {
             let evaluations = (0..6)
                 .map(|_| {
                     scope.spawn(|| {
-                        run_typescript_with_permits(
-                            build_request(&program, &[], "run"),
-                            DEFAULT_TIMEOUT,
-                            &permits,
-                        )
+                        run_typescript_with_permits(build_request(&program, &[], "run"), &permits)
                     })
                 })
                 .collect::<Vec<_>>();
@@ -5126,11 +5826,7 @@ async function main() {
             let handles = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
-                        run_typescript_with_permits(
-                            build_request(&program, &[], "run"),
-                            DEFAULT_TIMEOUT,
-                            &permits,
-                        )
+                        run_typescript_with_permits(build_request(&program, &[], "run"), &permits)
                     })
                 })
                 .collect::<Vec<_>>();
@@ -5161,17 +5857,10 @@ async function main() {
         let program = partial("async function main() { return 42; }");
 
         // Do
-        let result = run_typescript_with_permits(
-            build_request(&program, &[], "run"),
-            DEFAULT_TIMEOUT,
-            &permits,
-        );
+        let result = run_typescript_with_permits(build_request(&program, &[], "run"), &permits);
         drop(held);
-        let after_release = run_typescript_with_permits(
-            build_request(&program, &[], "run"),
-            DEFAULT_TIMEOUT,
-            &permits,
-        );
+        let after_release =
+            run_typescript_with_permits(build_request(&program, &[], "run"), &permits);
 
         // Assert
         assert_eq!(
@@ -5199,7 +5888,11 @@ async function main() {
         let program = partial(source);
 
         // Do
-        let _ = run_typescript_with_permits(build_request(&program, &[], "run"), timeout, &permits);
+        let request = EvaluationRequest {
+            deadline: deadline_from_now(timeout),
+            ..build_request(&program, &[], "run")
+        };
+        let _ = run_typescript_with_permits(request, &permits);
 
         // Assert
         assert_eq!(permits.live(), 0);
@@ -5221,7 +5914,6 @@ async function main() {
                 budget_error: Some(budget_error.clone()),
                 ..build_request(&resolved, &[tool("echo")], "run")
             },
-            DEFAULT_TIMEOUT,
             &permits,
         );
 
@@ -5265,7 +5957,7 @@ async function main() {
             isolate_handle: isolate_handle.clone(),
         };
         let mut isolate = HeapLimitedIsolate::new(isolate, &heap_limit_monitor);
-        let _watchdog = ExecutionWatchdog::start(isolate_handle, DEFAULT_TIMEOUT);
+        let _watchdog = ExecutionWatchdog::start(isolate_handle, MEMORY_TEST_TIMEOUT);
         let recorded = (0..2048)
             .map(|index| format!("\"item-{index}\": \"{}\"", "x".repeat(4096)))
             .collect::<Vec<_>>()
@@ -5315,7 +6007,11 @@ async function main() {
         );
 
         // Do
-        let result = run(&replay, &tools, "fetch");
+        let result = run_typescript_with_timeout(
+            build_request(&replay, &tools, "fetch"),
+            MEMORY_TEST_TIMEOUT,
+        )
+        .expect("TypeScript host execution should succeed");
 
         // Assert
         assert!(

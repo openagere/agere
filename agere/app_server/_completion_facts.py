@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import ssl
 from typing import TYPE_CHECKING, Any
@@ -255,13 +255,10 @@ def compile_session_model_facts(
     agent_max_tokens: int | None = None,
 ) -> SessionModelFacts:
     """Compile both routes on ``provider``, which serves them both."""
-    reused = _saved_lookup(provider, agent, saved)
-    models = tuple(
-        model
-        for model in dict.fromkeys((agent.name, compaction.name))
-        if reused is None or model != agent.name
-    )
+    # Each route's model once.
+    models = tuple(dict.fromkeys((agent.name, compaction.name)))
     catalogue = _catalogue_lookups(provider, models, fetch=True)
+    reused = _saved_lookup(provider, agent, saved, catalogue.get(agent.name))
     if reused is not None:
         catalogue = {**catalogue, agent.name: reused}
     agent_catalogue = catalogue.get(agent.name)
@@ -297,16 +294,30 @@ def compile_session_model_facts(
 
 
 def _saved_lookup(
-    provider: ProviderConfig, agent: ModelConfig, saved: CatalogueSnapshot | None
+    provider: ProviderConfig,
+    agent: ModelConfig,
+    saved: CatalogueSnapshot | None,
+    current: CatalogueLookup | None,
 ) -> CatalogueLookup | None:
-    """``saved`` as a lookup, when it is for ``agent`` at this provider."""
+    """``saved`` as a lookup, when it is for ``agent`` at this provider, with the
+    image limit of ``current``, the card's answer now.
+
+    A limit the server lowered after the session saved its answer would refuse
+    every turn; with no answer now, the limit falls to the next layer, as at a
+    session start.
+    """
     if saved is None or saved.model != agent.name:
         return None
     if catalogue_fetcher_factory is None:
         return None
     if saved.endpoint != _catalogue_endpoint(provider):
         return None
-    return CatalogueLookup(saved.endpoint, saved.model, saved.entry)
+    max_images = None
+    if current is not None and current.entry is not None:
+        max_images = current.entry.max_images
+    return CatalogueLookup(
+        saved.endpoint, saved.model, replace(saved.entry, max_images=max_images)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -551,6 +562,7 @@ def _compile_profile(
         ExplicitFacts(
             context_window=model.max_context_length,
             max_output_tokens=model.max_output_tokens,
+            max_images=model.max_images,
             # Unset (None) leaves the input modalities to the catalogue and the
             # known-model table. Agere still only offers images (attachments,
             # the describer) to a model whose config says so.

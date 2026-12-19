@@ -239,7 +239,7 @@ impl ToolName {
         match self {
             Self::Start => ToolSpec {
                 name: self,
-                description: "Start a long-running command in the Runtime execution environment and return immediately with a stable process ID.",
+                description: "Start a long-running command in the Runtime execution environment and return immediately with a stable process ID. Pass one object, `{ command, cwd?, env? }`: `command` is the command string, `cwd` a working directory, by default the current one (a relative path resolves from it), and `env` extra environment variables as string values.",
                 input_schema: ProcessStartInput::tool_schema(),
                 output_schema: ProcessStartOutput::tool_schema(),
             },
@@ -313,10 +313,8 @@ pub(crate) fn explain_write_schema_error(
         .map(|rejection| rejection.detail(alternative))
 }
 
-pub(crate) fn is_sandbox_name(name: &str) -> bool {
-    ToolName::ALL
-        .into_iter()
-        .any(|tool_name| tool_name.sandbox_name() == name)
+pub(crate) fn sandbox_names() -> impl Iterator<Item = &'static str> {
+    ToolName::ALL.into_iter().map(ToolName::sandbox_name)
 }
 
 #[cfg(test)]
@@ -324,6 +322,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::core::tools::command_environment::CommandEnvironment;
 
     #[test]
     fn a_bad_write_reads_in_words() {
@@ -373,6 +372,45 @@ mod tests {
             explain(json!({"processId": "p", "text": "y", "proc": 1}))
                 .unwrap()
                 .starts_with("Additional properties are not allowed ('proc' was unexpected)")
+        );
+    }
+
+    #[test]
+    fn process_start_arguments_are_named_where_the_model_reads_them() {
+        // Prepare
+        let start = tools()
+            .into_iter()
+            .find(|tool| tool.name == ToolName::Start)
+            .unwrap();
+        let required = start.input_schema["required"].as_array().unwrap();
+        let arguments = start.input_schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|name| match required.contains(&json!(name)) {
+                true => name.clone(),
+                false => format!("{name}?"),
+            })
+            .collect::<Vec<_>>();
+        let signature = format!("`{{ {} }}`", arguments.join(", "));
+        let profile = CommandEnvironment::Unix.profile().unwrap();
+
+        // Do
+        let section = super::super::prompt_section(profile, false, false);
+
+        // Assert
+        assert!(
+            start
+                .description
+                .contains(&format!("Pass one object, {signature}")),
+            "{}",
+            start.description
+        );
+        assert!(
+            section.contains(&format!(
+                "`tools.process.start` takes one object, {signature}"
+            )),
+            "{section}"
         );
     }
 

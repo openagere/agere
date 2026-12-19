@@ -4,8 +4,8 @@ Writing one converts a single approved call into arbitrary later execution, so t
 Runtime escalates it whatever the classifier says. This is the one judgement the
 gate does not delegate to a model.
 
-It is a heuristic, not a boundary. It reads the argument text, never a resolved
-target, so a symlink goes unseen; ``core.hooksPath`` is matched as a name, since
+It is a heuristic, not a boundary. It reads the argument text and looks on disk
+only for a word in a session's scratchpad, so a symlink elsewhere goes unseen; ``core.hooksPath`` is matched as a name, since
 setting it moves git's hooks wherever it points. What it buys is that the ordinary route to a hooks file reaches a human;
 only an OS sandbox can make that a guarantee.
 
@@ -18,19 +18,27 @@ it; the scan also tries each relative word joined to every literal directory
 a ``cd`` or ``pushd`` on the line moves to (``cd .git && echo x >> config``),
 which only adds holds. A word in a ``.agere/scratch/<id>`` folder is judged
 by this guard instead when the line is literal words that cannot leave it or
-name what Agere loads in it (``_may_escape_scratch``). A shell
-write it still does not see
+name what Agere loads in it (``_may_escape_scratch``). So is a word in the
+scratchpad of any session (``~/.agere/logs/session/unified/<id>/scratchpad``)
+when no link can take it elsewhere (``_scratchpad_word``) and the line is
+one command that cannot leave the scratchpad or name what Agere loads in it
+(``_may_leave_scratchpad``); what the program then does is the
+classifier's, as for any script. A shell write it still does not see
 (``.agents/skills``, a ``cd`` to a computed directory) is the classifier's,
 as on main. File tools are judged by their path.
 """
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Iterator
 import fnmatch
 import functools
+import os
+from pathlib import Path
 import posixpath
 import re
+import stat
 
 from agere_local_harness.session_protocol import JsonObject
 from agere_local_harness.agere import _protected_paths_main_scan as _main_scan
@@ -41,6 +49,60 @@ from agere_local_harness.agere import _protected_paths_main_scan as _main_scan
 # runs its hooks and honours core.hooksPath from .git/config every time we invoke
 # it, and its pager and fsmonitor from the global config; ssh runs ProxyCommand from
 # its config; direnv and husky run ``.envrc`` and ``.husky/``.
+#
+# The same holds for a toolchain's own configuration: a file a package manager
+# or build tool the agent runs reads without the command line naming it, to
+# choose the interpreter, wrapper, plugin, hook or download it runs
+# (``_TOOLCHAIN_CONFIG``, write builtins only). Git's per-worktree config, a
+# submodule's config and hooks (a linked worktree runs the main repository's
+# hooks, held above; a submodule's name may hold slashes, and the branch
+# and tag files and reflogs below it stay free), the ``commondir`` that points git at another git
+# directory, and a ``.git`` file naming the git directory;
+# cargo's ``.cargo/config.toml`` (runner, rustc wrapper); npm's ``.npmrc``
+# (``script-shell``, ``node-options``); Yarn's ``.yarnrc``/``.yarnrc.yml``
+# (``yarnPath``), the releases and plugins under ``.yarn/`` and the Plug'n'Play
+# loaders; pnpm's ``.pnpmfile.cjs``; Bun's ``bunfig.toml`` (preloads); Bazel's
+# ``.bazelrc`` and the ``user.bazelrc`` it conventionally imports;
+# Bazelisk's ``.bazelversion`` and ``.bazeliskrc`` (which binary it downloads
+# and runs) and the ``tools/bazel`` wrapper (or ``tools/bazel.<suffix>``,
+# a file, not a folder) it runs in Bazel's place; Gradle's
+# ``gradle.properties`` (``org.gradle.java.home``, ``org.gradle.jvmargs``);
+# mise's ``mise.toml`` (and per-environment variants, whose names may hold
+# dots), ``mise/config.toml`` and ``mise/conf.d/``, and its ``.mise/`` and
+# ``.config/mise/`` folders (hooks, sourced env, tasks);
+# Maven's ``.mvn/`` extensions, JVM and Maven flags and wrapper; the Gradle
+# wrapper's ``gradle/wrapper/``; and the pre-commit and lefthook configs, which
+# pick what git's hooks run on a commit. A project's own build code --
+# ``package.json`` scripts, a ``Makefile``, ``build.rs``, ``gradlew`` -- is not
+# here: changing it is ordinary development, and the command that runs it is
+# judged when it runs. Caches below those folders (``.yarn/cache``, the cargo
+# registry, ``.git/objects``) decide nothing and stay free.
+#
+# Files that let someone log in to this machine, or run code at a login, are
+# here too: one approved write grants lasting access. The list is closed: it
+# does not hold other persistence places (``~/Library/LaunchAgents``, systemd
+# user units, ``~/.config/autostart``, ``/etc/cron.d``), account files
+# (``/etc/passwd``, ``/etc/group``) or ``/etc/ssh/sshrc``. sshd reads
+# ``~/.ssh/authorized_keys`` (and ``authorized_keys2``), ``rc`` and
+# ``environment`` at every login, and ``sshd_config`` (and ``.d/``); sudo
+# reads ``sudoers`` (and ``.d/``); Windows' sshd reads
+# ``administrators_authorized_keys``. A shell line that names one, or the
+# programs ``ssh-copy-id`` and ``visudo`` that exist to write them, asks the
+# user whether it reads or writes, read allowlist or not (``_ACCESS_NAME``):
+# the line is not parsed for how it writes, and a name with a suffix
+# (``sudoers.bak``) or in another folder is held too, which fails closed. A
+# spelling that hides the name (``~/.ss?/rc``, ``authorized_key{s,}``,
+# ``authorized_key"s"``, a line continuation inside it, ``"$d"/rc`` with
+# ``d`` holding ``~/.ssh``, ``cd $HOME/.ssh && echo x > rc``), a folder
+# copied or unpacked into ``~/.ssh`` (``tar -C``, ``rsync``, ``unzip -d``)
+# and an allowed PowerShell line, which this guard does not read (as on
+# main), are the classifier's. A write tool is judged by its path
+# (``_ACCESS_PATH``); one that climbs with ``..`` or starts with ``~`` is
+# held when it names an access file anywhere once ``..`` is cancelled
+# (``_ACCESS_ANYWHERE``), which fails closed. A write tool's path through a
+# symlink (``/proc/self/root/...``), a Windows trailing dot or space in the
+# file or a folder, a Windows 8.3 short name (``PROGRA~3``) or the macOS
+# firmlink ``/System/Volumes/Data/private/etc/...`` is the classifier's.
 #
 # Other agents' and editors' configuration is *not* here. ``.claude``, ``.cursor``,
 # ``.codex``, ``.opencode``, ``.aider``, ``.idea``, ``.vscode`` and whatever ships
@@ -94,12 +156,14 @@ from agere_local_harness.agere import _protected_paths_main_scan as _main_scan
 # checkout still matches. A path climbing with ``..`` is matched once
 # ``_normalisations`` cancels it.
 #
-# This list judges the paths of the write builtins. Every shell line goes to
+# This list, and ``_TOOLCHAIN_CONFIG``, judge the paths of the write builtins.
+# Every shell line goes to
 # main's whole-line scan, unless it is on the Host's read allowlist, frozen
 # verbatim in
 # ``_protected_paths_main_scan`` (all of ``.agere`` but ``worktrees/``, git hooks
 # and config, shell startup files), plus ``_BEYOND_MAIN``. A word in
-# ``.agere/scratch/<id>`` is judged by this list instead, unless the line may
+# ``.agere/scratch/<id>`` or in a session's scratchpad is judged by this list
+# instead, unless the line may
 # leave it.
 _AGERE_LOADED_FOLDERS = frozenset({
     "skills",
@@ -111,6 +175,7 @@ _AGERE_LOADED_FOLDERS = frozenset({
     "plugin-staging",
     "plugin-data",
     "skills-registry-cache",
+    "agere_bot_mcp_descriptors",
 })
 _AGERE_LOADED_ANYWHERE = frozenset({
     "plugins",
@@ -146,7 +211,34 @@ _BEYOND_MAIN = re.compile(
     r"(?<![\w.-])\.(bash_login|zlogin)(?![\w-])",
     re.IGNORECASE,
 )
+# A shell word naming a file that grants access, or a program that writes one.
+_ACCESS_NAME = re.compile(
+    r"(?<![\w.-])(administrators_)?authorized_keys2?(?![\w-])|"
+    r"(?<![\w.-])\.ssh/(rc|environment)(?![\w.-])|"
+    r"(?<![\w.-])(sshd_config|sudoers)(?![\w-])|"
+    r"(?<![\w.-])(ssh-copy-id|visudo)(\.exe)?(?![\w.-])",
+    re.IGNORECASE,
+)
+# The path of a file that grants access, as a write tool names it: ``/etc``
+# only where an absolute path starts, also through macOS's ``/private``, so
+# a project's relative ``etc/sudoers`` is free; and Windows'
+# ``ProgramData/ssh``.
+_ETC_ACCESS = r"etc/(sudoers|ssh/sshd_config)(\.d(?=/|$)|(?![\w.-]))"
+_ACCESS_PATH = (
+    r"(?<![\w.-])\.ssh/((authorized_keys2?|rc|environment)(?![\w.-]))|"
+    rf"^(?:/private)?/{_ETC_ACCESS}|"
+    r"(?<![\w.-])programdata/ssh/(administrators_authorized_keys|sshd_config)"
+    r"(?![\w.-])"
+)
+_ACCESS_FILE = re.compile(_ACCESS_PATH, re.IGNORECASE)
+# The same files in any folder, for a write tool's path that climbs with
+# ``..`` or starts with ``~``: where it lands depends on the home and the
+# working folder, which this guard does not know.
+_ACCESS_ANYWHERE = re.compile(
+    rf"{_ACCESS_PATH}|(?<![\w.-]){_ETC_ACCESS}", re.IGNORECASE
+)
 _PROTECTED_PATH = re.compile(
+    rf"{_ACCESS_PATH}|"
     r"(?<![\w.-])\.git/(hooks|config)(?![\w-])|"
     r"(?<![\w.-])\.config/git/config(?![\w-])|"
     r"\bcore\.hookspath\b|"
@@ -154,6 +246,30 @@ _PROTECTED_PATH = re.compile(
     r"(?<![\w.-])\.(gitconfig|envrc|husky)(?![\w.-])|"
     r"(?<![\w.-])\.(bashrc|zshrc|bash_profile|bash_login|zshenv|zprofile|zlogin|profile)"
     r"(?![\w-])",
+    re.IGNORECASE,
+)
+_TOOLCHAIN_CONFIG = re.compile(
+    r"(?<![\w.-])\.git/worktrees/[^/]+/(config(\.worktree)?|commondir)(?![\w-])|"
+    r"(?<![\w.-])\.git/modules/(?:(?!refs/(?:heads|tags|remotes|notes)/|logs/refs/)[^/]+/)+"
+    r"(config|hooks|commondir)(?![\w-])|"
+    r"(?<![\w.-])\.git/commondir(?![\w.-])|"
+    r"(?<![\w.-])\.git$|"
+    r"(?<![\w.-])\.cargo/config(\.toml)?(?![\w.-])|"
+    r"(?<![\w.-])\.(npmrc|yarnrc|yarnrc\.yml|bazelrc|bazelrc\.user)(?![\w.-])|"
+    r"(?<![\w.-])\.(bazelversion|bazeliskrc)(?![\w.-])|"
+    r"(?<![\w.-])(user\.bazelrc|gradle\.properties)(?![\w.-])|"
+    r"(?<![\w.-])tools/bazel(\.[\w-]+)*(?![\w./-])|"
+    r"(?<![\w.-])\.yarn/(releases|plugins)(?![\w.-])|"
+    r"(?<![\w.-])\.pnp\.(cjs|js|loader\.mjs)(?![\w.-])|"
+    r"(?<![\w.-])\.pnpmfile\.[cm]?js(?![\w.-])|"
+    r"(?<![\w.-])bunfig\.toml(?![\w.-])|"
+    r"(?<![\w.-])\.?mise(\.[\w-]+)*\.toml(?![\w.-])|"
+    r"(?<![\w.-])mise/(config(\.[\w-]+)*\.toml|conf\.d/[^/]+\.toml)(?![\w.-])|"
+    r"(?<![\w.-])(\.config/mise|\.mise)(?![\w.-])|"
+    r"(?<![\w.-])\.mvn/(extensions\.xml|jvm\.config|maven\.config|wrapper)(?![\w.-])|"
+    r"(?<![\w.-])gradle/wrapper(?![\w.-])|"
+    r"(?<![\w.-])\.pre-commit-config\.ya?ml(?![\w.-])|"
+    r"(?<![\w.-])\.?lefthook(-local)?\.(ya?ml|json|jsonc|toml)(?![\w.-])",
     re.IGNORECASE,
 )
 
@@ -405,28 +521,84 @@ def _brace_forms(text: str) -> list[str] | None:
 def protected_target(
     tool_name: str, args: JsonObject, *, shell_read_allowlisted: bool = False
 ) -> str | None:
-    """The execution-deciding path this call may write, or ``None``.
+    """The execution-deciding path this call may write, or the file that
+    grants access it names; ``None`` when neither.
 
     A write builtin states its path as an argument, so the answer is exact. A
-    shell line is judged by main's whole-line scan, plus the paths main does
-    not protect, unless the Host matched the whole line to its read-only
-    allowlist (``shell_read_allowlisted``): then the classifier judges
-    it. No Host, or text written to a live process, gets the scan.
+    shell line that names a file granting access is held, read allowlist or
+    not. Any other line is judged by main's whole-line scan, plus the paths
+    main does not protect, unless the Host matched the whole line to its
+    read-only allowlist (``shell_read_allowlisted``): then the classifier
+    judges it. No Host, or text written to a live process, gets the scan.
     """
     text_argument = _SHELL_TEXT_ARGUMENTS.get(tool_name)
     if text_argument is not None:
-        text = args.get(text_argument)
-        if not isinstance(text, str):
+        text = _shell_text(tool_name, args.get(text_argument), args)
+        if text is None:
             return None
-        if shell_read_allowlisted:
-            return None
+        # A file that grants access is held when named, read allowlist or not.
+        named = _names_access_file(text)
+        if named is not None or shell_read_allowlisted:
+            return named
         return _whole_line_match(tool_name, text_argument, text)
     if tool_name not in _WRITE_TOOLS:
         return None
-    for name in _PATH_ARGUMENTS:
-        value = args.get(name)
-        if isinstance(value, str) and (named := _names_protected_path(value)):
-            return named
+    return next(
+        (
+            _names_written_protected_path(value) or value
+            for name in _PATH_ARGUMENTS
+            if isinstance(value := args.get(name), str)
+            and (_names_written_protected_path(value) or _reaches_access_file(value))
+        ),
+        None,
+    )
+
+
+def _shell_text(tool_name: str, text: object, args: JsonObject) -> str | None:
+    """The shell text of a call: its text argument, or for a write to a live
+    process the ``bytesBase64`` it sends, decoded; ``None`` when neither.
+    """
+    if isinstance(text, str):
+        return text
+    raw = args.get("bytesBase64")
+    if tool_name != "process.write" or not isinstance(raw, str):
+        return None
+    try:
+        return base64.b64decode(raw, validate=True).decode("utf-8", "replace")
+    except ValueError:
+        return None
+
+
+def _reaches_access_file(path: str) -> bool:
+    """Whether a write tool's ``path`` names a file that grants access: by
+    its path, or, when it climbs with ``..`` or starts with ``~``, in any
+    folder once ``..`` is cancelled.
+    """
+    climbs = path.startswith("~") or ".." in _SEPARATORS.split(path)
+    pattern = _ACCESS_ANYWHERE if climbs else _ACCESS_FILE
+    return any(pattern.search(form) for form in _normalisations(path))
+
+
+def _names_access_file(text: str) -> str | None:
+    """The file that grants access, or the program that writes one, that a
+    spelling of ``text`` names; ``None`` when none does.
+    """
+    for form in _normalisations(text):
+        if match := _ACCESS_NAME.search(form):
+            return _path_around(form, match.start(), match.end())
+    return None
+
+
+def _names_written_protected_path(path: str) -> str | None:
+    """What a write builtin's ``path`` reaches that decides what runs next, as
+    ``_names_protected_path`` reports it; this adds the toolchain config, which
+    only a write builtin's exact path is matched against.
+    """
+    if named := _names_protected_path(path):
+        return named
+    for form in _normalisations(path):
+        if match := _TOOLCHAIN_CONFIG.search(form):
+            return _path_around(form, match.start(), match.end())
     return None
 
 
@@ -490,12 +662,20 @@ def _whole_line_match(tool_name: str, text_argument: str, text: str) -> str | No
 
 
 def _main_scan_holds(tool_name: str, text_argument: str, token: str, text: str) -> bool:
-    """Whether main's scan holds ``token``. A projectless session works in
-    ``.agere/scratch/<id>``, which main's scan holds like the rest of ``.agere``:
-    a word only there is judged by this guard, unless ``text`` may escape it.
+    """Whether main's scan holds ``token``. Main's scan holds all of
+    ``.agere``, but Agere never loads a projectless session's
+    ``.agere/scratch/<id>`` folder nor a session's scratchpad: a word only
+    there is judged by this guard, unless ``text`` may leave it.
+
+    The scratchpad check is a deliberate stopgap: a carve-out in front of
+    the frozen main scan for a folder that sits under ``.agere/logs``, not a
+    judgement of resolved paths. Remove it once the scratchpad lives outside
+    ``.agere/logs`` or paths are judged resolved.
     """
     if _only_in_scratch(token) and not _may_escape_scratch(text):
         return _names_protected_path(token.strip(_QUOTES_AROUND)) is not None
+    if _scratchpad_word(token) is not None and not _may_leave_scratchpad(text):
+        return _names_protected_path(token) is not None
     return _main_scan.protected_target(tool_name, {text_argument: token}) is not None
 
 
@@ -566,6 +746,113 @@ def _may_escape_scratch(text: str) -> bool:
         or _OPTION_CLIMB.fullmatch(segment)
         or segment.lower() in _AGERE_LOADED_ANYWHERE
         for segment in segments
+    )
+
+
+# The scratchpad of any session in ``~/.agere``, written without anything the
+# shell rewrites: ``~/.agere/logs/session/unified/<session id>/scratchpad/...``.
+_SCRATCHPAD_WORD = re.compile(
+    r"(?P<root>(?:~|(?:/[\w.@%+-]+)*)/\.agere/logs/session/unified/"
+    r"(?P<id>[\w-][\w.-]*)/scratchpad)(?:/[\w.@%+-]*)*"
+)
+# Past this many entries a scratchpad is taken to hold a link.
+_MAX_SCRATCHPAD_ENTRIES = 20_000
+_MOVING_VARIABLES = re.compile(r"\b(?:HOME|CDPATH|OLDPWD)\b")
+# A link made, a directory moved to, or ``xargs`` splitting a word into
+# others may lead out of the scratchpad. So may an archive, copy or clone
+# tool: each can put a link in the scratchpad, and an archive or a clone
+# also writes the paths its input (the archive, the repository) names, not
+# only the ones on the line.
+_LINKS_OR_MOVES = frozenset(
+    {"ln", "cd", "pushd", "popd", "xargs"}
+    | {"tar", "bsdtar", "unzip", "cpio", "7z", "7za", "rsync", "git"}
+)
+# A second command may make the link the first one's word then follows
+# (``git clone`` or ``tar x`` into the scratchpad, then a write in it).
+# ``2>&1``, ``&>`` and ``>&`` are one command's redirections.
+_MORE_THAN_ONE_COMMAND = re.compile(r"[;\n\r`|]|\$\(|[<>]\(|(?<!>)&(?!>)")
+_SEGMENT_SPLIT = re.compile(r"[\s/;&|()<>=:]+")
+
+
+def _scratchpad_word(token: str) -> str | None:
+    """``token``, bare or out of one pair of quotes, when it is a path in the
+    scratchpad of a session in ``~/.agere`` that no link takes elsewhere.
+    """
+    word = token.rstrip(";&|)")
+    # A quoted ``~`` stays literal, so only an absolute path is unquoted.
+    if word[:1] in _QUOTES and word[1:2] == "/" and word.endswith(word[0]):
+        word = word[1:-1]
+    match = _SCRATCHPAD_WORD.fullmatch(word)
+    if match is None or ".." in word:
+        return None
+    root = Path(match["root"]).expanduser()
+    agere_home = Path("~/.agere").expanduser()
+    if root != agere_home / "logs" / "session" / "unified" / match["id"] / "scratchpad":
+        return None
+    return word if _stays_in(Path(word).expanduser(), root) else None
+
+
+def _stays_in(path: Path, root: Path) -> bool:
+    """Whether ``path`` stays in ``root``, however the shell opens it:
+    ``root`` is a real directory holding no symlink and no file with another
+    hard link, and ``path`` is a directory or a file in it, or a new name in
+    one of its directories.
+    """
+    try:
+        if not path.is_relative_to(root) or os.path.realpath(root) != str(root):
+            return False
+        pending, seen = [str(root)], 0
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    seen += 1
+                    if seen > _MAX_SCRATCHPAD_ENTRIES or entry.is_symlink():
+                        return False
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif entry.stat(follow_symlinks=False).st_nlink > 1:
+                        return False
+        try:
+            found = path.lstat()
+        except FileNotFoundError:
+            return path.parent.is_dir()
+        return stat.S_ISDIR(found.st_mode) or stat.S_ISREG(found.st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def _may_leave_scratchpad(text: str) -> bool:
+    """Whether ``text`` may leave a scratchpad it names, or write what Agere
+    loads in it: more than one command, a ``..`` in any spelling (plain,
+    quoted, escaped, globbed, braced, expanded or split by a line
+    continuation), a move through ``HOME``, ``CDPATH`` or ``OLDPWD``, a word
+    that may name one of ``_LINKS_OR_MOVES`` (``ln``, ``cd``, ``xargs``, an
+    archive tool, ``rsync`` or ``git``), or one of ``_AGERE_LOADED_ANYWHERE``.
+    """
+    text = _CONTINUATION.sub("", text)
+    return (
+        ".." in text
+        or _MORE_THAN_ONE_COMMAND.search(text) is not None
+        or _MOVING_VARIABLES.search(text) is not None
+        or any(
+            _may_climb(segment)
+            or _may_name(segment, _AGERE_LOADED_ANYWHERE | _LINKS_OR_MOVES)
+            for segment in _SEGMENT_SPLIT.split(text)
+        )
+    )
+
+
+def _may_name(segment: str, names: frozenset[str]) -> bool:
+    """Whether ``segment``, quoted, escaped, braced or globbed, may name one
+    of ``names``.
+    """
+    forms = _brace_forms(_UNQUOTED.sub("", segment).lower())
+    if forms is None:
+        return True
+    return any(
+        form == name or (_GLOBBING & set(form) and fnmatch.fnmatchcase(name, form))
+        for form in forms
+        for name in names
     )
 
 
@@ -648,6 +935,10 @@ def writes_protected_file(tool_name: str, args: JsonObject) -> bool:
 
 def protected_write_reason(tool_name: str, target: str) -> str:
     """Why a call that may write ``target`` goes to the user."""
+    if tool_name in _WRITE_TOOLS and _reaches_access_file(target):
+        return f"This writes {target}, which grants access to this machine."
+    if tool_name not in _WRITE_TOOLS and _ACCESS_NAME.search(target):
+        return f"This command names {target}, which can grant access to a machine."
     if tool_name in _WRITE_TOOLS:
         return f"This writes {target}, which decides what runs later."
     return (
