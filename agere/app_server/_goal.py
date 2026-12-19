@@ -11,8 +11,9 @@ from html import escape
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 
-from agere.app_server._dispatch import DispatchResult, method_not_found
+from agere.app_server._dispatch import DispatchResult, method_not_found, validate_params
 from agere.app_server._goal_engine import with_running_turns
 from agere.app_server._goal_state import (
     KEEP_BUDGET,
@@ -29,10 +30,10 @@ from agere.app_server._goal_store import (
     GoalStoreError,
     UnifiedGoalStore,
 )
-from agere.app_server._model import ProtocolModel, validate_wire
+from agere.app_server._model import ProtocolModel
 from agere.app_server._session_backend_port import SessionBackendError
 from agere.app_server._time import now_ms
-from agere.app_server.models import GoalStatus, PublicGoal
+from agere.app_server.models import GoalBudget, GoalCost, GoalStatus, PublicGoal
 from agere.app_server.protocol import (
     GoalClearParams,
     GoalClearResponse,
@@ -93,6 +94,10 @@ class GoalHost(Protocol):
         """``max_goal_token_budget``, read per call so ``/config`` applies."""
         ...
 
+    def cost_budget_available(self) -> bool:
+        """Whether the session model has prices, so a cost budget can apply."""
+        ...
+
     def goal_changed(self, change: GoalChange) -> None:
         """Publish a committed change; never raises."""
         ...
@@ -127,8 +132,25 @@ class UpdateGoalArgs(BaseModel):
     )
 
 
+# ``PublicGoal`` as the goal tools return it: its cost as one amount, without
+# the per-model breakdown and the reached budget clients show. Every session's
+# tool schema carries this model, so it stays small: a comment, not a
+# docstring, which the schema would carry as its description.
+class GoalToolGoal(PublicGoal):
+    cost: SkipJsonSchema[GoalCost | None] = Field(default=None, exclude=True)
+    reached_budget: SkipJsonSchema[GoalBudget | None] = Field(
+        default=None, exclude=True
+    )
+    cost_usd: float | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @classmethod
+    def of(cls, goal: PublicGoal) -> GoalToolGoal:
+        cost_usd = None if goal.cost is None else goal.cost.amount_usd
+        return cls.model_validate({**dict(goal), "cost_usd": cost_usd})
+
+
 class GoalToolResult(BaseModel):
-    goal: PublicGoal | None
+    goal: GoalToolGoal | None
     remaining_tokens: int | None = None
     instructions: str | None = None
 
@@ -169,7 +191,7 @@ class GoalController:
         try:
             match method:
                 case "goal/get":
-                    get = validate_wire(GoalGetParams, raw_params)
+                    get = validate_params(GoalGetParams, raw_params)
                     self._host.require_session(get.session_id)
                     response: ProtocolModel = GoalGetResponse(
                         goal=with_running_turns(
@@ -177,10 +199,12 @@ class GoalController:
                         )
                     )
                 case "goal/set":
-                    response = await self._set(validate_wire(GoalSetParams, raw_params))
+                    response = await self._set(
+                        validate_params(GoalSetParams, raw_params)
+                    )
                 case "goal/clear":
                     response = await self._clear(
-                        validate_wire(GoalClearParams, raw_params)
+                        validate_params(GoalClearParams, raw_params)
                     )
                 case _:
                     raise method_not_found(method)
@@ -207,9 +231,18 @@ class GoalController:
                 if "token_budget" in params.model_fields_set
                 else KEEP_BUDGET
             ),
+            cost_budget_usd=(
+                params.cost_budget_usd
+                if "cost_budget_usd" in params.model_fields_set
+                else KEEP_BUDGET
+            ),
             replace=params.replace,
             expected_goal_id=params.expected_goal_id,
             expected_revision=params.expected_revision,
+        )
+        unpriced = (
+            params.cost_budget_usd is not None
+            and not self._host.cost_budget_available()
         )
         changes: list[GoalChange] = []
         live: list[PublicGoal | None] = []
@@ -218,9 +251,29 @@ class GoalController:
         def mutation(
             current: PublicGoal | None, accounting: GoalAccounting
         ) -> tuple[PublicGoal | None, GoalAccounting]:
+            # Checked here, after the store returned the answer of a request
+            # it already applied: a retry succeeds after a model switch.
+            if unpriced:
+                raise GoalError(
+                    "invalid",
+                    "The current model has no configured prices, so a cost "
+                    "budget cannot be enforced. Set input and output prices for "
+                    "the model, or use a token budget.",
+                )
+            # Budgets are checked against the running turns too, which can
+            # have stopped the goal already; their charge stays for turn end.
+            counted = with_running_turns(current, accounting)
             goal = apply_user_set(
-                current, request, max_budget=max_budget, now_ms=now_ms()
+                counted, request, max_budget=max_budget, now_ms=now_ms()
             )
+            if current is not None and goal.goal_id == current.goal_id:
+                goal = goal.model_copy(
+                    update={
+                        "tokens_used": current.tokens_used,
+                        "time_used_seconds": current.time_used_seconds,
+                        "cost": current.cost,
+                    }
+                )
             if goal == current:
                 live.append(with_running_turns(current, accounting))
                 return current, accounting
@@ -232,6 +285,15 @@ class GoalController:
                 accounting = accounting.model_copy(
                     update={"no_progress_streak": 0, "failure_streak": 0}
                 )
+            # Adding or removing a cost budget changes whether unpriced usage
+            # alone shows as a cost.
+            goal = goal.model_copy(
+                update={
+                    "cost": accounting.spend.cost(
+                        cost_budgeted=goal.cost_budget_usd is not None
+                    )
+                }
+            )
             changes.append(
                 GoalChange(
                     source="user",
@@ -469,7 +531,9 @@ def _tool_result(
         else max(0, goal.token_budget - goal.tokens_used)
     )
     return GoalToolResult(
-        goal=goal, remaining_tokens=remaining, instructions=instructions
+        goal=None if goal is None else GoalToolGoal.of(goal),
+        remaining_tokens=remaining,
+        instructions=instructions,
     )
 
 

@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::config::{ContextSettings, HarnessConfig};
 use crate::core::error::RestoreError;
-use crate::core::features::compaction::{CompactionBudgets, EstimateCorrection};
+use crate::core::features::compaction::{
+    CompactionBudgets, EstimateCorrection, reply_context_usage,
+};
 use crate::core::features::instructions;
 use crate::core::features::usage::CommittedTokenUsage;
 use crate::core::hooks::HookPoint;
@@ -14,6 +16,7 @@ use crate::core::state::{ActivePhase, HarnessState, TurnState};
 use crate::core::step_protocol::Action;
 use crate::core::tools::execution::{ToolBatch, ToolExecution, ToolExecutionState};
 use crate::core::turn::PendingLifecycleHook;
+use crate::core::wire::completion::CompletionCandidate;
 use crate::core::wire::message::tool_calls_from_parts;
 use crate::core::wire::message::{Message, StoredMessageSource};
 use crate::core::wire::tool::ToolCall;
@@ -119,6 +122,11 @@ impl CheckpointV1 {
         let generated_system = state.generated_system_message();
         let mut turn = self.turn;
         let legacy_steering = turn.take_legacy_steering();
+        // The restored context, before the reply joins it, as when the hook was planned:
+        // the same configuration gives the numbers the dispatched Action carries.
+        let measure_reply = |candidate: &CompletionCandidate| {
+            reply_context_usage(&state, candidate).map_err(|error| error.detail().to_string())
+        };
         state.turn = turn.restore(
             &state.context,
             CompactionRestore {
@@ -131,6 +139,7 @@ impl CheckpointV1 {
                 .request,
                 prompts: &state.config().settings.prompts.compaction,
             },
+            &measure_reply,
         )?;
         let turn_input = turn_input.unwrap_or_else(|| legacy_turn_input(&state));
         state.context.restore_turn_input(turn_input)?;
@@ -195,7 +204,9 @@ fn recorded_waiting_context(state: &HarnessState) -> Option<usize> {
 /// A finished or committed-active Turn owns its latest group rather than leaving it waiting.
 fn legacy_waiting_context(state: &HarnessState) -> usize {
     match &state.turn {
-        TurnState::Idle | TurnState::Compacting { .. } => state.context.legacy_waiting_context(),
+        TurnState::Idle | TurnState::PostCompaction(_) | TurnState::Compacting { .. } => {
+            state.context.legacy_waiting_context()
+        }
         TurnState::Active(active) if active.is_awaiting_pre_agent_hook() => {
             state.context.legacy_waiting_context()
         }
@@ -212,6 +223,9 @@ fn is_no_estimate_correction(factor: &f64) -> bool {
 }
 
 fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
+    if let TurnState::PostCompaction(hook) = &state.turn {
+        validate_hook_binding_ids(&hook.bindings)?;
+    }
     if state
         .last_finished_turn_id
         .as_deref()
@@ -256,6 +270,10 @@ fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
         match &active.phase {
             ActivePhase::AwaitingCompletion { action_id } => {
                 insert_pending_action_id(&mut pending_action_ids, action_id)?;
+            }
+            ActivePhase::PostCompaction(hook) => {
+                validate_hook_binding_ids(&hook.bindings)?;
+                insert_pending_action_id(&mut pending_action_ids, &hook.id())?
             }
             ActivePhase::AwaitingCompaction { pending } => {
                 let Some((turn_id, iterations)) = pending.in_turn_identity() else {

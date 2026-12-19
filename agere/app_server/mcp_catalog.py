@@ -51,7 +51,10 @@ from agere.app_server.protocol import (
 from agere.core.auth.mcp_oauth import MCPOAuthError
 from agere.core.config import MCPHttp, MCPOAuth, MCPServer, MCPStdio, MCPStreamableHttp
 from agere.core.config.agere_schema import AgereConfigSchema
-from agere.core.config.layers.project import ProjectConfigLayer
+from agere.core.config.layers.project import (
+    ProjectConfigLayer,
+    layer_declares_mcp_server,
+)
 from agere.core.config.mcp_servers import (
     MCP_DISABLED_MESSAGE,
     MCPServerAddError,
@@ -724,11 +727,9 @@ class MCPCatalogService:
         )
         project = _project_layer(orchestrator)
         resolved = tuple(
-            replace(
+            _in_project(
                 self._resolve_server(server, principal_scope=scope),
-                project_root=project.project_root
-                if project is not None and project.declares_mcp_server(server.name)
-                else None,
+                _declaring_project_root(orchestrator, project, server.name),
             )
             for server in servers
         )
@@ -779,7 +780,7 @@ class MCPCatalogService:
                 url=None,
                 command=argv[0] if argv else None,
                 args=tuple(argv[1:]),
-                cwd=Path(server.cwd).expanduser().resolve() if server.cwd else None,
+                cwd=_config_cwd(server.cwd),
                 env=server.env,
                 authorization=reference,
                 prompt=server.prompt,
@@ -1174,6 +1175,47 @@ async def _remove_server_with_credentials(
         configured.name, owner=owner, principal_scope=principal_scope
     ):
         return await remove_mcp_server(orchestrator, name)
+
+
+def _config_cwd(cwd: str | None) -> Path | None:
+    """A stdio server's config ``cwd``. A relative one stays relative: it is
+    taken under the root of the project that declares the server, else under
+    the session's folder, never under this process's (ADR 0023).
+    """
+    if not cwd:
+        return None
+    path = Path(cwd).expanduser()
+    return path.resolve() if path.is_absolute() else path
+
+
+def _in_project(
+    server: ResolvedMCPServerConfig, project_root: Path | None
+) -> ResolvedMCPServerConfig:
+    """``server`` as the project at ``project_root`` declares it, if one does."""
+    cwd = server.cwd
+    if project_root is not None and cwd is not None and not cwd.is_absolute():
+        cwd = (project_root / cwd).resolve()
+    return replace(server, project_root=project_root, cwd=cwd)
+
+
+def _declaring_project_root(
+    orchestrator: ConfigOrchestrator[AgereConfigSchema],
+    project: ProjectConfigLayer | None,
+    name: str,
+) -> Path | None:
+    """The root of ``project`` if the entry named ``name`` the session runs is
+    its own: None when it declares none, or when a higher layer declares the
+    name too (a session's, an agent's or an admin's override), as the merge
+    keeps the highest layer's entry whole.
+    """
+    if project is None or not project.declares_mcp_server(name):
+        return None
+    layers = orchestrator.layers
+    index = next((i for i, layer in enumerate(layers) if layer is project), None)
+    above = () if index is None else layers[index + 1 :]
+    if any(layer_declares_mcp_server(layer, name) for layer in above):
+        return None
+    return project.project_root
 
 
 def _project_layer(

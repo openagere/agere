@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass, field
 
 import httpx2
+from pydantic import ValidationError
 import pytest
 
 pytest.importorskip("agere_local_harness.agere")
@@ -89,6 +90,51 @@ def test_explicit_model_settings_are_the_facts() -> None:
     assert facts.agent.input_modalities == _TEXT_AND_IMAGE
     assert facts.agent.compaction_threshold == 90_000
     assert facts.warnings == ()
+
+
+def test_a_models_image_count_wins_over_the_table_and_the_default() -> None:
+    """*Prepare*: Mistral Large 4, which the Mistral API table caps at 100 images,
+    declaring 12, and a compaction model declaring none.
+    *Do*: Compile the session's facts.
+    *Assert*: The agent model takes its declared 12; the compaction model takes the
+    format's default 8.
+    """
+    # Prepare
+    agent = _model("mistral-large-4", max_images=12)
+    compaction = _model("custom-model")
+
+    # Do
+    facts = compile_session_model_facts(_provider(), agent, compaction)
+
+    # Assert
+    assert (facts.agent.max_images, facts.compaction.max_images) == (12, 8)
+
+
+def test_a_models_image_count_wins_over_the_known_table() -> None:
+    """*Prepare*: A model the known-model table caps at 100 images, declaring 12.
+    *Do*: Compile the session's facts.
+    *Assert*: The declared 12 wins over the table's 100.
+    """
+    # Prepare
+    model = _model("claude-opus-4-7", max_images=12)
+
+    # Do
+    facts = compile_session_model_facts(_provider(), model, model)
+
+    # Assert
+    assert (facts.agent.max_images, facts.compaction.max_images) == (12, 12)
+
+
+@pytest.mark.parametrize("max_images", [0, 2**32], ids=["zero", "above-core"])
+def test_an_image_count_core_cannot_read_is_refused(max_images: int) -> None:
+    """*Prepare*: A model config whose image count is 0, or above the largest count
+    Core reads (a u32).
+    *Do*: Build it.
+    *Assert*: Validation refuses it.
+    """
+    # Do / Assert
+    with pytest.raises(ValidationError, match="max_images"):
+        _model("mistral-large-4", max_images=max_images)
 
 
 def test_an_unset_window_is_guessed_with_a_warning() -> None:
@@ -611,7 +657,7 @@ def test_the_catalogue_fills_what_the_model_leaves_unset(
     """
     # Prepare
     model = _model(supports_images=False)
-    declared = _model(supports_images=False, max_context_length=500_000)
+    declared = _model(supports_images=False, max_context_length=500_000, max_images=100)
 
     # Do
     first = compile_session_model_facts(_keyed_provider(), model, model)
@@ -862,60 +908,94 @@ def test_a_saved_catalogue_answer_reads_its_standard_levels_lowest_first() -> No
     assert restored.entry.reasoning.levels == ("low", "turbo", "high")
 
 
-def test_a_reopen_with_a_saved_answer_asks_the_catalogue_nothing(
-    catalogue: _CountingFetcher,
-) -> None:
-    """*Prepare*: A session saved with the catalogue's answer for its model, which
-    also compacts.
-    *Do*: Compile its facts again with that saved answer, as a reopen does.
-    *Assert*: The catalogue is not asked, and the facts match the first compile.
-    """
-    # Prepare
-    model = _model()
-    first = compile_session_model_facts(_keyed_provider(), model, model)
-    catalogue.fetched.clear()
-    _completion_facts.PROCESS_CATALOGUE_CACHE.clear()
-
-    # Do
-    reopened = compile_session_model_facts(
-        _keyed_provider(), model, model, saved=first.catalogue
-    )
-
-    # Assert
-    assert first.catalogue is not None
-    assert catalogue.fetched == []
-    assert reopened.agent == first.agent
-    assert reopened.compaction == first.compaction
-
-
-def test_a_reopen_with_a_saved_answer_asks_only_for_another_compaction_model(
+def test_a_reopen_keeps_its_saved_answer_but_asks_the_catalogue_again(
     catalogue: _CountingFetcher,
 ) -> None:
     """*Prepare*: A session saved with the catalogue's answer for its agent model,
     which compacts with another model.
-    *Do*: Compile its facts fresh, then again with that saved answer.
-    *Assert*: The fresh compile asks for both models at once; the reopen asks only
-    for the compaction model.
+    *Do*: Compile its facts again with that saved answer, as a reopen does, after
+    the card changed its window.
+    *Assert*: The reopen asks for both models at once, and its facts match the
+    first compile: the saved window stands.
     """
     # Prepare
     agent = _model("agent-model")
     compaction = _model("compaction-model")
-
-    # Do
     first = compile_session_model_facts(_keyed_provider(), agent, compaction)
-    fresh = list(catalogue.fetched)
     catalogue.fetched.clear()
     _completion_facts.PROCESS_CATALOGUE_CACHE.clear()
+    catalogue.entry = CatalogueEntry(context_window=131_072)
+
+    # Do
     reopened = compile_session_model_facts(
         _keyed_provider(), agent, compaction, saved=first.catalogue
     )
 
     # Assert
-    assert fresh == ["agent-model", "compaction-model"]
+    assert first.catalogue is not None
+    assert catalogue.fetched == ["agent-model", "compaction-model"]
     assert catalogue.most_in_flight == 2
-    assert catalogue.fetched == ["compaction-model"]
     assert reopened.agent == first.agent
-    assert reopened.compaction == first.compaction
+    assert reopened.warnings == ()
+
+
+@pytest.mark.parametrize(
+    ("at_reopen", "expected"),
+    [(85, 85), (4, 4), (None, 100)],
+    ids=["same-limit", "lowered-limit", "card-without-limit"],
+)
+def test_a_reopen_takes_the_image_limit_the_card_states_now(
+    catalogue: _CountingFetcher, at_reopen: int | None, expected: int
+) -> None:
+    """*Prepare*: A session started when the card stated 85 images.
+    *Do*: Reopen it with its saved answer while the card states ``at_reopen``.
+    *Assert*: The reopened session takes the card's limit now, or the Anthropic
+    default of 100 when the card states none; the saved pin never holds it.
+    """
+    # Prepare
+    model = _model()
+    catalogue.entry = CatalogueEntry(context_window=500_000, max_images=85)
+    first = compile_session_model_facts(_keyed_provider(), model, model)
+    assert first.catalogue is not None
+    saved = _completion_facts.CatalogueSnapshot.from_pin(first.catalogue.to_pin())
+    _completion_facts.PROCESS_CATALOGUE_CACHE.clear()
+    catalogue.entry = CatalogueEntry(context_window=500_000, max_images=at_reopen)
+
+    # Do
+    reopened = compile_session_model_facts(_keyed_provider(), model, model, saved=saved)
+
+    # Assert
+    assert first.agent.max_images == 85
+    assert reopened.agent.max_images == reopened.compaction.max_images == expected
+
+
+def test_a_reopen_with_an_unreachable_card_takes_the_start_fallback_image_limit(
+    catalogue: _CountingFetcher,
+) -> None:
+    """*Prepare*: A session started when the card stated 85 images, then a
+    catalogue that refuses the connection.
+    *Do*: Reopen the session with its saved answer, and start a new one.
+    *Assert*: Both take the same fallback limit; the reopen keeps the saved window
+    and does not warn.
+    """
+    # Prepare
+    model = _model()
+    catalogue.entry = CatalogueEntry(context_window=500_000, max_images=85)
+    first = compile_session_model_facts(_keyed_provider(), model, model)
+    _completion_facts.PROCESS_CATALOGUE_CACHE.clear()
+    catalogue.fail = True
+
+    # Do
+    reopened = compile_session_model_facts(
+        _keyed_provider(), model, model, saved=first.catalogue
+    )
+    _completion_facts.PROCESS_CATALOGUE_CACHE.clear()
+    started = compile_session_model_facts(_keyed_provider(), model, model)
+
+    # Assert
+    assert reopened.agent.max_images == started.agent.max_images == 100
+    assert reopened.agent.context_window == 500_000
+    assert reopened.warnings == ()
 
 
 @pytest.mark.parametrize(

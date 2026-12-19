@@ -3,10 +3,11 @@
 
 use std::collections::BTreeSet;
 
-use crate::core::config::{HarnessConfig, ImageDeliveryMode};
+use crate::core::config::{HarnessConfig, ImageDeliveryMode, ToolSettings};
 use crate::core::features::background_processes;
 use crate::core::features::file_system;
 use crate::core::features::programmatic_tool_calling::{ProgrammaticName, TypeScriptTool};
+use crate::core::features::sessions;
 use crate::core::features::sign_in;
 use crate::core::features::skills;
 use crate::core::features::subagents;
@@ -86,7 +87,7 @@ fn file_system_specs(config: &HarnessConfig) -> Vec<file_system::ToolSpec> {
         return Vec::new();
     }
     file_system::exposed_tools(
-        config.settings.tools.command_environment,
+        &config.settings.tools.command_environment,
         bash_timeout(config),
         config.settings.tools.bash.descriptions,
         config.settings.tools.background_processes.is_enabled(),
@@ -103,8 +104,13 @@ pub(super) fn bash_timeout(config: &HarnessConfig) -> file_system::BashTimeout {
 /// `read_file` description leaves the `native` image sentence out for it.
 fn direct_read_file_support(config: &HarnessConfig) -> file_system::ReadFileSupport {
     let support = config.settings.tools.file_system.read_file();
-    let shows_images =
-        config.settings.context.effective_image_delivery().agent == ImageDeliveryMode::Native;
+    let shows_images = config
+        .settings
+        .context
+        .effective_image_delivery()
+        .agent
+        .mode
+        == ImageDeliveryMode::Native;
     if support.images == file_system::ReadFileImages::Native && !shows_images {
         return file_system::ReadFileSupport {
             images: file_system::ReadFileImages::Unsupported,
@@ -119,7 +125,7 @@ fn session_filesystem_tools(config: &HarnessConfig) -> Vec<ToolBinding> {
         return Vec::new();
     }
     filesystem_tools(
-        config.settings.tools.command_environment,
+        &config.settings.tools.command_environment,
         bash_timeout(config),
         config.settings.tools.bash.descriptions,
         config.settings.tools.background_processes.is_enabled(),
@@ -128,7 +134,7 @@ fn session_filesystem_tools(config: &HarnessConfig) -> Vec<ToolBinding> {
 }
 
 fn filesystem_tools(
-    environment: CommandEnvironment,
+    environment: &CommandEnvironment,
     timeout: file_system::BashTimeout,
     descriptions: file_system::BashDescriptions,
     background: bool,
@@ -211,6 +217,28 @@ fn background_process_tools() -> Vec<ToolBinding> {
         .collect()
 }
 
+pub(super) fn session_tools() -> Vec<ToolBinding> {
+    sessions::tools()
+        .into_iter()
+        .map(|spec| ToolBinding {
+            descriptor: TypeScriptTool {
+                name: spec.name.sandbox_name().to_string(),
+                programmatic_name: ProgrammaticName {
+                    namespace: sessions::NAMESPACE.to_string(),
+                    name: spec.name.function_name().to_string(),
+                },
+                description: spec.description.to_string(),
+                input_schema: spec.input_schema,
+                output_schema: Some(spec.output_schema),
+                runtime_builtin: Some(spec.name.runtime_tool()),
+            },
+            target: ToolTarget::RuntimeBuiltin {
+                name: spec.name.runtime_tool(),
+            },
+        })
+        .collect()
+}
+
 fn skill_tool() -> ToolBinding {
     let spec = skills::tool();
     ToolBinding {
@@ -231,6 +259,8 @@ fn skill_tool() -> ToolBinding {
     }
 }
 
+/// The built-in top-level tools, each under a name of `reserved_direct_names`. A new built-in is
+/// offered to programs under its namespace, not as a new top-level tool here.
 pub(crate) fn builtin_direct_tools(config: &HarnessConfig) -> Vec<ToolDefinition> {
     let mut tools = Vec::new();
     if crate::core::features::model_wait::is_offered(&config.settings.tools) {
@@ -263,6 +293,14 @@ pub(crate) fn builtin_direct_tools(config: &HarnessConfig) -> Vec<ToolDefinition
     tools
 }
 
+/// The namespaces reserved for built-in tools, which no caller tool group can take.
+///
+/// This list does not grow: a new built-in goes into one of these namespaces, never a new one.
+/// A new feature's program functions can go under `self` or `builtin`, as
+/// `builtin.<feature>_<function>`: program namespaces are one level deep. Later releases restore
+/// a caller's saved configuration, and a namespace added here would refuse every saved
+/// configuration whose tool group took that name. The Python runtime mirrors the fixed part as
+/// `ALWAYS_RESERVED_TOOL_NAMESPACES`.
 pub(crate) const RESERVED_TOOL_NAMESPACES: [&str; 6] = [
     SELF_NAMESPACE,
     sign_in::RESERVED_GROUP_NAME,
@@ -272,19 +310,35 @@ pub(crate) const RESERVED_TOOL_NAMESPACES: [&str; 6] = [
     subagents::NAMESPACE,
 ];
 
-/// Direct names a caller tool cannot take. `skill` stays free while skills are disabled, so a
-/// caller can declare its own; a Session that may gain skills later keeps it reserved.
-pub(crate) fn is_reserved_direct_name(
-    environment: CommandEnvironment,
+/// The tool group names a caller cannot take. `sessions` stays free while the session tools are
+/// disabled, so a caller's own `sessions` group keeps working. The list does not grow (see
+/// `RESERVED_TOOL_NAMESPACES`).
+pub(crate) fn reserved_namespaces(tools: &ToolSettings) -> impl Iterator<Item = &'static str> {
+    RESERVED_TOOL_NAMESPACES
+        .into_iter()
+        .chain(tools.sessions.is_enabled().then_some(sessions::NAMESPACE))
+}
+
+pub(crate) fn is_reserved_namespace(tools: &ToolSettings, name: &str) -> bool {
+    reserved_namespaces(tools).any(|reserved| reserved == name)
+}
+
+/// Direct names a caller tool cannot take, besides those of programs and tool discovery.
+/// `skill` stays free while skills are disabled, so a caller can declare its own; a Session
+/// that may gain skills later keeps it reserved.
+///
+/// This list does not grow: a new built-in takes a namespaced name (`namespace.function` in
+/// programs), never a new bare one. Later releases restore a caller's saved configuration, and
+/// a bare name added here would refuse every saved configuration whose direct tool took it.
+pub(crate) fn reserved_direct_names(
+    environment: &CommandEnvironment,
     skill_mode: skills::Mode,
-    name: &str,
-) -> bool {
-    file_system::is_direct_name(environment, name)
-        || background_processes::is_sandbox_name(name)
-        || (!skill_mode.is_disabled() && skills::is_direct_name(name))
-        || sign_in::is_direct_name(name)
-        || name == "sleep"
-        || name == "wait"
+) -> impl Iterator<Item = &'static str> {
+    file_system::direct_names(environment)
+        .chain(background_processes::sandbox_names())
+        .chain((!skill_mode.is_disabled()).then_some(skills::ToolName::Read.direct_name()))
+        .chain(sign_in::direct_names())
+        .chain(["sleep", "wait"])
 }
 
 /// Hookable tool identities used by Runtime hook-selector planning.
@@ -309,6 +363,9 @@ pub(crate) fn hook_tool_catalog(config: &HarnessConfig) -> Vec<HookToolKey> {
             &config.settings.tools.subagents,
             &config.settings.prompts.agent_tools,
         ));
+    }
+    if config.settings.tools.sessions.is_enabled() {
+        tools.extend(session_tools());
     }
     let mut keys = tools
         .into_iter()
@@ -352,6 +409,7 @@ pub(super) fn non_filesystem_runtime_builtin_tools(
     tools.extend(self_tools(max_sleep_ms));
     tools.push(skill_tool());
     tools.extend(background_process_tools());
+    tools.extend(session_tools());
     tools
 }
 
@@ -520,10 +578,20 @@ Example:
         );
     }
 
+    ///
+    /// *Prepare*: Every built-in tool, and tool settings with every feature that reserves a
+    /// namespace turned on. A new built-in, or a namespace reserved behind a setting, is added
+    /// here.
+    /// *Do*: Collect the namespaces of the built-in tools, and the tool group names a caller
+    /// cannot take.
+    /// *Assert*: Both are the pinned built-in namespaces, so a new built-in cannot take a
+    /// namespace that a caller's saved tool group may hold.
+    ///
     #[test]
-    fn builtin_catalog_should_be_covered_by_reserved_tool_namespaces() {
+    fn built_in_namespaces_stay_closed() {
+        // Prepare
         let bindings = filesystem_tools(
-            CommandEnvironment::Unix,
+            &CommandEnvironment::Unix,
             file_system::BashTimeout::default(),
             file_system::BashDescriptions::Enabled,
             true,
@@ -537,6 +605,7 @@ Example:
             &subagents::Mode::enabled(),
             &crate::core::prompt::PromptSettings::default().agent_tools,
         ))
+        .chain(session_tools())
         .collect::<Vec<_>>();
         let mut stable_ids = BTreeSet::new();
         let mut namespaces = BTreeSet::new();
@@ -555,12 +624,34 @@ Example:
             namespaces.insert(stable_id.split('.').next().unwrap().to_string());
         }
 
+        let mut tools = crate::core::testing::config().settings.tools;
+        tools.sessions = sessions::Mode::Enabled;
+        let pinned = BTreeSet::from([
+            "agents",
+            "builtin",
+            "file_system",
+            "process",
+            "self",
+            "sessions",
+            "skill",
+        ]);
+
+        // Do
+        let reserved = reserved_namespaces(&tools).collect::<BTreeSet<_>>();
+
+        // Assert
         assert_eq!(
-            namespaces,
-            RESERVED_TOOL_NAMESPACES
-                .into_iter()
-                .map(str::to_string)
-                .collect()
+            reserved, pinned,
+            "put a new built-in in an existing namespace: a new namespace refuses the saved \
+             configurations of callers whose tool groups took it"
+        );
+        assert_eq!(
+            namespaces
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            pinned,
+            "every built-in tool's namespace is reserved"
         );
     }
 
@@ -575,6 +666,7 @@ Example:
         let mut config = config();
         config.settings.tools.background_processes = BackgroundProcessMode::Disabled;
         config.settings.tools.subagents = SubagentMode::Disabled;
+        config.settings.tools.sessions = sessions::Mode::Disabled;
 
         // Do
         let baseline = hook_tool_catalog(&config);
@@ -582,6 +674,7 @@ Example:
         config.settings.tools.subagents = SubagentMode::enabled();
         config.settings.tools.model_wait =
             serde_json::from_value(serde_json::json!({"mode": "enabled"})).unwrap();
+        config.settings.tools.sessions = sessions::Mode::Enabled;
         let enabled = hook_tool_catalog(&config);
 
         // Assert
@@ -627,6 +720,12 @@ Example:
             "self.wait",
         ] {
             assert!(enabled.iter().any(|key| key.qualified_name == expected));
+        }
+        for expected in ["sessions.list", "sessions.read"] {
+            assert!(enabled.contains(&HookToolKey {
+                target: HookToolTarget::Session,
+                qualified_name: expected.to_string(),
+            }));
         }
     }
 
@@ -911,11 +1010,13 @@ Example:
                 .any(|key| key.qualified_name.starts_with("builtin."))
         );
         for config in [&without, &with, &with_list] {
-            assert!(is_reserved_direct_name(
-                config.settings.tools.command_environment,
-                config.settings.tools.skills,
-                "request_sign_in",
-            ));
+            assert!(
+                reserved_direct_names(
+                    &config.settings.tools.command_environment,
+                    config.settings.tools.skills,
+                )
+                .any(|name| name == "request_sign_in")
+            );
         }
     }
 

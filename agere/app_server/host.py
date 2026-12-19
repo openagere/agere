@@ -22,6 +22,8 @@ from agere.app_server.protocol import (
     EmptyResponse,
     PageRequest,
     SessionDeleteParams,
+    SessionForkParams,
+    SessionForkResponse,
     SessionHistoryListParams,
     SessionHistoryListResponse,
     SessionKind,
@@ -219,6 +221,20 @@ class AppServerHost:
             await self._client.request(
                 "session/rename",
                 SessionTitleUpdateParams(session_id=session_id, title=title),
+            ),
+        )
+
+    async def fork_session(
+        self, source_session_id: str, *, entry_id: str | None = None
+    ) -> SessionForkResponse:
+        self._require_host()
+        return validate_wire(
+            SessionForkResponse,
+            await self._client.request(
+                "session/fork",
+                SessionForkParams(
+                    source_session_id=source_session_id, entry_id=entry_id, attach=False
+                ),
             ),
         )
 

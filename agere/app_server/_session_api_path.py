@@ -14,7 +14,14 @@ from __future__ import annotations
 
 import asyncio
 import collections
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
@@ -24,7 +31,17 @@ from uuid import uuid4
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from agere.app_server._approval_prompts import APPROVAL_SHOWN, ApprovalPrompts
+from agere.app_server._earlier_inputs import EarlierInputs
 from agere.app_server._harness_errors import harness_call
+from agere.app_server._history_pages import (
+    HistoryCursor,
+    HistoryPage,
+    HistoryPageSource,
+    StaleHistoryCursor,
+    before_cursor,
+    encode_cursor,
+    resolve_cursor,
+)
 from agere.app_server._loop_prompt import SCHEDULED_LOOP_DISPLAY_BLOCK
 from agere.app_server._provided_tools import (
     AGERE_SMART_APPROVE_EXCLUDED_MODES,
@@ -45,6 +62,7 @@ from agere.app_server._session_api_projection import (
 from agere.app_server._session_api_session import (
     ApiSessionState,
     AppliedBatch,
+    StampedRead,
     context_reading,
     context_size,
     final_answer,
@@ -101,6 +119,8 @@ from agere.app_server.protocol import (
     ProtocolErrorCode,
     SessionCompactParams,
     SessionCompactResponse,
+    SessionHistoryListParams as AppHistoryListParams,
+    SessionHistoryListResponse as AppHistoryListResponse,
     SessionReadParams,
     SessionReadResponse,
 )
@@ -173,6 +193,7 @@ WINDOW_MAX_BYTES = 256 * 1024
 _WINDOW_FIRST_READ = 8
 _WINDOW_GROWTH = 4
 _CALL_SEARCH_READS = 2
+_FORWARD_RESULT_READS = 6
 _CALLBACK_READ_ATTEMPTS = 20
 
 
@@ -405,6 +426,64 @@ class _HeldBatches:
     batches: list[SessionBatch] = field(default_factory=list)
 
 
+class _RecordHistoryPages:
+    """The Runtime's record, read a page at a time.
+
+    The record pages by its own cursor for the entries before the one at index
+    N: ``index:N`` on this Runtime.
+    """
+
+    def __init__(self, path: SessionApiPath) -> None:
+        self._path = path
+
+    async def read_page(
+        self,
+        session_id: str,
+        cursor: HistoryCursor | None,
+        *,
+        epoch: int,
+        limit: int,
+        byte_cap: int,
+        newer_at: bool = True,
+    ) -> HistoryPage:
+        path = self._path
+        position = (
+            None
+            if cursor is None
+            else f"index:{cursor.entry_index + int(cursor.include_anchor)}"
+        )
+        first = await path._history_page(
+            session_id,
+            ApiPageRequest(
+                limit=min(limit, _WINDOW_FIRST_READ),
+                direction="backward",
+                cursor=position,
+            ),
+        )
+        page = await path._filled_page(session_id, first, limit, byte_cap)
+        if position is not None:
+            page = await _with_results_of_calls(
+                path._history_page, session_id, page, position
+            )
+        entries = sorted(page.items, key=lambda entry: entry.index, reverse=True)
+        newer_created_at = None
+        if position is not None and newer_at:
+            newer = await path._history_page(
+                session_id,
+                ApiPageRequest(limit=1, direction="forward", cursor=position),
+            )
+            newer_created_at = newer.items[0].created_at if newer.items else None
+        return HistoryPage(
+            entries=entries,
+            next_cursor=(
+                HistoryCursor(session_id, epoch, entries[-1].index)
+                if entries and page.next_cursor is not None
+                else None
+            ),
+            newer_at=newer_created_at,
+        )
+
+
 class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adapter
     """The Session API side of one root Session's adapter."""
 
@@ -448,6 +527,10 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
 
     def _init_history_state(self) -> None:
         self._states: dict[str, ApiSessionState] = {}
+        self._pages: HistoryPageSource = _RecordHistoryPages(self)
+        self._earlier_inputs = EarlierInputs(
+            lambda: self._adapter.history_generation, byte_cap=WINDOW_MAX_BYTES
+        )
         self._prefetched_children: dict[
             str, tuple[ApiSessionReadResponse, ApiSessionState] | None
         ] = {}
@@ -564,6 +647,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                             adapter.session_id,
                             adapter._session_display_roots(),
                             inputs_from_history=False,
+                            earlier_inputs=self._earlier_inputs,
                         )
                         (running,) = projection.reset([entry])
                         hold.visible = hold.visible.model_copy(
@@ -586,6 +670,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             reading_position=reading_position,
             approvals=self._approvals,
             inputs_from_history=False,
+            earlier_inputs=self._earlier_inputs,
             read_projections=self._read_projections,
         )
         await asyncio.to_thread(state.reset, *read)
@@ -1004,6 +1089,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 reading_position=reading_position,
                 approvals=self._approvals,
                 inputs_from_history=False,
+                earlier_inputs=self._earlier_inputs,
                 read_projections=self._read_projections,
             )
             await asyncio.to_thread(state.reset, read, extensions)
@@ -1132,6 +1218,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             adapter._session_display_roots(),
             approvals=self._approvals,
             inputs_from_history=False,
+            earlier_inputs=self._earlier_inputs,
             read_projections=self._read_projections,
         )
         await asyncio.to_thread(state.reset, read, extensions)
@@ -1265,6 +1352,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                     adapter._session_display_roots(),
                     approvals=self._approvals,
                     inputs_from_history=False,
+                    earlier_inputs=self._earlier_inputs,
                     read_projections=self._read_projections,
                 )
                 await asyncio.to_thread(fallback_state.reset, read, extensions)
@@ -1465,6 +1553,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 self._adapter._session_display_roots(),
                 approvals=self._approvals,
                 inputs_from_history=False,
+                earlier_inputs=self._earlier_inputs,
                 root=item.session_id == self._adapter.session_id,
             )
             await asyncio.to_thread(state.reset, read, extensions)
@@ -1523,28 +1612,178 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         return ApiHistoryWindow(history, visible.history_before_cursor)
 
     async def _runtime_history_window(self, window: int) -> ApiHistoryWindow:
-        adapter = self._adapter
-        session_id = adapter.session_id
+        session_id = self._adapter.session_id
         latest = await self._history_page(
             session_id, ApiPageRequest(limit=window, direction="backward")
         )
-        page = await self._with_lone_result_call(session_id, latest)
-        has_older = page.next_cursor is not None
-        projection = ApiHistoryProjection(
-            session_id, adapter._session_display_roots(), inputs_from_history=False
+        page = await _with_calls_of_results(
+            self._history_page, session_id, latest, [], latest.next_cursor
         )
-        history = with_app_server_entries(
-            projection.reset(page.items),
+        has_older = page.next_cursor is not None
+        await self._learn_inputs(session_id, page.items)
+        history = self._public_page(page.items, has_older=has_older)
+        return ApiHistoryWindow(
+            history=history,
+            history_before_cursor=history[0].id if history and has_older else None,
+        )
+
+    async def list_older(
+        self, params: AppHistoryListParams
+    ) -> AppHistoryListResponse | None:
+        """The page of public history before ``params.cursor``, read from there.
+
+        None for an entry ID, which an earlier build handed out and the caller
+        still serves by reading latest windows, unless the window the app server
+        holds has that entry and the read goes backwards without a Turn filter:
+        then it is read from the entry's position.
+        """
+        if params.cursor is None:
+            return None
+        session_id = self._adapter.session_id
+        epoch = self._adapter.history_generation
+        try:
+            cursor = resolve_cursor(params.cursor, session_id=session_id, epoch=epoch)
+        except StaleHistoryCursor:
+            raise await self._stale_cursor() from None
+        reads_backwards_unfiltered = (
+            params.turn_id is None and params.page.direction == "backward"
+        )
+        if cursor is None and reads_backwards_unfiltered:
+            cursor = self._cursor_of_held_entry(params.cursor, epoch)
+        if cursor is None:
+            return None
+        if not reads_backwards_unfiltered:
+            raise SessionBackendError(
+                ProtocolErrorCode.INVALID_PARAMS,
+                "A history cursor reads backwards, without a Turn filter.",
+                expected=True,
+            )
+        await self.commands.ensure_open()
+        page = await self._pages.read_page(
+            session_id,
+            cursor,
+            epoch=epoch,
+            limit=params.limit,
+            byte_cap=WINDOW_MAX_BYTES,
+        )
+        await self._learn_inputs(session_id, page.entries)
+        if self._adapter.history_generation != epoch:
+            # A rewind landed while the page was read: it may hold removed history.
+            raise await self._stale_cursor()
+        return AppHistoryListResponse(
+            items=self._public_page(
+                page.entries,
+                has_older=page.next_cursor is not None,
+                before_at=page.newer_at,
+            ),
+            next_cursor=(
+                None if page.next_cursor is None else encode_cursor(page.next_cursor)
+            ),
+        )
+
+    def _cursor_of_held_entry(self, entry_id: str, epoch: int) -> HistoryCursor | None:
+        """The position of an entry ID an earlier build's client sends, when the
+        window the app server holds has that entry: no scan of the history is
+        needed to read before it.
+        """
+        state = self._states.get(self._adapter.session_id)
+        found = state.history_projection.index_of(entry_id) if state else None
+        if state is None or found is None:
+            return None
+        index, starts_its_entry = found
+        return HistoryCursor(
+            self._adapter.session_id,
+            epoch if state.history_epoch is None else state.history_epoch,
+            index,
+            include_anchor=not starts_its_entry,
+        )
+
+    async def _stale_cursor(self) -> SessionBackendError:
+        """The refusal of a cursor that points nowhere now, with a cursor that
+        reads the latest history again (None when there is no history).
+        """
+        session_id = self._adapter.session_id
+        epoch = self._adapter.history_generation
+        latest = await self._pages.read_page(
+            session_id, None, epoch=epoch, limit=1, byte_cap=WINDOW_MAX_BYTES
+        )
+        anchor = (
+            before_cursor(session_id, epoch, latest.entries[0].index + 1)
+            if latest.entries
+            else None
+        )
+        return SessionBackendError(
+            ProtocolErrorCode.STALE_CURSOR,
+            "The history cursor no longer points into this Session's history.",
+            data={"reason": "cursor_stale", "anchorCursor": anchor},
+            expected=True,
+        )
+
+    def older_cursor(
+        self, state: ApiSessionState, first_shown: str | None
+    ) -> str | None:
+        """The cursor that reads before ``first_shown``, the first public entry
+        of a window of ``state``; None when it is not an entry of the Runtime.
+        An entry that shows as several public entries is read again whole when
+        the window starts inside it. When ``first_shown`` is None, reads before
+        the oldest API entry in the window.
+        """
+        if first_shown is not None:
+            found = state.history_projection.index_of(first_shown)
+            if found is None:
+                return None
+            index, starts_its_entry = found
+            include_anchor = not starts_its_entry
+        else:
+            index = state.history_projection.oldest_index
+            if index is None:
+                return None
+            include_anchor = False
+        return before_cursor(
+            self._adapter.session_id,
+            (
+                self._adapter.history_generation
+                if state.history_epoch is None
+                else state.history_epoch
+            ),
+            index,
+            include_anchor=include_anchor,
+        )
+
+    async def _learn_inputs(
+        self, session_id: str, entries: Sequence[HistoryEntry]
+    ) -> None:
+        """A Session whose entries carry no input works it out from the history
+        it reads; this Runtime's entries carry theirs.
+        """
+        del session_id, entries
+
+    def _public_page(
+        self,
+        items: Sequence[HistoryEntry],
+        *,
+        has_older: bool,
+        before_at: int | None = None,
+    ) -> list[PublicHistoryEntry]:
+        """The public entries of a page of Session API entries, with what the
+        app server adds to them.
+        """
+        adapter = self._adapter
+        projection = ApiHistoryProjection(
+            adapter.session_id,
+            adapter._session_display_roots(),
+            inputs_from_history=False,
+            earlier_inputs=self._earlier_inputs,
+        )
+        return with_app_server_entries(
+            projection.reset(items),
             has_older=has_older,
             goal_notices=adapter._goal_notices.notices,
             host_effects=adapter._host_effects.entries,
             mcp_apps=adapter._mcp_apps,
             plugin_owners=adapter._plugin_owners,
             tool_approvals=adapter._tool_approvals,
-        )
-        return ApiHistoryWindow(
-            history=history,
-            history_before_cursor=history[0].id if history and has_older else None,
+            before_at=before_at,
         )
 
     async def read_turns(self) -> list[PublicTurn]:
@@ -2545,13 +2784,15 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
     async def _read_page(
         self, session_id: str, history_limit: int
     ) -> tuple[ApiSessionReadResponse, AgereSessionReadResponse]:
-        return await self.commands.transport.read_with_extensions(
+        epoch = self._adapter.history_generation
+        read, extensions = await self.commands.transport.read_with_extensions(
             ApiSessionReadParams(
                 session_id=session_id,
                 history=ApiPageRequest(limit=history_limit, direction="backward"),
                 turns=ApiPageRequest(limit=1, direction="backward"),
             )
         )
+        return _stamped(read, epoch), extensions
 
     def _runtime_state(self, state: ApiSessionState) -> HarnessPublicSessionState:
         """The Runtime-format state of the page, for the telemetry helpers."""
@@ -2597,7 +2838,15 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             if history_limit is not None and len(entries) > history_limit:
                 entries = entries[-history_limit:] if history_limit > 0 else []
                 has_older = True
-            projected = ProjectedHistory(entries=entries, has_older=has_older)
+            projected = ProjectedHistory(
+                entries=entries,
+                has_older=has_older,
+                older_cursor=(
+                    self.older_cursor(state, entries[0].id if entries else None)
+                    if has_older and (entries or history_limit != 0)
+                    else None
+                ),
+            )
         response = self._adapter._root_read_response(
             HarnessSessionSnapshot(
                 state=state.runtime_state(), history_limit=0, watermark=0
@@ -2673,6 +2922,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             self._adapter._session_display_roots(),
             approvals=self._approvals,
             inputs_from_history=False,
+            earlier_inputs=self._earlier_inputs,
             root=False,
         )
         await asyncio.to_thread(state.reset, read, extensions)
@@ -4146,6 +4396,169 @@ def _lone_results(items: Sequence[HistoryEntry]) -> list[ToolResultHistoryEntry]
     return lone
 
 
+async def _with_calls_of_results(
+    history_page: Callable[[str, ApiPageRequest], Awaitable[Page[HistoryEntry]]],
+    session_id: str,
+    page: Page[HistoryEntry],
+    spill: list[HistoryEntry],
+    spill_cursor: str | None,
+) -> Page[HistoryEntry]:
+    """``page``, extended down to the calls of the results it holds.
+
+    The count cut keeps the newest entries, and parallel calls come before
+    all their results: a cut among the calls would keep a result without
+    its call, which projects to nothing and, as the next page starts at the
+    oldest entry kept, is on no page. ``spill`` is what the reads brought
+    past the cut, newest first, and ``spill_cursor`` the cursor before it;
+    the page takes entries from it, and reads on in at most
+    ``_CALL_SEARCH_READS`` reads, until no result lacks its call. A result
+    whose call those reads do not reach stays without it, and does not stop
+    the page from taking the calls of the other results that are in reach. A
+    page that ends at the start of the history keeps no older cursor.
+    """
+    searches = 0
+    while page.next_cursor is not None and (lone := _lone_results(page.items)):
+        called = {str(entry.tool_call_id) for entry in lone}
+        take = _entries_down_to_calls(spill, called)
+        if take is None and (spill_cursor is None or searches >= _CALL_SEARCH_READS):
+            reached = called & {
+                str(entry.tool_call_id)
+                for entry in spill
+                if isinstance(entry, ToolCallHistoryEntry)
+            }
+            take = _entries_down_to_calls(spill, reached) if reached else None
+            if take is None:
+                break
+        if take is None:
+            searches += 1
+            older = await history_page(
+                session_id,
+                ApiPageRequest(
+                    limit=max(2 * len(lone), _WINDOW_FIRST_READ),
+                    direction="backward",
+                    cursor=spill_cursor,
+                ),
+            )
+            spill = [
+                *spill,
+                *sorted(older.items, key=lambda entry: entry.index, reverse=True),
+            ]
+            spill_cursor = older.next_cursor
+            continue
+        page = page.model_copy(update={"items": [*page.items, *spill[:take]]})
+        spill = spill[take:]
+    if not spill and spill_cursor is None and page.next_cursor is not None:
+        return page.model_copy(update={"next_cursor": None})
+    return page
+
+
+def _entries_down_to_calls(
+    newest_first: Sequence[HistoryEntry], called: set[str]
+) -> int | None:
+    """How many of ``newest_first`` reach the oldest call a result in ``called``
+    waits for; None when one of those calls is not among them.
+    """
+    waiting = set(called)
+    for count, entry in enumerate(newest_first, start=1):
+        if isinstance(entry, ToolCallHistoryEntry):
+            waiting.discard(str(entry.tool_call_id))
+            if not waiting:
+                return count
+    return None
+
+
+async def _with_results_of_calls(
+    history_page: Callable[[str, ApiPageRequest], Awaitable[Page[HistoryEntry]]],
+    session_id: str,
+    page: Page[HistoryEntry],
+    position: str,
+) -> Page[HistoryEntry]:
+    """``page``, with the results of its calls that lie at or after ``position``.
+
+
+
+    ``position`` is the first entry the page does not hold, and a window that
+
+    starts there holds the results of parallel calls whose earlier siblings
+
+    are on this page: a call is shown with its result, so the page reads
+
+    forward from ``position`` for those results, each read twice as long as
+
+    the one before, in at most ``_FORWARD_RESULT_READS`` reads, and not past
+
+    the Turns of those calls: a result answers the call of its own Turn only.
+
+    A call whose result those reads do not reach stays without it.
+
+    """
+    waiting = {
+        str(entry.tool_call_id): entry.turn_id
+        for entry in _calls_without_results(page.items)
+    }
+
+    items = list(page.items)
+
+    cursor: str | None = position
+
+    limit = max(2 * len(waiting), _WINDOW_FIRST_READ)
+
+    for _ in range(_FORWARD_RESULT_READS):
+        if not waiting or cursor is None:
+            break
+
+        newer = await history_page(
+            session_id, ApiPageRequest(limit=limit, direction="forward", cursor=cursor)
+        )
+
+        for entry in newer.items:
+            if (
+                isinstance(entry, ToolResultHistoryEntry)
+                and str(entry.tool_call_id) in waiting
+                and waiting[str(entry.tool_call_id)] == entry.turn_id
+            ):
+                del waiting[str(entry.tool_call_id)]
+
+                items.append(entry)
+
+        cursor = newer.next_cursor
+
+        limit *= 2
+
+        turns = set(waiting.values())
+
+        if None not in turns and any(
+            entry.turn_id is not None and entry.turn_id not in turns
+            for entry in newer.items
+        ):
+            break
+
+    return page.model_copy(update={"items": items})
+
+
+def _calls_without_results(items: Sequence[HistoryEntry]) -> list[ToolCallHistoryEntry]:
+    """The calls in ``items`` with no result after them in it."""
+    waiting: dict[str, ToolCallHistoryEntry] = {}
+
+    for entry in sorted(items, key=lambda item: item.index):
+        if isinstance(entry, ToolCallHistoryEntry):
+            waiting[str(entry.tool_call_id)] = entry
+
+        elif isinstance(entry, ToolResultHistoryEntry):
+            waiting.pop(str(entry.tool_call_id), None)
+
+    return list(waiting.values())
+
+
+def _stamped(read: ApiSessionReadResponse, epoch: int) -> ApiSessionReadResponse:
+    """``read``, stamped with the history generation it was taken in."""
+    return StampedRead.model_construct(
+        _fields_set=read.model_fields_set,
+        **{name: getattr(read, name) for name in type(read).model_fields},
+        history_epoch=epoch,
+    )
+
+
 def _without_lone_results(
     page: Page[HistoryEntry], older_cursor: str | None
 ) -> Page[HistoryEntry]:
@@ -4166,16 +4579,21 @@ def _without_lone_results(
 
 
 def _within_bytes(
-    page: Page[HistoryEntry], max_bytes: int, older_cursor: str | None
+    page: Page[HistoryEntry],
+    max_bytes: int,
+    older_cursor: str | None,
+    keep_lone_results: bool = False,
 ) -> Page[HistoryEntry]:
     """``page``, down to the newest entries that reach ``max_bytes`` with the
     calls of the results they hold; ``older_cursor`` then says older entries
-    exist. Results whose calls the page lacks are left out first
-    (``_without_lone_results``). A page without an older cursor is kept whole.
+    exist. Unless ``keep_lone_results``, results whose calls the page lacks are
+    left out first (``_without_lone_results``). A page without an older cursor
+    is kept whole.
     """
     if older_cursor is None:
         return page
-    page = _without_lone_results(page, older_cursor)
+    if not keep_lone_results:
+        page = _without_lone_results(page, older_cursor)
     newest_first = sorted(page.items, key=lambda entry: entry.index, reverse=True)
     size = 0
     waiting: set[str] = set()

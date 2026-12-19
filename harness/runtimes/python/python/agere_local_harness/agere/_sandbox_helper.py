@@ -388,7 +388,7 @@ def write_file(
     )
     content = _from_lf(_to_lf(content), newline)
     path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(path, content, "utf-8")
+    _atomic_write_text(path, content, "utf-8", new_file_mode=0o666)
     result = {
         "path": str(path),
         "bytes_written": len(content.encode("utf-8")),
@@ -442,7 +442,7 @@ def edit(
     if updated == decoded:
         warnings.append("the edit leaves the file unchanged")
     else:
-        _atomic_write_text(path, updated, encoding)
+        _atomic_write_text(path, updated, encoding, new_file_mode=0o666)
 
     result = {"file": str(path), "lines_changed": lines_changed, "warnings": warnings}
     # Carried text is exact only when re-encoding it as UTF-8 reproduces the
@@ -1313,21 +1313,26 @@ def _looks_binary(text: str, raw: bytes, encoding: str) -> bool:
     )
 
 
-def _atomic_write_text(path: Path, content: str, encoding: str) -> None:
+def _atomic_write_text(
+    path: Path, content: str, encoding: str, *, new_file_mode: int
+) -> None:
     temporary_path: Path | None = None
     try:
         mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding=encoding,
-            errors="strict",
-            newline="",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
+        candidate = path.parent / f".{path.name}.{secrets.token_hex(4)}.tmp"
+        # A new file gets ``new_file_mode`` less the umask; 0o666 matches a
+        # file the shell creates. A replaced file starts from its own
+        # mode, so the temporary file is never more open than the target, and
+        # the chmod below restores any bits the umask dropped.
+        descriptor = os.open(
+            candidate,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+            new_file_mode if mode is None else mode,
+        )
+        temporary_path = candidate
+        with open(
+            descriptor, "w", encoding=encoding, errors="strict", newline=""
         ) as handle:
-            temporary_path = Path(handle.name)
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -1377,7 +1382,7 @@ def save_tool_result(request: Mapping[str, Any]) -> dict[str, Any]:
     _make_private_directory(directory)
     _make_private_directory(results)
     path = Path(results) / name
-    _atomic_write_text(path, content, "utf-8")
+    _atomic_write_text(path, content, "utf-8", new_file_mode=0o600)
     return {"path": str(path)}
 
 
@@ -2452,6 +2457,7 @@ async def collect_bash(
     output_encoding: str = "utf-8",
     close_tree: Callable[[], None] | None = None,
     timeout_advice: str = "",
+    on_output: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Wait for a spawned command and return its decoded output.
 
@@ -2465,12 +2471,33 @@ async def collect_bash(
     printed until then, with ``timed_out`` set, and its note ends with
     ``timeout_advice``, if any. The process group is always killed, on
     success, timeout or cancellation.
+
+    ``on_output``, when given, receives the output while the command runs, as
+    it is read: stdout and stderr in the order their reads return, each
+    decoded with ``output_encoding`` and whole, as a character split across
+    two reads arrives with the second. Text of one stream that follows the
+    other's unterminated line starts on a line of its own, as the result
+    keeps the streams apart. It sees every byte, also past
+    ``MAX_OUTPUT_BYTES``, and must not raise. The result is the same with or
+    without it.
     """
     stdout = _OutputCapture("stdout")
     stderr = _OutputCapture("stderr")
+    joined = None if on_output is None else _JoinedOutput(on_output)
     readers = asyncio.ensure_future(
         asyncio.gather(
-            _capture(process.stdout, stdout), _capture(process.stderr, stderr)
+            _capture(
+                process.stdout,
+                stdout,
+                None if joined is None else joined.stdout,
+                output_encoding,
+            ),
+            _capture(
+                process.stderr,
+                stderr,
+                None if joined is None else joined.stderr,
+                output_encoding,
+            ),
         )
     )
     exited = asyncio.ensure_future(process.wait())
@@ -2711,13 +2738,57 @@ class _OutputCapture:
         )
 
 
+class _JoinedOutput:
+    """Passes stdout and stderr on to one ``on_output`` as their reads return.
+
+    Text of one stream that follows the other's unterminated line starts on a
+    line of its own: joined bare, the two would show a line the command never
+    printed.
+    """
+
+    def __init__(self, on_output: Callable[[str], None]) -> None:
+        self._on_output = on_output
+        self._last_stream: str | None = None
+        self._ends_line = True
+
+    def stdout(self, text: str) -> None:
+        self._pass_on("stdout", text)
+
+    def stderr(self, text: str) -> None:
+        self._pass_on("stderr", text)
+
+    def _pass_on(self, stream: str, text: str) -> None:
+        switched = self._last_stream is not None and self._last_stream != stream
+        if switched and not self._ends_line:
+            text = f"\n{text}"
+        self._last_stream = stream
+        self._ends_line = text.endswith("\n")
+        self._on_output(text)
+
+
 async def _capture(
-    reader: asyncio.StreamReader | None, capture: _OutputCapture
+    reader: asyncio.StreamReader | None,
+    capture: _OutputCapture,
+    on_output: Callable[[str], None] | None = None,
+    encoding: str = "utf-8",
 ) -> None:
     if reader is None:
         return
+    decoder = (
+        None
+        if on_output is None
+        else codecs.getincrementaldecoder(encoding)(errors="replace")
+    )
     while chunk := await reader.read(65_536):
         capture.feed(chunk)
+        if on_output is not None and decoder is not None:
+            text = decoder.decode(chunk)
+            if text:
+                on_output(text)
+    if on_output is not None and decoder is not None:
+        text = decoder.decode(b"", final=True)
+        if text:
+            on_output(text)
 
 
 def _decode_head(raw: bytes, encoding: str) -> str:

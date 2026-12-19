@@ -21,6 +21,7 @@ from agere_local_harness.agere._mcp_before_call import (
     before_call_note,
 )
 from agere_local_harness.agere._mcp_models import (
+    MCPCommandNotFound,
     MCPHTTPStatusFailure,
     MCPNormalizedResult,
 )
@@ -51,7 +52,6 @@ async def execute_provided_tool_action(
         content = _CONTENT_BLOCKS.validate_python(list(result.content), extra="ignore")
     except failure_type as exc:
         retry_after_s = getattr(exc, "retry_after_s", None)
-        before_call_step: BeforeCallStep | None = getattr(exc, "before_call_step", None)
         # The model reads the details: without the wait it retries at once.
         details: dict[str, JsonValue] = {}
         if isinstance(retry_after_s, int):
@@ -61,7 +61,7 @@ async def execute_provided_tool_action(
             code=str(getattr(exc, "code", invalid_result_code)),
             retryable=bool(getattr(exc, "retryable", False)),
             details=details or None,
-            message=_failure_message(exc, before_call_step),
+            message=format_before_call_failure(exc, _FAILED),
         )
     except (ValidationError, ValueError, TypeError):
         return _failed(action, code=invalid_result_code, retryable=False)
@@ -106,15 +106,28 @@ _FAILED = "The provided tool call failed"
 _UNCHANGING_STATUSES = frozenset({403, 404})
 
 
-def _failure_message(exc: Exception, before_call_step: BeforeCallStep | None) -> str:
-    if before_call_step is None:
-        return _FAILED
+def format_before_call_failure(exc: Exception, message: str | None = None) -> str:
+    """Append a before-call note when *exc* failed before `tools/call` ran."""
+    text = str(exc) if message is None else message
+    # A stdio server's command its search path does not find, or cannot run:
+    # its message names the command and what to fix, and only the user can.
+    explained = isinstance(exc, MCPCommandNotFound)
+    if explained and message is not None:
+        text = f"{message}: {exc}"
+    step: BeforeCallStep | None = getattr(exc, "before_call_step", None)
+    if step is None:
+        return text
     retry_cannot_help = (
-        isinstance(exc, MCPHTTPStatusFailure)
-        and exc.status_code in _UNCHANGING_STATUSES
+        (
+            isinstance(exc, MCPHTTPStatusFailure)
+            and exc.status_code in _UNCHANGING_STATUSES
+        )
+        or explained
+        or getattr(exc, "code", None) in _UNCHANGING_CODES
     )
-    note = before_call_note(before_call_step, retry_cannot_help=retry_cannot_help)
-    return f"{_FAILED}. {note}"
+    note = before_call_note(step, retry_cannot_help=retry_cannot_help)
+    base = text.rstrip(". ")
+    return f"{base}. {note}" if base else note
 
 
 def _failed(
@@ -136,4 +149,8 @@ def _failed(
     )
 
 
-__all__ = ["ProvidedToolCall", "execute_provided_tool_action"]
+__all__ = [
+    "ProvidedToolCall",
+    "execute_provided_tool_action",
+    "format_before_call_failure",
+]

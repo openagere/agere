@@ -33,7 +33,7 @@ from bisect import bisect_left, insort
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from pydantic import JsonValue, ValidationError
 
@@ -107,6 +107,17 @@ from agere_local_harness.session_api.session_values import (
     FailedTermination,
 )
 from agere_local_harness.session_protocol import JsonObject
+
+
+class EarlierInputsReader(Protocol):
+    """What the reads of a Session found before the Turns they start in."""
+
+    def get(self, turn_id: str, first_index: int) -> tuple[int, str] | None:
+        """The (API index, entry ID) of the last user message of Turn
+        ``turn_id`` before a read whose first entry has index ``first_index``.
+        """
+        ...
+
 
 INJECTED = "agere.injected"
 """``meta`` key marking a Turn's input as the host's, not the user's.
@@ -243,16 +254,19 @@ class ApiHistoryProjection:
         root: bool = True,
         read_projections: ReadProjections | None = None,
         inputs_from_history: bool = False,
+        earlier_inputs: EarlierInputsReader | None = None,
     ) -> None:
         """``root`` says whether the Session has a user to ask: a subagent's
         question is refused, so it settles no callback. ``inputs_from_history``
         works out each entry's input from the history: a target Session's
         entries carry none, a local Session's carry the local runtime's.
+        ``earlier_inputs`` has the input a page that starts inside a Turn lacks.
         """
         self._session_id = session_id
         self._display_roots = tuple(display_roots)
         self._root = root
         self._read_projections = read_projections
+        self._earlier_inputs = earlier_inputs
         # The settled callback of each question its resolution gave, by the
         # question's ID: shown from the resolution on, before the result.
         self._settled: dict[str, JsonObject] = {}
@@ -281,6 +295,10 @@ class ApiHistoryProjection:
     def held_entries(self) -> list[HistoryEntry]:
         """The API entries of the page, in order."""
         return [self._entries[entry_id] for _, entry_id in self._order]
+
+    @property
+    def oldest_index(self) -> int | None:
+        return min((entry.index for entry in self._entries.values()), default=None)
 
     @property
     def raw_entries(self) -> list[JsonObject]:
@@ -316,6 +334,7 @@ class ApiHistoryProjection:
         self._inputs = {}
         self._answered = {}
         ordered = sorted(entries, key=lambda entry: entry.index)
+        self._seed_earlier_input(ordered)
         for entry in ordered:
             self._entries[entry.id] = entry
             self._record_opener(entry)
@@ -373,6 +392,16 @@ class ApiHistoryProjection:
             changes.extend(self._reproject_turn_messages(entry.turn_id, replaced))
         return changes
 
+    def index_of(self, entry_id: str) -> tuple[int, bool] | None:
+        """The API index of the entry that shows as public entry ``entry_id``,
+        and whether ``entry_id`` is the first public entry it shows.
+        """
+        for index, api_id in self._order:
+            for position, shown in enumerate(self._slots[api_id]):
+                if shown.id == entry_id:
+                    return index, position == 0
+        return None
+
     def turn_input(self, turn_id: str | None) -> str | None:
         """The user message ``turn_id`` answers now, when worked out from history.
 
@@ -393,7 +422,23 @@ class ApiHistoryProjection:
     def may_be_input(self, entry_id: str) -> bool:
         """Whether ``entry_id`` can be a Turn's input: a shown user message, or an entry outside the page."""
         entry = self._entries.get(entry_id)
-        return not self._inputs_from_history or entry is None or _shown_input(entry)
+        return not self._inputs_from_history or entry is None or shown_input(entry)
+
+    def _seed_earlier_input(self, ordered: Sequence[HistoryEntry]) -> None:
+        """A page that starts inside a Turn lacks the user message its first
+        entries answer: ``earlier_inputs`` has the last one before the page.
+        """
+        first = ordered[0] if ordered else None
+        if (
+            not self._inputs_from_history
+            or first is None
+            or first.turn_id is None
+            or self._earlier_inputs is None
+        ):
+            return
+        found = self._earlier_inputs.get(first.turn_id, first.index)
+        if found is not None:
+            self._inputs[first.turn_id] = [found]
 
     def _input_before(self, entry: HistoryEntry) -> str | None:
         """The last user message of ``entry``'s Turn before it; None for a user message."""
@@ -414,7 +459,7 @@ class ApiHistoryProjection:
             known = self._answered.get(entry.turn_id, -1)
             self._answered[entry.turn_id] = max(known, entry.index)
             return
-        if not _shown_input(entry):
+        if not shown_input(entry):
             return
         inputs = self._inputs.setdefault(entry.turn_id, [])
         key = (entry.index, entry.id)
@@ -680,7 +725,7 @@ def _answers(entry: HistoryEntry) -> bool:
     return isinstance(entry, ReasoningHistoryEntry | ToolCallHistoryEntry)
 
 
-def _shown_input(entry: HistoryEntry) -> bool:
+def shown_input(entry: HistoryEntry) -> bool:
     """Whether ``entry`` is a user message Agere shows: not its own hidden prompt."""
     return is_user_message(entry) and not (
         isinstance(entry, MessageHistoryEntry) and _injected(entry)

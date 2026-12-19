@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from enum import StrEnum, auto
 import logging
+import os
 from pathlib import Path
 import re
 import shlex
@@ -17,7 +18,6 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from agere.config_values import (
     DEFAULT_THINKING_LEVELS,
@@ -52,8 +52,14 @@ class MissingAPIKeyError(RuntimeError):
         self.keyring_error = keyring_error
 
 
-class ProjectContextConfig(BaseSettings):
-    model_config = SettingsConfigDict(extra="ignore")
+# The settings of the config groups below, which were ``BaseSettings``: their
+# defaults stay validated and unknown keys stay ignored. Being plain models,
+# they no longer read ``os.environ``, which GitPython changes on other threads.
+_GROUP_CONFIG = ConfigDict(extra="ignore", validate_default=True)
+
+
+class ProjectContextConfig(BaseModel):
+    model_config = _GROUP_CONFIG
 
     default_commit_count: int = 5
     timeout_seconds: float = 2.0
@@ -71,10 +77,10 @@ class UtilityFeature(StrEnum):
 ACTIVE_MODEL_SELECTOR = "active"
 
 
-class UtilityModelsConfig(BaseSettings):
+class UtilityModelsConfig(BaseModel):
     """Per-feature model aliases; empty means automatic selection."""
 
-    model_config = SettingsConfigDict(extra="ignore")
+    model_config = _GROUP_CONFIG
 
     title: str = ""
     smart_approve: str = ""
@@ -98,12 +104,12 @@ class UtilityModelsConfig(BaseSettings):
         ]
 
 
-class SessionLoggingConfig(BaseSettings):
+class SessionLoggingConfig(BaseModel):
     # Matches its sibling groups. Under per-field merging the union of keys
     # from every layer reaches the validator, so forbidding extras would turn
     # one unrecognised key in any layer -- a project file naming a setting from
     # a newer Agere, say -- into a hard config-load failure.
-    model_config = SettingsConfigDict(extra="ignore")
+    model_config = _GROUP_CONFIG
 
     save_dir: str = ""
     session_prefix: str = "session"
@@ -205,7 +211,9 @@ def normalize_mcp_server_name(value: str | None) -> str:
 class _MCPBase(BaseModel):
     name: str = Field(description="Short alias used to prefix tool names")
     prompt: str | None = Field(
-        default=None, description="Optional usage hint appended to tool descriptions"
+        default=None,
+        description="Optional description of what the server is for. Tool search "
+        "matches it and shows it once one of the server's tools is found.",
     )
     startup_timeout_sec: float = Field(
         default=10.0,
@@ -454,6 +462,29 @@ class MCPStdio(_MCPBase):
 
 
 def _split_command(command: str) -> list[str]:
+    try:
+        argv = _lex_command(command)
+    except ValueError:
+        if path_argv := _split_at_existing_path(command):
+            return path_argv
+        raise
+    if argv and Path(argv[0]).is_absolute() and not os.path.isfile(argv[0]):
+        return _split_at_existing_path(command) or argv
+    return argv
+
+
+def _split_at_existing_path(command: str) -> list[str] | None:
+    # Keep an unquoted absolute path with spaces whole when it names an existing file.
+    command = command.strip()
+    ends = [m.start() for m in re.finditer(r"\s+", command)] + [len(command)]
+    for end in reversed(ends):
+        path = command[:end]
+        if Path(path).is_absolute() and os.path.isfile(path):
+            return [path, *_lex_command(command[end:])]
+    return None
+
+
+def _lex_command(command: str) -> list[str]:
     if not is_windows():
         return shlex.split(command)
     # Backslash is the Windows path separator, not an escape: keep it literal and
@@ -531,6 +562,12 @@ class ModelConfig(BaseModel):
     # None when the window is unknown: the session then uses the window it
     # knows for the model, or a default one with a warning.
     max_context_length: int | None = Field(default=None, ge=1)
+    # The most images one request may hold. None leaves it to the model card, the
+    # known-model table or the provider's default; a value wins over all of them.
+    # At most the largest count the Harness's Core reads (a u32).
+    max_images: int | None = Field(default=None, ge=1, le=2**32 - 1)
+    # Token count before automatic compaction. None takes the global setting,
+    # or else the default for the model's window.
     auto_compact_threshold: int | None = Field(default=None, gt=0)
     _default_alias_to_name = model_validator(mode="before")(_default_alias_to_name)
     _refuse_zero_threshold = field_validator("auto_compact_threshold", mode="before")(

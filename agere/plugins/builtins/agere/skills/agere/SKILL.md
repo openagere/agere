@@ -375,6 +375,7 @@ temperature = 1.0                 # sampling temperature; omit for 1.0
 input_price = 1.5
 output_price = 7.5
 cached_input_price = 0.15         # per million cached input tokens; omit to bill at input_price
+# max_images = 8                  # Positive image limit per model request. Overrides the catalogue and known-model defaults.
 thinking = "high"                 # "off", "low", "medium", "high", "xhigh", "max", or a level `thinking_levels` lists; sent to the provider as written. Any other word still loads and is sent, with a config warning; pick another level to fix it. Omitted with a `thinking_levels` other than the default five (off, low, medium, high, max): "high" when it lists it, else its last entry as written. Otherwise: off where the model can stop, else its lowest level
 # thinking_levels = ["off", "high"] # levels /thinking offers, lowest first (plus `thinking` when outside them); any word the provider takes, e.g. ["low", "turbo"], sent as written (on a Mistral provider, the Mistral SDK leaves out a level its own list lacks, such as "turbo", and the config warns). Wins over the provider's catalogue and the known-model table, which still say whether the model takes an effort or a token budget (a budget model has budgets for the standard levels only; another word sends no thinking, with a warning). Omit to offer the model's known levels (else the default five) plus `thinking`, [] for off only. Including "off" claims the model accepts a no-reasoning request (mistral provider)
 # auto_compact_threshold = 200000 # optional; unset: derived from the context window; a value outside the range the window allows is moved into it, with a warning
@@ -1337,6 +1338,8 @@ no `description`) is not offered to the model. Agere reports it as a config issu
 naming the file and the failing field: in the startup Warnings box in the TUI,
 a stderr line and an export warning with `-p`. Spawning that type fails with
 `subagent_type_rejected` and the same reason.
+
+An agent file can set `thinking` alongside `active_model`. Agere reports and ignores a level that the model does not offer or that has no model specified.
 
 A custom subagent runs on the session's model unless its file sets
 `active_model` to an alias from `[[models]]`; its children then run on that

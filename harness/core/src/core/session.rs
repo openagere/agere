@@ -1,7 +1,10 @@
+use std::time::Instant;
+
 use crate::core::checkpoint::Checkpoint;
 use crate::core::config::{ContextSettings, HarnessConfig};
 use crate::core::conversation::ConversationSeed;
 use crate::core::error::{CoreError, RestoreError};
+use crate::core::features::programmatic_tool_calling::{ApplyClock, HostStepClock};
 use crate::core::features::usage::CommittedTokenUsage;
 use crate::core::state::{ActivePhase, ActiveTurn, HarnessState, StateInspection, TurnState};
 use crate::core::step_protocol::Action;
@@ -21,6 +24,13 @@ use delivery::{CompactionInputSource, ModelInputSource, PreparedInput, StepDeliv
 pub(crate) struct HarnessSession {
     state: HarnessState,
     delivery: StepDelivery,
+    /// The Host step the last input belonged to, for the shared round
+    /// deadline under `max_round_ms`. Not checkpointed: a restored or rebuilt
+    /// Session starts with none. Each rebuild in the middle of a Host step (a
+    /// restore, or the Runtime's rollback, which rebuilds Core for each command
+    /// it refuses) starts that step's deadline afresh, so the step's rounds can
+    /// run for up to one more limit per rebuild.
+    host_step: HostStepClock,
 }
 
 impl HarnessSession {
@@ -60,6 +70,9 @@ impl HarnessSession {
                 "initial history and conversation seed cannot both be supplied".into(),
             ));
         }
+        let waiting = conversation
+            .as_ref()
+            .map_or(0, ConversationSeed::waiting_notes);
         let imported = conversation.map(ConversationSeed::import).transpose()?;
         let initial_history = imported.as_ref().map_or(initial_history, |messages| {
             messages.iter().map(|item| item.message.clone()).collect()
@@ -71,6 +84,10 @@ impl HarnessSession {
             messages.retain(StoredMessage::is_generated_system);
             messages.extend(imported);
             state.context = crate::core::model_context::ModelContext::new(messages);
+            state
+                .context
+                .restore_waiting_context(waiting)
+                .map_err(RestoreError::Invalid)?;
             crate::core::validate_seeded_create(
                 state.config(),
                 state.resolved_tools(),
@@ -168,6 +185,7 @@ impl HarnessSession {
         Ok(Self {
             state: checkpoint.restore_moved_from(config, moved_from)?,
             delivery: StepDelivery::resumed(resume_input_id)?,
+            host_step: HostStepClock::default(),
         })
     }
 
@@ -175,10 +193,26 @@ impl HarnessSession {
         Self {
             state,
             delivery: StepDelivery::default(),
+            host_step: HostStepClock::default(),
         }
     }
 
+    /// Applies one input, all or nothing.
+    ///
+    /// Under a round limit (`settings.tools.programmatic.max_round_ms`, which
+    /// the Workflows host sets), an input with the determinism time of the
+    /// input before it belongs to the same Host step, and its program rounds
+    /// share that step's deadline: the Workflows host gives every input of one
+    /// workflow activation the activation's time, and its workflow task bounds
+    /// the whole activation, not each input. Two steps with the same time share
+    /// it too; their rounds are then cut earlier, never let run longer.
+    /// Without a round limit, rounds do not read the step's start: each gets
+    /// the default limit from when it starts.
     pub(crate) fn apply(&mut self, input: HarnessInput) -> HarnessApplyResult {
+        let _clock = ApplyClock::start_at(
+            self.host_step
+                .start(input.determinism.time_unix_ms, Instant::now()),
+        );
         let mut candidate = self.clone();
         match candidate.apply_accepted(input) {
             Ok(transition) => {
@@ -311,6 +345,36 @@ impl HarnessSession {
     /// `HarnessState::pending_model_input`.
     pub(crate) fn pending_model_input(&self) -> Vec<Message> {
         self.state.pending_model_input()
+    }
+
+    /// The model-facing names of the tools this Session runs itself: no tool
+    /// call Action reaches the Runtime for their calls.
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn core_tool_names(&self) -> Vec<&'static str> {
+        crate::core::tools::execution::batch::core_tool_names(
+            self.state.config().settings.tools.programmatic.is_enabled(),
+        )
+    }
+
+    /// Whether the model's tool list offers `search_tool_functions` under the
+    /// Session's current tools.
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn offers_tool_discovery(&self) -> bool {
+        self.state
+            .resolved_tools()
+            .top_level_tools()
+            .iter()
+            .any(|tool| crate::core::features::tool_discovery::is_direct_name(&tool.name))
+    }
+
+    /// The key of the tool each of `names` reaches as a top-level model call in
+    /// this Session, in order, or `None` for a name no top-level tool has.
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn direct_tool_keys(
+        &self,
+        names: &[String],
+    ) -> Vec<Option<crate::core::HookToolKey>> {
+        self.state.resolved_tools().direct_tool_keys(names)
     }
 }
 

@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::core::features::programmatic_tool_calling::RoundCut;
+use crate::core::features::programmatic_tool_calling::RoundDeadline;
 use crate::core::features::programmatic_tool_calling::TypeScriptTool;
 use crate::core::features::programmatic_tool_calling::model::PartialEvaluation;
 use crate::core::features::programmatic_tool_calling::model::ToolState;
@@ -32,13 +34,30 @@ pub(crate) struct EvaluationRequest<'a> {
     /// Set once the program used its time budget. A program that then runs
     /// a fresh step instead of a tool call stops with this error.
     pub(crate) budget_error: Option<Value>,
+    /// When the evaluator stops the program. All the evaluations of one
+    /// `apply` share it: sibling programs, settled rounds, validation
+    /// replays and the wait for an evaluator all count toward it.
+    pub(crate) deadline: RoundDeadline,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum CodeResult {
-    Success { value: Value },
-    Error { error: Value },
+    Success {
+        value: Value,
+    },
+    Error {
+        error: Value,
+    },
+    /// Core stopped the program at its round deadline. `error` is what the
+    /// model sees, like any program error; `cut` is set only by Core, so a
+    /// program cannot make its own error count as a cut round. Never read from
+    /// the isolate's JSON.
+    #[serde(skip_deserializing)]
+    RoundCut {
+        error: Value,
+        cut: RoundCut,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
