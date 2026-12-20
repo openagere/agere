@@ -96,6 +96,8 @@ class TestFileStoreApply:
 
 @contextmanager
 def _file_size_limit(limit: int) -> Iterator[None]:
+    if sys.platform == "win32":
+        pytest.skip("RLIMIT_FSIZE is a POSIX resource limit")
     resource = pytest.importorskip("resource")
     soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
     previous_handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
