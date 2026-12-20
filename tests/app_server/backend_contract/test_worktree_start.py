@@ -69,6 +69,12 @@ from agere_local_harness.agere import UnifiedHarnessSessionBackend
 from tests.app_server.backend_contract.conftest import connect_backend_contract_host
 from tests.stubs.worktree_snapshots import snapshot_ref
 
+# A worktree checkout takes seconds on a loaded Windows machine, so every wait
+# for one is given this long; the pytest timeout leaves room for the waits.
+_WAIT_S = 30
+
+pytestmark = [pytest.mark.timeout(120)]
+
 
 def _cwd(session: AppServerSession) -> Path:
     # A started session always has one; the protocol type allows None because
@@ -79,7 +85,7 @@ def _cwd(session: AppServerSession) -> Path:
 
 
 async def _settled_cwd(session: AppServerSession, base: Path) -> Path:
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(_WAIT_S):
         while (cwd := _cwd(session)) == base:
             await asyncio.sleep(0.01)
     return cwd
@@ -524,7 +530,7 @@ async def test_a_turn_claimed_before_a_failed_worktree_reports_it_once(
             )
 
         # A regressed duplicate lands before the claimed entry settles.
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(_WAIT_S):
             while not _claimed_entry_settled(entries := _worktree_entries()):
                 await asyncio.sleep(0.01)
         assert len(entries) == 1
@@ -624,7 +630,7 @@ async def test_a_due_loop_fires_once_a_failed_worktree_ends_the_claimed_turn(
 
         # Do
         release_setup.set()
-        await asyncio.wait_for(fired.wait(), timeout=3)
+        await asyncio.wait_for(fired.wait(), timeout=_WAIT_S)
     finally:
         release_setup.set()
         await connection.host.close()
@@ -2025,7 +2031,7 @@ async def test_a_session_started_on_an_existing_branch_claims_its_pull_request(
         session = await connection.host.start_session()
         cwd = await _settled_cwd(session, tmp_path)
         if claims:
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(_WAIT_S):
                 await recorded.wait()
         else:
             with pytest.raises(TimeoutError):

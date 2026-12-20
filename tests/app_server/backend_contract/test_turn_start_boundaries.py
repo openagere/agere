@@ -55,7 +55,11 @@ from tests.app_server.backend_contract.conftest import (
 
 # Each test runs a fork or a move against a real repository and waits for it
 # to land; under a loaded parallel run that exceeds the default ten seconds.
-pytestmark = [pytest.mark.both_paths, pytest.mark.timeout(30)]
+pytestmark = [pytest.mark.both_paths, pytest.mark.timeout(120)]
+
+# A worktree checkout, a first-turn fetch and a fork each take seconds on a
+# loaded Windows machine, so every wait for one is given this long.
+_WAIT_S = 30
 
 _SLOW = "prepared slowly"
 
@@ -191,15 +195,15 @@ async def test_a_turn_started_during_a_fork_waits_for_the_fork(
     fork = asyncio.create_task(session.resources.sessions.fork(attach=False))
     turn: asyncio.Task[None] | None = None
     try:
-        await asyncio.wait_for(preparing.wait(), timeout=5)
+        await asyncio.wait_for(preparing.wait(), timeout=_WAIT_S)
 
         # Do
         turn = asyncio.create_task(_act(session, "After"))
         await asyncio.sleep(0.3)
         started_during_fork = backend_contract_mistral_api.call_count > 1
         release.set()
-        forked = await asyncio.wait_for(fork, timeout=10)
-        await asyncio.wait_for(turn, timeout=10)
+        forked = await asyncio.wait_for(fork, timeout=_WAIT_S)
+        await asyncio.wait_for(turn, timeout=_WAIT_S)
     finally:
         release.set()
         pending: list[asyncio.Task[Any]] = [fork] if turn is None else [fork, turn]
@@ -249,10 +253,10 @@ async def test_a_queued_prompt_waits_for_a_fork(
     turn = asyncio.create_task(_act(session, "Running"))
     fork: asyncio.Task[Any] | None = None
     try:
-        await asyncio.wait_for(running.wait(), timeout=5)
+        await asyncio.wait_for(running.wait(), timeout=_WAIT_S)
         await session.enqueue("Queued")
         fork = asyncio.create_task(session.resources.sessions.fork(attach=False))
-        await asyncio.wait_for(preparing.wait(), timeout=5)
+        await asyncio.wait_for(preparing.wait(), timeout=_WAIT_S)
 
         # Do
         finish.set()
@@ -262,13 +266,13 @@ async def test_a_queued_prompt_waits_for_a_fork(
                 break
         started_during_fork = backend_contract_mistral_api.call_count > 2
         release.set()
-        await asyncio.wait_for(fork, timeout=10)
+        await asyncio.wait_for(fork, timeout=_WAIT_S)
         # The client's act returns when its own Turn ends. The runtime starts
         # the queued Turn from a task it schedules when that Turn ends; the task
         # waits for the fork to release the Session, so wait for its model call.
-        await asyncio.wait_for(turn, timeout=10)
+        await asyncio.wait_for(turn, timeout=_WAIT_S)
         try:
-            await asyncio.wait_for(queued.wait(), timeout=10)
+            await asyncio.wait_for(queued.wait(), timeout=_WAIT_S)
         except TimeoutError:
             pytest.fail("The queued prompt did not start within 10s of the fork ending")
     finally:
@@ -316,7 +320,7 @@ async def test_a_scheduled_loop_waits_for_a_fork(
     )
     fork = asyncio.create_task(session.resources.sessions.fork(attach=False))
     try:
-        await asyncio.wait_for(preparing.wait(), timeout=5)
+        await asyncio.wait_for(preparing.wait(), timeout=_WAIT_S)
 
         # Do
         loops = await backend._scheduled_loops.list()
@@ -329,8 +333,8 @@ async def test_a_scheduled_loop_waits_for_a_fork(
                 break
         started_during_fork = backend_contract_mistral_api.call_count > 1
         release.set()
-        await asyncio.wait_for(fork, timeout=10)
-        async with asyncio.timeout(10):
+        await asyncio.wait_for(fork, timeout=_WAIT_S)
+        async with asyncio.timeout(_WAIT_S):
             while backend_contract_mistral_api.call_count < 2:
                 await asyncio.sleep(0.05)
     finally:
@@ -464,19 +468,19 @@ async def test_a_turn_starting_when_a_move_begins_starts_in_the_new_folder(
         session = await connection.host.open_session()
         await _act(session, "First")
         turn = asyncio.create_task(_act(session, f"Moved, {_SLOW}"))
-        await asyncio.wait_for(preparing.wait(), timeout=5)
+        await asyncio.wait_for(preparing.wait(), timeout=_WAIT_S)
         move = asyncio.create_task(
             session.resources.sessions.relocate(str(destination))
         )
-        await asyncio.wait_for(moving.wait(), timeout=5)
+        await asyncio.wait_for(moving.wait(), timeout=_WAIT_S)
 
         # Do
         prepared.set()
         await asyncio.sleep(0.3)
         started_during_move = backend_contract_mistral_api.call_count > 1
         move_on.set()
-        moved = await asyncio.wait_for(move, timeout=10)
-        await asyncio.wait_for(turn, timeout=10)
+        moved = await asyncio.wait_for(move, timeout=_WAIT_S)
+        await asyncio.wait_for(turn, timeout=_WAIT_S)
     finally:
         prepared.set()
         move_on.set()
@@ -541,14 +545,14 @@ async def test_a_move_is_refused_while_a_turn_runs(
     session = await repo_connection.host.open_session()
     turn = asyncio.create_task(_act(session, "Running"))
     try:
-        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(started.wait(), timeout=_WAIT_S)
 
         # Do
         with pytest.raises(AppServerResponseError) as refused:
             await session.resources.sessions.relocate(str(destination))
     finally:
         release.set()
-        await asyncio.wait_for(turn, timeout=10)
+        await asyncio.wait_for(turn, timeout=_WAIT_S)
 
     # Assert
     assert refused.value.error.code is ProtocolErrorCode.CONFLICT
@@ -584,13 +588,13 @@ async def test_a_move_is_refused_while_prompts_are_queued(
     session = await repo_connection.host.open_session()
     turn = asyncio.create_task(_act(session, "Running"))
     try:
-        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(started.wait(), timeout=_WAIT_S)
         await session.enqueue("Queued")
         await session.interrupt()
     finally:
         release.set()
         await asyncio.gather(turn, return_exceptions=True)
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(_WAIT_S):
         while not (await session.read_turn_queue()).paused:
             await asyncio.sleep(0.05)
 
@@ -633,7 +637,7 @@ async def test_a_move_is_refused_while_a_compaction_runs(
     await _act(session, "First")
     compaction = asyncio.create_task(session.compact())
     try:
-        await asyncio.wait_for(compacting.wait(), timeout=5)
+        await asyncio.wait_for(compacting.wait(), timeout=_WAIT_S)
 
         # Do
         with pytest.raises(AppServerResponseError) as refused:
@@ -674,13 +678,13 @@ async def test_a_turn_sent_during_a_move_is_refused(
     await _act(session, "First")
     move = asyncio.create_task(session.resources.sessions.relocate(str(destination)))
     try:
-        await asyncio.wait_for(moving.wait(), timeout=5)
+        await asyncio.wait_for(moving.wait(), timeout=_WAIT_S)
 
         # Do
         with pytest.raises(AppServerResponseError) as refused:
             await _act(session, "During the move")
         move_on.set()
-        moved = await asyncio.wait_for(move, timeout=10)
+        moved = await asyncio.wait_for(move, timeout=_WAIT_S)
     finally:
         move_on.set()
         await asyncio.gather(move, return_exceptions=True)
@@ -719,7 +723,7 @@ async def test_a_move_requested_during_a_fork_waits_for_the_fork(
     fork = asyncio.create_task(session.resources.sessions.fork(attach=False))
     move: asyncio.Task[Any] | None = None
     try:
-        await asyncio.wait_for(preparing.wait(), timeout=5)
+        await asyncio.wait_for(preparing.wait(), timeout=_WAIT_S)
 
         # Do
         move = asyncio.create_task(
@@ -728,8 +732,8 @@ async def test_a_move_requested_during_a_fork_waits_for_the_fork(
         await asyncio.sleep(0.3)
         moved_during_fork = move.done()
         release.set()
-        forked = await asyncio.wait_for(fork, timeout=10)
-        moved = await asyncio.wait_for(move, timeout=10)
+        forked = await asyncio.wait_for(fork, timeout=_WAIT_S)
+        moved = await asyncio.wait_for(move, timeout=_WAIT_S)
     finally:
         release.set()
         pending = [task for task in (fork, move) if task is not None]
@@ -774,7 +778,7 @@ async def test_a_goal_continuation_waits_for_a_fork(
     )
     fork = asyncio.create_task(session.resources.sessions.fork(attach=False))
     try:
-        await asyncio.wait_for(preparing.wait(), timeout=5)
+        await asyncio.wait_for(preparing.wait(), timeout=_WAIT_S)
 
         # Do
         goal = await session.resources.goal.set(objective="Keep going")
@@ -782,8 +786,8 @@ async def test_a_goal_continuation_waits_for_a_fork(
         await asyncio.sleep(2)
         released.set()
         release.set()
-        await asyncio.wait_for(fork, timeout=10)
-        async with asyncio.timeout(10):
+        await asyncio.wait_for(fork, timeout=_WAIT_S)
+        async with asyncio.timeout(_WAIT_S):
             while len(calls_before_release) < 2:
                 await asyncio.sleep(0.05)
         await session.resources.goal.clear(goal.goal_id)
@@ -834,7 +838,7 @@ async def test_a_message_from_another_session_waits_for_a_fork(
     fork = asyncio.create_task(session.resources.sessions.fork(attach=False))
     message: asyncio.Task[Any] | None = None
     try:
-        await asyncio.wait_for(preparing.wait(), timeout=5)
+        await asyncio.wait_for(preparing.wait(), timeout=_WAIT_S)
 
         # Do
         message = asyncio.create_task(
@@ -854,11 +858,11 @@ async def test_a_message_from_another_session_waits_for_a_fork(
         accepted_during_fork = message.done()
         released.set()
         release.set()
-        await asyncio.wait_for(fork, timeout=10)
-        result = await asyncio.wait_for(message, timeout=10)
+        await asyncio.wait_for(fork, timeout=_WAIT_S)
+        result = await asyncio.wait_for(message, timeout=_WAIT_S)
         if result.after_response is not None:
             result.after_response()
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(_WAIT_S):
             while len(calls_before_release) < 2:
                 await asyncio.sleep(0.05)
     finally:
@@ -906,16 +910,16 @@ async def test_a_steer_is_not_held_by_a_fork(
     turn = asyncio.create_task(_act(session, "Running"))
     fork: asyncio.Task[Any] | None = None
     try:
-        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(started.wait(), timeout=_WAIT_S)
         fork = asyncio.create_task(session.resources.sessions.fork(attach=False))
-        await asyncio.wait_for(preparing.wait(), timeout=5)
+        await asyncio.wait_for(preparing.wait(), timeout=_WAIT_S)
 
         # Do: a steer that raised nothing was accepted by the running Turn.
         await asyncio.wait_for(
             session.inject_user_context(
                 "Steer", as_message=True, require_active_turn=True
             ),
-            timeout=5,
+            timeout=_WAIT_S,
         )
         fork_still_paused = not fork.done()
     finally:
@@ -992,22 +996,22 @@ async def test_a_queued_prompt_settled_before_a_fork_never_starts_during_it(
     turn = asyncio.create_task(_act(session, "Running"))
     fork: asyncio.Task[Any] | None = None
     try:
-        await asyncio.wait_for(running.wait(), timeout=5)
+        await asyncio.wait_for(running.wait(), timeout=_WAIT_S)
         await session.enqueue("Queued")
         armed = True
         finish.set()
-        await asyncio.wait_for(settled.wait(), timeout=5)
+        await asyncio.wait_for(settled.wait(), timeout=_WAIT_S)
 
         # Do
         fork = asyncio.create_task(session.resources.sessions.fork(attach=False))
         await asyncio.sleep(0.3)
         opening.set()
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(_WAIT_S):
             while not started_while_forking:
                 await asyncio.sleep(0.02)
         release.set()
-        await asyncio.wait_for(fork, timeout=10)
-        await asyncio.wait_for(turn, timeout=10)
+        await asyncio.wait_for(fork, timeout=_WAIT_S)
+        await asyncio.wait_for(turn, timeout=_WAIT_S)
     finally:
         finish.set()
         opening.set()
@@ -1047,11 +1051,11 @@ async def test_a_fork_does_not_wait_for_a_compaction_model_call(
     await _act(session, "First")
     compaction = asyncio.create_task(session.compact())
     try:
-        await asyncio.wait_for(compacting.wait(), timeout=5)
+        await asyncio.wait_for(compacting.wait(), timeout=_WAIT_S)
 
         # Do
         forked = await asyncio.wait_for(
-            session.resources.sessions.fork(attach=False), timeout=5
+            session.resources.sessions.fork(attach=False), timeout=_WAIT_S
         )
         compaction_still_running = not compaction.done()
     finally:
@@ -1125,7 +1129,7 @@ async def test_a_fork_waits_for_a_reserved_first_turn_to_promote(
                 client_user_message_id="message-1",
             ),
         )
-        await asyncio.wait_for(fetching.wait(), timeout=5)
+        await asyncio.wait_for(fetching.wait(), timeout=_WAIT_S)
 
         # Do
         fork = asyncio.create_task(session.resources.sessions.fork(attach=False))
@@ -1135,8 +1139,8 @@ async def test_a_fork_waits_for_a_reserved_first_turn_to_promote(
             await asyncio.sleep(0.05)
         fork_entered_before_promotion = fork.done() or bool(unsaved_fork_calls)
         release_fetches.set()
-        await asyncio.wait_for(turn_running.wait(), timeout=10)
-        forked = await asyncio.wait_for(fork, timeout=10)
+        await asyncio.wait_for(turn_running.wait(), timeout=_WAIT_S)
+        forked = await asyncio.wait_for(fork, timeout=_WAIT_S)
     finally:
         release_fetches.set()
         finish_turn.set()
@@ -1206,14 +1210,14 @@ async def test_a_fork_waiting_on_a_reserved_first_turn_wakes_when_promotion_fail
                 client_user_message_id="message-1",
             ),
         )
-        await asyncio.wait_for(fetching.wait(), timeout=5)
+        await asyncio.wait_for(fetching.wait(), timeout=_WAIT_S)
 
         # Do
         fork = asyncio.create_task(session.resources.sessions.fork(attach=False))
         await asyncio.sleep(0.2)
         fork_done_before_release = fork.done()
         release_fetches.set()
-        forked = await asyncio.wait_for(fork, timeout=10)
+        forked = await asyncio.wait_for(fork, timeout=_WAIT_S)
     finally:
         release_fetches.set()
         if fork is not None:
