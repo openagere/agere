@@ -10573,7 +10573,14 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         self._rewrite_plugins = rewrite_plugins
         self._mcp_apps = SessionMcpApps(record=self._record_mcp_app)
         self._mcp_app_sources = McpAppSources(
-            merged_catalog=lambda: self._mcp_merged_catalog,
+            # As the Runtime runs it: a stdio server's fingerprint reads the
+            # folder it starts in and its variable names, which the session's
+            # folder and its client's environment complete.
+            merged_catalog=lambda: _as_session_starts(
+                self._mcp_merged_catalog,
+                _mcp_stdio_defaults(self._context),
+                _mcp_session_folder(self._context),
+            ),
             plugin_mcp=lambda: self._context.plugin_mcp,
             plugin_provider=lambda: self._plugin_provider,
             pinned_plugin_names=lambda: frozenset(
@@ -25394,6 +25401,31 @@ def _stdio_cwd(server: ResolvedMCPServerConfig, folder: Path | None) -> Path | N
     if server.cwd is None:
         return folder
     return server.cwd if server.cwd.is_absolute() else folder / server.cwd
+
+
+def _as_session_starts(
+    catalog: ResolvedMCPCatalog, stdio: _MCPStdioDefaults | None, folder: Path | None
+) -> ResolvedMCPCatalog:
+    """``catalog`` with each stdio server's ``cwd`` and ``env`` as its session
+    starts it: what the Runtime runs, and so what an MCP app's fingerprint
+    reads. ``stdio``, for a session with an environment of its own, supplies
+    the folder and the variables the server inherits; else ``folder``.
+    """
+    if stdio is None and folder is None:
+        return catalog
+    return replace(
+        catalog,
+        servers=tuple(
+            server
+            if server.transport != "stdio"
+            else replace(
+                server,
+                cwd=_stdio_cwd(server, folder if stdio is None else stdio.cwd),
+                env=server.env if stdio is None else {**stdio.env, **server.env},
+            )
+            for server in catalog.servers
+        ),
+    )
 
 
 def _harness_mcp_catalog(
