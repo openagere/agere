@@ -39,12 +39,14 @@ repos:
     rev: 38633d9dcfcefeec97cfd6ca7d3466f08dd696d4 # v0.17.7
     hooks:
       # The synced harness/ is linted in dashboard CI against its own project,
-      # and the root [tool.ruff] include leaves it out.
+      # and the root [tool.ruff] include leaves it out. docs/ is left out for
+      # the same reason: the Harness guide's snippets keep their aligned
+      # comments, and `uv run ruff` never reads them.
       - id: ruff-check
         args: [--fix, --unsafe-fixes]
-        exclude: ^harness/
+        exclude: ^(harness/|docs/)
       - id: ruff-format
-        exclude: ^harness/
+        exclude: ^(harness/|docs/)
         args: [--check]
 
   - repo: https://github.com/crate-ci/typos
