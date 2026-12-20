@@ -73,6 +73,7 @@ from agere.app_server._unified_scheduled_loops import ScheduledPrompt
 from agere.app_server._utils import _REFUSED_CREDENTIAL_STATUSES, optional_time_ms
 from agere.app_server.events import (
     ArtifactCreated,
+    ArtifactDismissed,
     ArtifactUpdated,
     HistoryEntryAdded,
     HistoryEntryUpdated,
@@ -123,6 +124,7 @@ from agere.app_server.protocol import (
     SESSION_LIST_CURSOR_INVALID,
     SESSION_LIST_CURSOR_MISMATCH,
     ArtifactCreatedParams,
+    ArtifactDismissedParams,
     ArtifactUpdatedParams,
     HistoryEntryAddedParams,
     HistoryEntryUpdatedParams,
@@ -1638,6 +1640,15 @@ def event_envelope(event: object, event_id: int) -> SessionBackendEvent:
         method = "artifacts/created" if created else "artifacts/updated"
         session_id = event.artifact.session_id
         params = (ArtifactCreatedParams if created else ArtifactUpdatedParams)(
+            event_id=event_id,
+            session_id=session_id,
+            emitted_at=emitted_at,
+            artifact=event.artifact,
+        )
+    elif isinstance(event, ArtifactDismissed):
+        method = "artifacts/dismissed"
+        session_id = event.artifact.session_id
+        params = ArtifactDismissedParams(
             event_id=event_id,
             session_id=session_id,
             emitted_at=emitted_at,

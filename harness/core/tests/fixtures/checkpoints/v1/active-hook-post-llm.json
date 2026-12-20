@@ -1,0 +1,88 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": [
+      {
+        "message": {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical system message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical user message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "runtime-injected context"
+            }
+          ]
+        },
+        "source": "injection",
+        "turn_index": 1
+      }
+    ]
+  },
+  "compaction_count": 2,
+  "turn": {
+    "type": "active",
+    "turn_id": "turn-hook",
+    "iterations": 2,
+    "phase": {
+      "type": "awaiting_hook",
+      "pending": {
+        "hook": "post_llm_call",
+        "hook_binding_ids": [
+          "hook-PostLlmCall"
+        ],
+        "completion_action_id": "f801c064-e3eb-5e7a-91fa-0e61dbdc8057",
+        "candidate": {
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "candidate answer"
+              }
+            ]
+          },
+          "finish_reason": "stop",
+          "usage": {
+            "input_tokens": 10,
+            "output_tokens": 4,
+            "total_tokens": 14,
+            "cached_input_tokens": 3,
+            "cache_write_tokens": 2,
+            "reasoning_tokens": 1
+          }
+        }
+      }
+    },
+    "queued": {
+      "type": "empty"
+    },
+    "pending_steer": [],
+    "model_input_ready": false
+  },
+  "notifications": []
+}

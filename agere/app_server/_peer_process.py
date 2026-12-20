@@ -344,7 +344,7 @@ def session_id(pid: int) -> int | None:
     ``setsid``, which may have exited since. None when it cannot be read; 0
     on Linux when that process is in another PID namespace.
     """
-    if pid <= 0 or not hasattr(os, "getsid"):
+    if sys.platform == "win32" or pid <= 0 or not hasattr(os, "getsid"):
         return None
     try:
         return os.getsid(pid)

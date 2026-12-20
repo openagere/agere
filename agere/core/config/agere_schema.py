@@ -741,6 +741,14 @@ class AgereConfigSchema(ConfigSchema):
             config._missing_model_warnings.append(message)
         # Checks that depend on where allowed_models came from run here: model
         # validators run before origins are assigned.
+        if (
+            config.allowed_models
+            and config.origin_of("allowed_models") == "managed-toml"
+            and not config.available_models()
+        ):
+            raise ValueError(
+                "Managed allowed_models matches none of the configured models."
+            )
         config._warn_unmatched_allowed_models()
         return config
 
@@ -1423,7 +1431,7 @@ class AgereConfigSchema(ConfigSchema):
             for alias, model in self.models.items()
             if self._matches_allowed(model)
         }
-        if self.origin_of("allowed_models") == "admin":
+        if self.origin_of("allowed_models") in {"admin", "managed-toml"}:
             # An administrator's policy must fail closed: an invalid policy must
             # not allow a user-configured model to run.
             return allowed

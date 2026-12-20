@@ -123,7 +123,10 @@ def project_config_view(
         enable_pr_monitoring=config.enable_pr_monitoring,
         experimental_enable_storage_usage=config.experimental_enable_storage_usage,
         experimental_shared_app_server=config.experimental_shared_app_server,
-        experimental_shared_app_server_enforced=False,
+        experimental_shared_app_server_enforced=config.origin_of(
+            "experimental_shared_app_server"
+        )
+        in {"managed-toml", "admin"},
         models=[
             _project_model_config(
                 model,

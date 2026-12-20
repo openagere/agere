@@ -425,6 +425,7 @@ async def test_settling_leftovers_counts_turns_still_running_and_unconfirmed_sta
 def test_a_low_open_file_limit_is_raised_or_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert sys.platform != "win32"
     import resource
 
     limits = {"soft": 256}
@@ -453,6 +454,7 @@ def test_a_low_open_file_limit_is_raised_or_refused(
 def test_a_high_finite_open_file_limit_is_kept_under_an_unlimited_hard_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert sys.platform != "win32"
     import resource
 
     tried: list[int] = []
@@ -470,6 +472,7 @@ def test_a_high_finite_open_file_limit_is_kept_under_an_unlimited_hard_one(
 def test_an_unlimited_open_file_soft_limit_is_lowered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert sys.platform != "win32"
     import resource
 
     tried: list[int] = []
@@ -492,6 +495,7 @@ def test_an_unlimited_open_file_soft_limit_is_lowered(
 def test_an_unlimited_open_file_soft_limit_falls_back_when_the_cap_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert sys.platform != "win32"
     import resource
 
     tried: list[int] = []

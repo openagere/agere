@@ -1399,6 +1399,8 @@ async def test_unified_runtime_declares_the_agere_tool_group(
         "cron",
         "web_fetch",
         "compact_context",
+        "attach_pull_request",
+        "detach_pull_request",
         "get_goal",
         "create_goal",
         "update_goal",
@@ -1686,6 +1688,8 @@ async def test_unified_runtime_offers_start_session_only_with_a_spawner(
             "cron",
             "web_fetch",
             "compact_context",
+            "attach_pull_request",
+            "detach_pull_request",
             *goal_tools,
         ],
         [
@@ -1695,6 +1699,8 @@ async def test_unified_runtime_offers_start_session_only_with_a_spawner(
             "web_fetch",
             "start_session",
             "compact_context",
+            "attach_pull_request",
+            "detach_pull_request",
             *goal_tools,
         ],
     ]
@@ -2015,6 +2021,7 @@ async def test_back_paging_past_a_goal_notice_skips_no_entry(tmp_path: Path) -> 
         return read_response(
             without_probe(snapshot, history_limit),
             str(tmp_path),
+            runtime_type="local",
             scheduled_loops=[],
             goal=None,
             goal_notices=[notice],
@@ -9067,6 +9074,7 @@ def test_unified_read_projects_provider_retry_and_accepts_older_harness_state(
             ),
         ),
         str(tmp_path),
+        runtime_type="local",
         scheduled_loops=[],
         goal=None,
         goal_notices=(),
@@ -9077,6 +9085,7 @@ def test_unified_read_projects_provider_retry_and_accepts_older_harness_state(
     older_harness = read_response(
         cast(Any, SimpleNamespace(state=SimpleNamespace(**state), watermark=2)),
         str(tmp_path),
+        runtime_type="local",
         scheduled_loops=[],
         goal=None,
         goal_notices=(),
@@ -9150,6 +9159,7 @@ def test_unified_read_projects_scheduled_loops_into_session(tmp_path: Path) -> N
     response = read_response(
         cast(Any, snapshot),
         str(tmp_path),
+        runtime_type="local",
         scheduled_loops=loops,
         goal=None,
         goal_notices=(),
@@ -9179,6 +9189,7 @@ def test_unified_read_projects_scheduled_loops_into_session(tmp_path: Path) -> N
         read_response(
             cast(Any, snapshot),
             str(tmp_path),
+            runtime_type="local",
             scheduled_loops=[],
             goal=None,
             goal_notices=(),
@@ -9230,6 +9241,7 @@ def test_unified_read_ignores_new_background_process_fields(tmp_path: Path) -> N
     response = read_response(
         cast(Any, SimpleNamespace(state=state, watermark=1)),
         str(tmp_path),
+        runtime_type="local",
         scheduled_loops=[],
         goal=None,
         goal_notices=(),
@@ -9308,6 +9320,7 @@ def test_unified_read_displays_paths_relative_to_the_cwd_and_workspace_roots(
         cast(Any, SimpleNamespace(state=state, watermark=1)),
         str(cwd),
         workspace_roots=(extra,),
+        runtime_type="local",
         scheduled_loops=[],
         goal=None,
         goal_notices=(),
@@ -13811,6 +13824,7 @@ async def test_a_host_hook_after_a_worktree_move_runs_in_the_worktree(
 
 @pytest.fixture
 def west_of_utc(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    assert sys.platform != "win32"
     monkeypatch.setenv("TZ", "America/Los_Angeles")
     time.tzset()
     yield
@@ -14052,3 +14066,35 @@ async def test_a_shutdown_ends_a_message_waiting_for_a_release(
 
     # Assert
     await asyncio.wait_for(enqueuing, 5)
+
+
+@pytest.mark.asyncio
+async def test_log_level_write_round_trip(tmp_path: Path) -> None:
+    """The settings surface writes this process's log-level chain."""
+    from agere.observability.logging import get_session_override, set_session_override
+
+    previous = get_session_override()
+    host = _harness_backend_host()
+    started = await host.start(SessionStartParams())
+    backend = cast(Any, started.backend)
+    set_session_override(None)
+    try:
+        written = (
+            await backend.dispatch_extension(
+                "diagnostics/logLevel/write",
+                {"sessionId": backend.session_id, "sessionOverride": "debug"},
+            )
+        ).response
+        assert written.session == "DEBUG"
+        assert written.effective == "DEBUG"
+
+        cleared = (
+            await backend.dispatch_extension(
+                "diagnostics/logLevel/write",
+                {"sessionId": backend.session_id, "sessionOverride": None},
+            )
+        ).response
+        assert cleared.session is None
+    finally:
+        set_session_override(previous)
+        await host.shutdown()

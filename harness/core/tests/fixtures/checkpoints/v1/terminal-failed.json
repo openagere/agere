@@ -1,0 +1,64 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": [
+      {
+        "message": {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical system message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical user message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "runtime-injected context"
+            }
+          ]
+        },
+        "source": "injection",
+        "turn_index": 1
+      }
+    ]
+  },
+  "compaction_count": 2,
+  "turn": {
+    "type": "terminal",
+    "turn_id": "terminal-failed",
+    "outcome": {
+      "type": "failed",
+      "error": {
+        "code": "provider_failed",
+        "message": "provider request failed",
+        "retryable": false,
+        "details": {
+          "fixture": true
+        }
+      }
+    }
+  },
+  "last_finished_turn_id": "terminal-failed",
+  "notifications": []
+}

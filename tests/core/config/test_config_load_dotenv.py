@@ -95,6 +95,7 @@ def test_ignores_empty_values(tmp_path: Path) -> None:
     sys.platform == "win32", reason="os.mkfifo is POSIX-only; Windows has no FIFOs"
 )
 def test_reads_from_fifo(tmp_path: Path) -> None:
+    assert sys.platform != "win32"
     fifo_path = tmp_path / ".env.fifo"
     os.mkfifo(fifo_path)
     environ: dict[str, str] = {}

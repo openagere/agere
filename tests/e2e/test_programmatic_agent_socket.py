@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -280,6 +281,7 @@ def test_a_command_the_server_stops_leaves_no_process_behind(
     server killed Agere's tool helper, and the command went with it.
     """
     # Prepare
+    assert sys.platform != "win32"
     sandbox_dir = (tmp_path / "sandbox").resolve()
     sandbox_dir.mkdir()
     output_dir = tmp_path / "out"

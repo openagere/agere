@@ -96,6 +96,7 @@ class TestFileStoreApply:
 
 @contextmanager
 def _file_size_limit(limit: int) -> Iterator[None]:
+    assert sys.platform != "win32"
     resource = pytest.importorskip("resource")
     soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
     previous_handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)

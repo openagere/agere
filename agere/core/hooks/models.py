@@ -135,6 +135,7 @@ class HookConfigIssue(BaseModel):
 
 
 class HookConfigResult(BaseModel):
+    managed_names: frozenset[str] = frozenset()
     hooks: list[HookConfig]
     issues: list[HookConfigIssue]
     runtime_hooks: list[RuntimeHookDefinition] = Field(default_factory=list)

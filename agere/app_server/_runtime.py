@@ -69,6 +69,7 @@ from agere.app_server._host_hooks import (
 )
 from agere.app_server._ignored_tool_settings import ignored_tool_settings
 from agere.app_server._imports import build_local_imports_service
+from agere.app_server._pr_attach import pull_request_list_tools_offered
 from agere.app_server._pr_auto_fix import pull_request_tools_offered
 from agere.app_server._projection import (
     project_config_view,
@@ -151,6 +152,7 @@ from agere.core.config import (
 )
 from agere.core.config.builder import InvalidConfigError
 from agere.core.config.harness_files import HarnessFilesManager
+from agere.core.config.layers.managed import local_managed_layer
 from agere.core.config.orchestrator import ConfigOrchestrator
 from agere.core.config.shell_timeouts import shell_max_timeout, shell_timeout_seconds
 from agere.core.git.worktree import ManagedWorktree
@@ -2207,6 +2209,12 @@ class HarnessProcess:
                     sandboxed=sandbox is not None,
                     headless=options.headless,
                 ),
+                pull_request_list_tools=pull_request_list_tools_offered(
+                    config,
+                    entrypoint=entrypoint,
+                    sandboxed=sandbox is not None,
+                    headless=options.headless,
+                ),
                 cron=caps.scheduled_prompts,
                 web_fetch=web_fetch,
                 session_peer_rename=(
@@ -2460,6 +2468,7 @@ class HarnessProcess:
                             if hook_result is not None
                             else ()
                         ),
+                        *_managed_config_issues(orchestrator),
                         *plugin_hook_issues,
                         # A trusted home is both a project root and the user
                         # root: report each tool file once.
@@ -3177,6 +3186,15 @@ async def create_harness_server(  # noqa: PLR0913 - one hook per own-channel use
     )
 
 
+def _managed_config_issues(
+    orchestrator: ConfigOrchestrator[AgereConfigSchema],
+) -> list[ConfigIssue]:
+    layer = local_managed_layer(orchestrator)
+    if layer is None or layer.load_problem is None:
+        return []
+    return [ConfigIssue(file=str(layer.file_path), message=layer.load_problem)]
+
+
 def _hook_config_issues(result: HookConfigResult) -> list[ConfigIssue]:
     """Project hooks.toml parse/duplicate diagnostics onto the session's issues.
 
@@ -3235,11 +3253,13 @@ def _foreign_hook_definitions(
     from agere.app_server._plugins import pinned_plugin_hook
     from agere_local_harness.agere import ForeignHookDefinition, HookProcess
 
-    user_names = _user_hook_names(harness_files)
+    user_names = _user_hook_names(harness_files) - result.managed_names
     cwd_source = str(cwd)
 
     def from_file(hook: HookConfig) -> Any:
         source = "user" if hook.name in user_names else cwd_source
+        if hook.name in result.managed_names:
+            source = "managed"
         return ForeignHookDefinition(
             name=hook.name,
             point=hook.type.value,
@@ -3283,6 +3303,7 @@ def _foreign_hook_definitions(
         h for h in plugin_hooks if h.config.type not in HOST_HOOK_TYPES
     ]
     ordered = [
+        *(hook for hook in file_hooks if hook.source == "managed"),
         *(hook for hook in file_hooks if hook.source == cwd_source),
         *(
             from_plugin(h)
@@ -3320,7 +3341,7 @@ def _session_hooks(
     plugin_hooks: Sequence[RuntimeHookDefinition] = (),
 ) -> SessionHooks:
     """The hooks the Host fires itself, by type, in the same order as turn hooks."""
-    user_names = _user_hook_names(harness_files)
+    user_names = _user_hook_names(harness_files) - result.managed_names
 
     def from_config(hook: HookConfig) -> HostHook:
         return HostHook(

@@ -1,0 +1,62 @@
+{
+  "direct_pending": {
+    "type": "runtime_builtin_tool_call",
+    "action_id": "308e2fe2-5fca-501b-b891-c474ab9f15a7",
+    "turn_id": "old-edit",
+    "call_id": "call-edit",
+    "call": {
+      "type": "runtime_builtin",
+      "name": "file_system.search_replace",
+      "arguments": {
+        "file_path": "notes.txt",
+        "content": [
+          {
+            "old_str": "draft",
+            "new_str": "final",
+            "replace_all": false
+          }
+        ]
+      }
+    }
+  },
+  "direct_approval": {
+    "type": "approval",
+    "action_id": "a0678935-b1b8-5609-9a29-1e3da00925db",
+    "turn_id": "old-edit",
+    "call_id": "call-edit",
+    "grant_key": "b5933147ea06de803399e8b893e9a836691105bbfc80eef76480feacc1af0772",
+    "tool_id": "file_system.search_replace",
+    "display_name": "edit",
+    "input": {
+      "file_path": "notes.txt",
+      "content": [
+        {
+          "old_str": "draft",
+          "new_str": "final",
+          "replace_all": false
+        }
+      ]
+    }
+  },
+  "program_pending": {
+    "type": "runtime_builtin_tool_call",
+    "action_id": "77903746-f210-5317-bdc3-2fd7cdeabb01",
+    "turn_id": "old-edit",
+    "call_id": "typescript:3:call-program:0:tool:0",
+    "call": {
+      "type": "runtime_builtin",
+      "name": "file_system.search_replace",
+      "arguments": {
+        "file_path": "notes.txt",
+        "content": [
+          {
+            "old_str": "draft",
+            "new_str": "final",
+            "replace_all": false
+          }
+        ]
+      }
+    },
+    "parent_call_id": "call-program"
+  }
+}

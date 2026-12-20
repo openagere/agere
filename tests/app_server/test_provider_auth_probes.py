@@ -315,6 +315,7 @@ class TestProbeEnvFile:
         the value loaded from it at start. With no writer on the pipe, a read
         would hang this test.
         """
+        assert sys.platform != "win32"
         fifo_path = tmp_path / ".env"
         os.mkfifo(fifo_path)
 

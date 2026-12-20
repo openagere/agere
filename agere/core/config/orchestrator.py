@@ -105,7 +105,10 @@ type DefaultLayerResolver = Callable[[], ConfigLayer[RawConfig]]
 # keep the model running instead. Models only a session override or an agent
 # profile defines are written whole: nothing defines them again, so a
 # field-only entry would be an orphan.
+from agere.core.config.layers.managed import LocalManagedConfigLayer
+
 _SPARSE_OVERRIDE_LAYER_TYPES = (
+    LocalManagedConfigLayer,
     DefaultConfigLayer,
     UserConfigFragmentsLayer,
     UserConfigLayer,

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import threading
 from typing import TYPE_CHECKING, Self
 
@@ -584,7 +585,7 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         requires before it reads them (``safe.directory`` aside). Never on a
         platform without user IDs.
         """
-        if not hasattr(os, "geteuid"):
+        if sys.platform == "win32" or not hasattr(os, "geteuid"):
             return False
         folders = [self._repo.git_dir, self._repo.common_dir]
         if self._repo.working_tree_dir is not None:
@@ -801,6 +802,10 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
     def remote_default_branch_ref(self, remote: str = _DEFAULT_REMOTE) -> str | None:
         """The remote-tracking ref for the remote's default branch.
 
+        Fully qualified (``refs/remotes/<remote>/<branch>``): a local branch or
+        tag named ``<remote>/<branch>`` makes the short name ambiguous, and git
+        refuses it as a start point.
+
         None when the remote is absent, or when its HEAD is not recorded
         locally, which is the case for clones made with --single-branch.
         """
@@ -808,13 +813,12 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
             ref = self._repo.git.symbolic_ref("--quiet", f"refs/remotes/{remote}/HEAD")
         except self._gitpy.git_command_error:
             return None
-        prefix = "refs/remotes/"
-        return ref[len(prefix) :] if ref.startswith(prefix) else None
+        return ref if ref.startswith("refs/remotes/") else None
 
     def remote_branch_ref(
         self, branch: str, remote: str = _DEFAULT_REMOTE
     ) -> str | None:
-        """``<remote>/<branch>``, fetched fresh when the remote answers.
+        """``refs/remotes/<remote>/<branch>``, fetched fresh when the remote answers.
 
         A failed fetch falls back to the tip last fetched, as the default
         branch does, so a branch the clone already knew is still continued.
@@ -822,8 +826,8 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         """
         with suppress(GitError):
             self.fetch_branch(remote, branch)
-        ref = f"{remote}/{branch}"
-        return ref if self._has_ref(f"refs/remotes/{ref}") else None
+        ref = f"refs/remotes/{remote}/{branch}"
+        return ref if self._has_ref(ref) else None
 
     def fetch_branch(self, remote: str, branch: str) -> None:
         # Use an explicit destination refspec so callers see the fetched tip

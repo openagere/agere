@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, contextmanager
 import hashlib
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any, cast
 
@@ -28,7 +29,7 @@ def acquire_file_lock(
     another handle's lock on that byte all the same. POSIX locks the whole
     file.
     """
-    if _is_windows():
+    if sys.platform == "win32" or _is_windows():
         msvcrt = cast(Any, __import__("msvcrt"))
 
         # Raw lseek: the lock starts at the descriptor's position.
@@ -51,7 +52,7 @@ def acquire_file_lock(
 
 
 def release_file_lock(file: Any) -> None:
-    if _is_windows():
+    if sys.platform == "win32" or _is_windows():
         msvcrt = cast(Any, __import__("msvcrt"))
 
         # Raw lseek, matching acquire_file_lock.

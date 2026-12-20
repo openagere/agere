@@ -283,12 +283,16 @@ class SharedServerSetup:
     async def listen(self, on_connection: ConnectionHandler) -> Listening:
         # Python 3.13 would remove the socket's file on close: the server
         # removes it itself (``remove_endpoint``).
+        if sys.platform == "win32":
+            raise OSError("listen requires POSIX")
         cleanup = {"cleanup_socket": False} if sys.version_info >= (3, 13) else {}
         return await asyncio.start_unix_server(
             on_connection, sock=self.listener.sock, limit=MAX_LINE_BYTES, **cleanup
         )
 
     def peer(self, writer: asyncio.StreamWriter) -> PeerIdentity:
+        if sys.platform == "win32":
+            raise OSError("peer requires POSIX")
         sock: socket.socket = writer.get_extra_info("socket")
         try:
             uid: int | None = peer_uid(sock)
@@ -323,6 +327,8 @@ class SharedServerSetup:
 
     async def restore_endpoint(self, on_connection: ConnectionHandler) -> Listening:
         """Bind the socket again where its file is gone, and listen on it."""
+        if sys.platform == "win32":
+            raise OSError("restore_endpoint requires POSIX")
         check_run_dir(self.endpoint.run_dir, euid=os.geteuid())
         self.listener = _bind_new(self.endpoint.socket)
         return await self.listen(on_connection)
@@ -519,6 +525,8 @@ def detach_from_terminal() -> None:
     process cannot: started as a process-group leader (a new process group
     without ``setsid``), it is still in its starter's session.
     """
+    if sys.platform == "win32":
+        raise OSError("detach_from_terminal requires POSIX")
     try:
         os.setsid()
     except OSError:
@@ -618,6 +626,8 @@ def _bind_new(path: Path) -> SharedListener:
     """Bind and listen at ``path``, mode 0600. Raises ``OSError``, also when
     a file is already there.
     """
+    if sys.platform == "win32":
+        raise OSError("_bind_new requires POSIX")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.bind(os.fspath(path))

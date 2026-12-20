@@ -31,6 +31,12 @@ from agere.app_server._pr_archive_on_merge import (
     SetPrArchiveOnMergeArgs,
     SetPrArchiveOnMergeResult,
 )
+from agere.app_server._pr_attach import (
+    AttachPullRequestArgs,
+    AttachPullRequestResult,
+    DetachPullRequestArgs,
+    DetachPullRequestResult,
+)
 from agere.app_server._pr_auto_fix import (
     PullRequestToolError,
     SetPrAutoFixArgs,
@@ -427,6 +433,12 @@ class SubscriptionsAdapter:
         async def _emit_artifact_created(self, artifact: SessionArtifact) -> None: ...
 
         def watch_pull_requests(self) -> None: ...
+
+        def _check_pull_request_list(self) -> None: ...
+
+        async def dismiss_artifact(
+            self, artifact: SessionArtifact, *, github_auto_merge: bool = True
+        ) -> None: ...
 
     @property
     def has_subscription_work(self) -> bool:
@@ -1007,15 +1019,92 @@ class SubscriptionsAdapter:
         reference = parse_pull_request_reference(pull_request)
         return await asyncio.to_thread(github_reference, reference, self.cwd)
 
+    async def attach_pull_request(
+        self, args: AttachPullRequestArgs
+    ) -> AttachPullRequestResult:
+        self._check_pull_request_list()
+        reference = parse_pull_request_reference(args.pull_request)
+        ref = await asyncio.to_thread(github_reference, reference, self.cwd)
+        artifact, attached = await self._attached_pull_request(
+            ref, attach_missing=True, source="agent_attached"
+        )
+        url = artifact.external_url
+        return AttachPullRequestResult(
+            pull_request=artifact.external_key,
+            url=url,
+            attached=attached,
+            message=(
+                f"{url} is now in this session's pull requests."
+                if attached
+                else f"This session already shows {url}."
+            ),
+        )
+
+    async def detach_pull_request(
+        self, args: DetachPullRequestArgs
+    ) -> DetachPullRequestResult:
+        self._check_pull_request_list()
+        artifact = self._listed_pull_request(args.pull_request)
+        url = artifact.external_url
+        try:
+            await self.dismiss_artifact(artifact, github_auto_merge=False)
+        except SessionBackendError as exc:
+            raise PullRequestToolError(str(exc)) from exc
+        return DetachPullRequestResult(
+            pull_request=artifact.external_key,
+            url=url,
+            message=(
+                f"{url} is no longer in this session's pull requests, and this "
+                "session's auto-fix and archive after merge for it are off. "
+                "Nothing changed on GitHub: auto-merge, if on, stays on."
+            ),
+        )
+
+    def _listed_pull_request(self, pull_request: str) -> SessionArtifact:
+        reference = parse_pull_request_reference(pull_request)
+        if reference.host not in {None, "github.com"}:
+            raise PullRequestToolError(
+                f"Only github.com pull requests are supported, not {reference.host}"
+            )
+        matches = self._artifact_service.find_github_pull_requests(
+            reference.number, owner=reference.owner, repo=reference.repo
+        )
+        merge_requests = (
+            self._artifact_service.find_gitlab_merge_requests(reference.number)
+            if reference.owner is None
+            else []
+        )
+        if not matches and merge_requests:
+            raise PullRequestToolError(
+                f"{merge_requests[0].external_url} is a GitLab merge request: "
+                "only GitHub pull requests are supported"
+            )
+        if not matches:
+            raise PullRequestToolError(
+                f"This session does not show {pull_request.strip()}"
+            )
+        if len(matches) + len(merge_requests) > 1:
+            listed = ", ".join(
+                artifact.external_url for artifact in [*matches, *merge_requests]
+            )
+            raise PullRequestToolError(
+                f"This session shows {listed}: pass the URL of the one to remove"
+            )
+        return matches[0]
+
     async def _attached_pull_request(
-        self, ref: GitHubPullRequestRef, *, attach_missing: bool
+        self,
+        ref: GitHubPullRequestRef,
+        *,
+        attach_missing: bool,
+        source: Literal["attached", "agent_attached"] = "attached",
     ) -> tuple[SessionArtifact, bool]:
         try:
             (
                 artifact,
                 attached,
             ) = await self._artifact_service.attach_github_pull_request(
-                ref, attach_missing=attach_missing
+                ref, attach_missing=attach_missing, source=source
             )
         except PullRequestAttachError as exc:
             raise PullRequestToolError(str(exc)) from exc

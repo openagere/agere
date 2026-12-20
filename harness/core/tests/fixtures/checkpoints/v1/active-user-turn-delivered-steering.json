@@ -1,0 +1,92 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": [
+      {
+        "message": {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical system message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical user message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "runtime-injected context"
+            }
+          ]
+        },
+        "source": "injection",
+        "turn_index": 1,
+        "turn_id": "turn-user-steered"
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "fix the build"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 1,
+        "turn_id": "turn-user-steered"
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "also run the tests"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 1,
+        "turn_id": "turn-user-steered"
+      }
+    ]
+  },
+  "compaction_count": 2,
+  "turn": {
+    "type": "active",
+    "turn_id": "turn-user-steered",
+    "iterations": 1,
+    "phase": {
+      "type": "awaiting_completion",
+      "action_id": "87822da7-5fc3-5a99-81dd-50d44fd6a392"
+    },
+    "queued": {
+      "type": "empty"
+    },
+    "pending_steer": [],
+    "model_input_ready": false,
+    "delivered_steering": 1
+  },
+  "notifications": []
+}

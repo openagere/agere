@@ -222,7 +222,10 @@ def _run_in_a_session(path: Path, cwd: Path, command: str) -> None:
 class _CliClient:
     """One connection that said hello and initialized, as a CLI's."""
 
+    _sock: socket.socket
+
     def __init__(self, path: Path) -> None:
+        assert sys.platform != "win32"
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.settimeout(READY_TIMEOUT_S)
         self._sock.connect(os.fspath(path))
@@ -304,6 +307,7 @@ def _stop(process: subprocess.Popen[bytes]) -> int:
 
 def _stale_socket(path: Path) -> None:
     """A socket file nothing listens on, as a crashed server leaves."""
+    assert sys.platform != "win32"
     stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     stale.bind(os.fspath(path))
     stale.close()
@@ -355,6 +359,7 @@ def test_a_stale_socket_is_replaced_by_the_lock_holder(servers: SharedServers) -
 def test_the_server_detaches_and_runs_in_its_empty_folder(
     servers: SharedServers,
 ) -> None:
+    assert sys.platform != "win32"
     serving = servers.start()
     _assert_serves(servers.endpoint.socket)
 
@@ -412,6 +417,7 @@ def test_a_process_group_leader_outside_its_own_session_is_refused(
 
 
 def test_a_server_started_with_setsid_serves(servers: SharedServers) -> None:
+    assert sys.platform != "win32"
     serving = servers.start(start_new_session=True)
 
     _assert_serves(servers.endpoint.socket)
@@ -673,6 +679,7 @@ async def _ask(path: Path, message: dict[str, Any]) -> dict[str, Any] | None:
     connection unanswered, which Linux reports as a reset when the sent line
     was never read.
     """
+    assert sys.platform != "win32"
     reader, writer = await asyncio.open_unix_connection(os.fspath(path))
     try:
         writer.write(hello_line(IN_PROCESS_BUILD, "connect"))
@@ -703,6 +710,7 @@ async def _say_hello(
 async def test_each_connection_is_its_own_channel_until_stop(
     in_process_setup: SharedServerSetup,
 ) -> None:
+    assert sys.platform != "win32"
     host = EchoHost()
     listener = SharedListenerServer(
         host, in_process_setup, self_check_interval_s=60, sessions=no_sessions
@@ -734,6 +742,7 @@ async def test_each_connection_is_its_own_channel_until_stop(
 async def test_a_peer_of_another_user_gets_no_answer(
     in_process_setup: SharedServerSetup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert sys.platform != "win32"
     monkeypatch.setattr(_shared_server, "peer_uid", lambda _sock: os.geteuid() + 1)
     host = EchoHost()
     listener = SharedListenerServer(
@@ -754,6 +763,7 @@ async def _hello_answer(path: Path, hello: bytes) -> dict[str, Any] | None:
     """The server's answer to ``hello``, None without one. Asserts that
     nothing is served after an answer that is not ``ok``.
     """
+    assert sys.platform != "win32"
     reader, writer = await asyncio.open_unix_connection(os.fspath(path))
     try:
         writer.write(hello)
@@ -979,6 +989,7 @@ def test_another_users_agere_home_is_refused_before_anything_is_created(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``sudo agere`` keeps ``HOME`` on macOS: nothing root-owned may land there."""
+    assert sys.platform != "win32"
     agere_home = tmp_path / "home"
     refuse_another_users_agere_home(agere_home)  # Missing: created as this user.
     agere_home.mkdir()
@@ -1105,6 +1116,7 @@ async def test_an_idle_listener_stops_after_its_linger(
 async def test_a_connected_client_keeps_it_up_and_its_leaving_starts_the_linger(
     in_process_setup: SharedServerSetup,
 ) -> None:
+    assert sys.platform != "win32"
     host = EchoHost()
     listener = SharedListenerServer(
         host,
@@ -1139,6 +1151,7 @@ async def test_status_hellos_during_the_linger_do_not_extend_it(
 ) -> None:
     # As a tmux status line or a prompt asking ``agere status`` every few
     # seconds: no hello is a client, so none restarts the countdown.
+    assert sys.platform != "win32"
     listener = SharedListenerServer(
         EchoHost(),
         in_process_setup,
@@ -1201,6 +1214,7 @@ async def test_a_session_running_a_turn_keeps_it_up(
 async def test_a_client_queued_at_the_idle_exit_is_served_and_keeps_it_up(
     in_process_setup: SharedServerSetup,
 ) -> None:
+    assert sys.platform != "win32"
     path = in_process_setup.endpoint.socket
     queued: list[socket.socket] = []
 
@@ -1261,6 +1275,7 @@ def _queue_a_client_at_each_exit(
     """The clients that connect as each idle exit starts, just before the
     socket file goes: the loop cannot accept them, so they wait in the queue.
     """
+    assert sys.platform != "win32"
     queued: list[socket.socket] = []
     remove_endpoint = listener._remove_endpoint
 
@@ -1282,6 +1297,7 @@ async def test_a_status_asked_at_the_idle_exit_is_answered_and_lets_it_stop(
 ) -> None:
     # Said after the settle: the exit waits for the hello, and only a
     # ``connect`` it accepted would keep the server up.
+    assert sys.platform != "win32"
     listener = SharedListenerServer(
         EchoHost(),
         in_process_setup,
@@ -1339,6 +1355,7 @@ async def test_a_client_silent_at_the_idle_exit_lets_it_stop_after_the_hello_tim
 async def test_a_connect_said_after_the_settle_at_the_idle_exit_keeps_it_up(
     in_process_setup: SharedServerSetup, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert sys.platform != "win32"
     listener = SharedListenerServer(
         EchoHost(),
         in_process_setup,
@@ -1421,6 +1438,7 @@ async def test_the_self_check_leaves_the_endpoint_to_the_idle_exit(
 ) -> None:
     # Self-checks fall inside the idle exit's window between removing the
     # socket and binding it again: none may bind it meanwhile.
+    assert sys.platform != "win32"
     monkeypatch.setattr(_shared_serving, "_ACCEPTED_SETTLE_S", 0.3)
     path = in_process_setup.endpoint.socket
     queued: list[socket.socket] = []
@@ -1520,6 +1538,7 @@ def test_a_turn_on_a_channel_keeps_the_server_up() -> None:
 async def test_an_install_change_removes_the_socket_and_stops_once_idle(
     in_process_setup: SharedServerSetup,
 ) -> None:
+    assert sys.platform != "win32"
     path = in_process_setup.endpoint.socket
     changed = [False]
     listener = SharedListenerServer(
@@ -1554,6 +1573,7 @@ async def test_an_install_change_removes_the_socket_and_stops_once_idle(
 async def test_a_client_queued_when_an_install_change_drains_is_left_unserved(
     in_process_setup: SharedServerSetup,
 ) -> None:
+    assert sys.platform != "win32"
     path = in_process_setup.endpoint.socket
     queued: list[socket.socket] = []
 
@@ -1641,6 +1661,7 @@ class _EndpointWatchingHost(EchoHost):
 async def test_stopping_removes_the_socket_before_the_channels_end(
     in_process_setup: SharedServerSetup,
 ) -> None:
+    assert sys.platform != "win32"
     path = in_process_setup.endpoint.socket
     host = _EndpointWatchingHost(path)
     listener = SharedListenerServer(

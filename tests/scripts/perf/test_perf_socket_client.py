@@ -97,6 +97,7 @@ async def _serving(
     fake: _FakeSharedServer,
 ) -> AsyncIterator[tuple[socket_client.SocketAppServer, Path]]:
     # Short, under /tmp: a socket path must fit in 104 bytes on macOS.
+    assert sys.platform != "win32"
     run_dir = Path(tempfile.mkdtemp(prefix="vsbt-", dir="/tmp"))
     path = run_dir / "k.sock"
     listener = await asyncio.start_unix_server(fake.handle, path=os.fspath(path))

@@ -51,6 +51,10 @@ from agere.app_server._client_provided_tools import (
 from agere.app_server._cron import CRON_TOOL_NAME
 from agere.app_server._git_hold import git_hold
 from agere.app_server._pr_archive_on_merge import SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME
+from agere.app_server._pr_attach import (
+    ATTACH_PULL_REQUEST_TOOL_NAME,
+    DETACH_PULL_REQUEST_TOOL_NAME,
+)
 from agere.app_server._pr_auto_fix import (
     SET_PR_AUTO_FIX_TOOL_NAME,
     authored_by_gh_account,
@@ -143,7 +147,9 @@ _SHELL_TOOL_SOURCES = frozenset({"bash", "powershell", "git_bash"})
 # nothing. Marking seen, renaming and pinning only update session metadata. These tools
 # are allowed by default; explicit per-tool permissions still take precedence.
 _ALLOWED_BY_DEFAULT = frozenset({
+    ATTACH_PULL_REQUEST_TOOL_NAME,
     CRON_TOOL_NAME,
+    DETACH_PULL_REQUEST_TOOL_NAME,
     LIST_PROJECTS_TOOL_NAME,
     LIST_SESSIONS_TOOL_NAME,
     MARK_SESSIONS_SEEN_TOOL_NAME,

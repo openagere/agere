@@ -185,6 +185,7 @@ class EchoHost:
 
 
 def lock_is_free(path: Path) -> bool:
+    assert sys.platform != "win32"
     import fcntl
 
     fd = os.open(path, os.O_RDWR)
@@ -207,6 +208,7 @@ def connect_when_listening(
     path: Path, *, timeout_s: float = READY_TIMEOUT_S
 ) -> socket.socket:
     """A connection to ``path`` once a server listens there."""
+    assert sys.platform != "win32"
     deadline = time.monotonic() + timeout_s
     while True:
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

@@ -19,6 +19,7 @@ from agere.core.config.layers.project import (
     project_config_candidates,
 )
 from agere.core.config.orchestrator import ConfigOrchestrator
+from agere.core.paths import LOCAL_MANAGED_CONFIG_FILE
 from agere.utils.io import file_signature
 from agere.utils.session_environment import (
     current_session_environment,
@@ -307,7 +308,7 @@ def _user_config_hash(harness_files: HarnessFilesManager | None) -> str:
 
 
 def session_config_inputs(harness_files: HarnessFilesManager) -> Hashable:
-    files: list[Path] = []
+    files: list[Path] = [LOCAL_MANAGED_CONFIG_FILE.path]
     if "user" in harness_files.sources and harness_files.user_config is None:
         files.append(harness_files.user_config_file)
         files.extend(_config_fragment_files(harness_files.user_config_fragments_dir))

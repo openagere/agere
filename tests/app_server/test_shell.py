@@ -63,6 +63,7 @@ async def test_an_interrupt_returns_although_an_escaped_process_holds_the_output
         that arrived before the interrupt.
     """
     # Prepare
+    assert sys.platform != "win32"
     controller = ShellController(tmp_path)
     operation_id = "shell-escaped-child"
     escaped: list[int] = []

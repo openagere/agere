@@ -17,6 +17,7 @@ def _blocks_in_select(thread_id: int) -> bool:
 
 
 def _sigterm_itself_once_waiting(loop_thread_id: int) -> None:
+    assert sys.platform != "win32"
     while not _blocks_in_select(loop_thread_id):
         time.sleep(0.001)
     signal.pthread_kill(threading.get_ident(), signal.SIGTERM)

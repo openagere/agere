@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 import threading
 
 import pytest
@@ -65,6 +66,7 @@ def test_a_missing_file_holds_nothing(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
 def test_a_fifo_is_never_read(tmp_path: Path, parses: list[Path]) -> None:
+    assert sys.platform != "win32"
     path = tmp_path / ".env"
     os.mkfifo(path)
 

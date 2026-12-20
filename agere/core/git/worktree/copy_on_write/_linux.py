@@ -18,6 +18,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 from uuid import uuid4
 
@@ -37,6 +38,8 @@ _BTRFS_VOL_ARGS_NAME_MAX = 4087
 
 
 def _ioctl_ficlone(dest_fd: int, src_fd: int) -> None:
+    if sys.platform == "win32":
+        raise OSError("_ioctl_ficlone requires POSIX")
     import fcntl
 
     ficlone = getattr(fcntl, "FICLONE", _FICLONE)
@@ -44,6 +47,8 @@ def _ioctl_ficlone(dest_fd: int, src_fd: int) -> None:
 
 
 def _clone_file(source: Path, destination: Path) -> None:
+    if sys.platform == "win32":
+        raise OSError("_clone_file requires POSIX")
     open_ro = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     src_fd = os.open(source, open_ro)
     try:
@@ -239,6 +244,8 @@ def _pack_btrfs_vol_args_v2(name: str, *, src_fd: int = 0) -> bytearray:
 
 
 def _btrfs_create_subvolume(path: Path) -> None:
+    if sys.platform == "win32":
+        raise OSError("_btrfs_create_subvolume requires POSIX")
     import fcntl
 
     parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -250,6 +257,8 @@ def _btrfs_create_subvolume(path: Path) -> None:
 
 
 def _btrfs_create_snapshot(source: Path, destination: Path) -> None:
+    if sys.platform == "win32":
+        raise OSError("_btrfs_create_snapshot requires POSIX")
     import fcntl
 
     src_fd = os.open(source, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -267,6 +276,8 @@ def _btrfs_create_snapshot(source: Path, destination: Path) -> None:
 
 
 def _btrfs_destroy_subvolume(path: Path) -> bool:
+    if sys.platform == "win32":
+        raise OSError("_btrfs_destroy_subvolume requires POSIX")
     import fcntl
 
     encoded = os.fsencode(path.name)

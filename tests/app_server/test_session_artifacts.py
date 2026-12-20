@@ -9,20 +9,30 @@ import json
 from pathlib import Path
 import time
 from types import SimpleNamespace
-from typing import Any, Literal, NoReturn
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any, Literal, NoReturn, cast
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID
 
 import pytest
 
+from agere.app_server._config_changes import ConfigChanges
 from agere.app_server._dispatch import RequestFailure
+from agere.app_server._listed_rows import ListedRows
+from agere.app_server._mcp_auth import MCPAuthenticationService
+from agere.app_server._plugin_mcp import PluginMCPCatalog
 from agere.app_server._session_artifacts import (
     ArtifactRequestHandler,
     PullRequestAttachError,
     SessionArtifactService,
     to_public_artifact,
 )
-from agere.app_server._session_backend_port import SessionBackendError
+from agere.app_server._session_backend_port import (
+    ResolvedMCPCatalog,
+    SessionBackendError,
+)
+from agere.app_server._session_hosts import NO_SESSION_HOSTS
+from agere.app_server._session_lease_poll import SharedSessionLeases
+from agere.app_server._skill_watch import SharedSkillWatch
 from agere.app_server.events import (
     ArtifactCreated,
     ArtifactUpdated,
@@ -42,6 +52,7 @@ from agere.app_server.protocol import (
     PublicGitLabMergeRequestDetails,
     SubscriptionsSetParams,
 )
+from agere.core.config.harness_files import HarnessFilesManager
 from agere.core.git.forge_sync import GitHubPullRequestRef
 from agere.core.session.artifact_detector import (
     CheckedOutPullRequest,
@@ -54,7 +65,15 @@ from agere.core.session.artifacts import (
     GitLabMergeRequestArtifact,
     SessionArtifact,
 )
+from agere.core.session.session_loader import SessionLoader
+from agere.core.tools.mcp.registry import MCPRegistry
+from agere.core.tools.permissions import PermissionStore
+from agere.core.trusted_folders import TrustedFoldersManager
 from agere.core.types import SessionMetadata
+from tests.app_server._runtime_hosts import LOCAL_RUNTIME
+from tests.conftest import build_test_agere_config
+from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
+from tests.stubs.process_services import fake_process_services
 
 SESSION_ID = "01929a3b-7c4d-7e5f-8a9b-0c1d2e3f4a5b"
 
@@ -2353,3 +2372,463 @@ class TestToolCreatedPullRequests:
         assert artifact.details.repo_id == 42
         assert artifact.details.state == "open"
         resolve.assert_not_awaited()
+
+
+from agere.app_server._pr_attach import AttachPullRequestArgs, DetachPullRequestArgs
+from agere.app_server._pr_auto_fix import PullRequestToolError
+from tests.stubs.app_server import FakeSessionBackendServices
+
+_PR_URL = "https://github.com/mistralai/dashboard/pull/86105"
+
+
+def _artifact_adapter(
+    tmp_path: Path,
+    *,
+    pr_monitoring: bool = True,
+    auto_fix: bool = False,
+    cwd: str | None = None,
+    services: FakeSessionBackendServices | None = None,
+    ephemeral: bool = True,
+    **config: Any,
+) -> Any:
+    """A real UnifiedHarnessBackendAdapter over inert context doubles.
+
+    Mirrors the inert adapter of test_unified_harness_backend_adapter with the
+    ``enable_pr_monitoring`` setting (gates detection and watching) and the
+    session cwd configurable; the artifact service under test is real.
+    """
+    pytest.importorskip("agere_local_harness.agere")
+    from agere.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+        UnifiedRuntimeDerivation,
+        UnifiedSessionContext,
+    )
+    from agere_local_harness.agere import LocalRuntimeAdapterConfig
+    from agere_local_harness.agere._host import _core_config
+
+    orchestrator = FakeConfigOrchestrator(
+        build_test_agere_config(
+            enable_pr_monitoring=pr_monitoring,
+            experimental_enable_pr_auto_fix=auto_fix,
+            **config,
+        )
+    )
+    context = UnifiedSessionContext(
+        storage_root=str(tmp_path),
+        plugins=cast(Any, object()),
+        plugin_provider=cast(Any, object()),
+        requested_plugins=(),
+        config_orchestrator=orchestrator,
+        harness_files=HarnessFilesManager(
+            sources=(), trust_store=TrustedFoldersManager()
+        ).for_session(Path(cwd) if cwd is not None else tmp_path),
+        agents=cast(Any, None),
+        derive=cast(Any, None),
+        permissions=cast(
+            Any,
+            SimpleNamespace(
+                store=PermissionStore(),
+                follow_widened_roots=lambda _roots: None,
+                read_saved_outputs=lambda _directory: None,
+            ),
+        ),
+        mcp_catalog=ResolvedMCPCatalog(revision="test", servers=()),
+        mcp_authorization_provider=MCPAuthenticationService(),
+        plugin_mcp=PluginMCPCatalog(MCPRegistry(), MCPAuthenticationService()),
+        mcp_cache_root=str(tmp_path / "mcp-descriptors"),
+        mcp_discovery_flights=fake_process_services().mcp_discovery.flights(),
+        mcp_enable_system_trust_store=False,
+        keep_awake=fake_process_services().keep_awake,
+        skill_watch=SharedSkillWatch(),
+        config_changes=ConfigChanges(),
+    )
+
+    derivation = UnifiedRuntimeDerivation(
+        runtime=cast(Any, object()),
+        core_config=_core_config(SESSION_ID),
+        adapter_config=LocalRuntimeAdapterConfig(),
+        skill_payloads={},
+        registry_versions={},
+    )
+    adapter = UnifiedHarnessBackendAdapter(
+        cast(Any, _ArtifactSession(SESSION_ID, cwd=cwd, ephemeral=ephemeral)),
+        context,
+        derivation,
+        services=services,
+        runtime_host=LOCAL_RUNTIME,
+        session_hosts=NO_SESSION_HOSTS,
+    )
+    return adapter
+
+
+def _artifact_host(
+    tmp_path: Path,
+    *,
+    pr_monitoring: bool | Callable[[], bool] = False,
+    auto_fix: bool = False,
+) -> Any:
+    """A real host adapter over an inert harness, rooted at ``tmp_path``.
+
+    The cold artifact path reads ``<storage_root>/unified/<session_id>/
+    meta.json`` through the read context, so the only context field that
+    matters is the storage root. ``pr_monitoring`` may be a callable, read at
+    each session read, to change the setting between reads.
+    """
+    pytest.importorskip("agere_local_harness.agere")
+    from agere.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendHostAdapter,
+        UnifiedReadContext,
+    )
+
+    async def build_read_context(options: Any) -> UnifiedReadContext:
+        enabled = pr_monitoring() if callable(pr_monitoring) else pr_monitoring
+        return UnifiedReadContext(
+            storage_root=str(tmp_path),
+            config_orchestrator=FakeConfigOrchestrator(
+                build_test_agere_config(
+                    enable_pr_monitoring=enabled,
+                    experimental_enable_pr_auto_fix=auto_fix,
+                )
+            ),
+            harness_files=HarnessFilesManager(
+                sources=(), trust_store=TrustedFoldersManager()
+            ).for_session(tmp_path),
+            build_agents=cast(Any, None),
+        )
+
+    host = UnifiedHarnessBackendHostAdapter(
+        cast(Any, Mock()),
+        cast(Any, None),
+        build_read_context=build_read_context,
+        session_hosts=NO_SESSION_HOSTS,
+        session_leases=SharedSessionLeases(),
+        listed_rows=ListedRows(),
+    )
+
+    # The stored session's cwd comes from its runtime host, which the inert
+    # harness does not have: its context is the host's.
+    async def stored_session_context(session_id: str) -> UnifiedReadContext:
+        return await build_read_context(None)
+
+    host._stored_session_context = stored_session_context
+    return host
+
+
+class TestAgentPullRequestList:
+    @pytest.fixture(autouse=True)
+    def readable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "agere.app_server._session_artifacts.find_cli_binary", lambda name: name
+        )
+
+    @pytest.fixture(autouse=True)
+    def authored(self, monkeypatch: pytest.MonkeyPatch) -> dict[str, bool | None]:
+        author: dict[str, bool | None] = {"mine": True}
+        monkeypatch.setattr(
+            "agere.app_server._unified_subscriptions.gh_account_authorship",
+            lambda _url, _cwd: author["mine"],
+        )
+        return author
+
+    @pytest.mark.asyncio
+    async def test_detaching_turns_off_the_sessions_automations_but_not_github_auto_merge(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        github.snapshot = _snapshot(is_auto_merge_enabled=True)
+        calls: list[bool] = []
+        _patch_set_auto_merge(
+            monkeypatch, lambda gh_path, host, ref, *, enabled: calls.append(enabled)
+        )
+        adapter, _services = self._adapter(tmp_path, auto_fix=True)
+        monkeypatch.setattr(adapter, "_runs_in_desktop", lambda: True)
+        artifact = _seed_service_with_artifact(adapter._artifact_service)
+        adapter._auto_fixable = AsyncMock(return_value=[artifact.external_key])
+        host = _artifact_host(tmp_path, pr_monitoring=True, auto_fix=True)
+        host._adapters[SESSION_ID] = adapter
+
+        try:
+            await _auto_fix(host, artifact)
+            await _archive_on_merge(host, artifact)
+            result = await adapter.detach_pull_request(
+                DetachPullRequestArgs(pull_request=artifact.external_url)
+            )
+        finally:
+            await _close_cache()
+
+        assert calls == []
+        assert adapter._artifact_service.list_artifacts() == []
+        assert [
+            (item.enabled, item.archive_on_merge)
+            for item in adapter._subscriptions.snapshot()
+        ] == [(False, None)]
+        assert "Nothing changed on GitHub" in result.message
+
+    @staticmethod
+    def _host_of(tmp_path: Path, adapter: Any) -> Any:
+        host = _artifact_host(tmp_path, pr_monitoring=True)
+        host._adapters[SESSION_ID] = adapter
+        return host
+
+    @staticmethod
+    def _adapter(
+        tmp_path: Path, **config: Any
+    ) -> tuple[Any, FakeSessionBackendServices]:
+        services = FakeSessionBackendServices()
+        adapter = _artifact_adapter(tmp_path, services=services, **config)
+        adapter._artifact_service._session_dir.mkdir(parents=True, exist_ok=True)
+        _write_metadata(adapter._artifact_service._session_dir, artifacts=[])
+        return adapter, services
+
+    @pytest.mark.asyncio
+    async def test_the_agent_attaches_a_pull_request_without_its_automations(
+        self, tmp_path: Path, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot(is_auto_merge_enabled=False)
+        adapter, services = self._adapter(
+            tmp_path,
+            auto_fix=True,
+            pr_auto_fix_new_prs=True,
+            pr_auto_merge_new_prs=True,
+            pr_archive_on_merge_new_prs=True,
+        )
+        host = self._host_of(tmp_path, adapter)
+
+        try:
+            result = await host.attach_pull_request(
+                SESSION_ID, AttachPullRequestArgs(pull_request=_PR_URL)
+            )
+            await asyncio.gather(*adapter._subscription_tasks)
+        finally:
+            await _close_cache()
+
+        assert (result.url, result.attached) == (_PR_URL, True)
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            _PR_URL
+        ]
+        assert [method for method, _ in services.notifications] == ["artifacts/created"]
+        assert adapter._subscriptions.snapshot() == []
+
+    @pytest.mark.asyncio
+    async def test_a_subagents_call_attaches_to_the_root(
+        self, tmp_path: Path, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot()
+        adapter, services = self._adapter(tmp_path)
+        await TestSubagentShellEffects._register_then_update(
+            adapter, registered=[], updated=[]
+        )
+        host = self._host_of(tmp_path, adapter)
+
+        try:
+            await host.attach_pull_request(
+                TestSubagentShellEffects.CHILD_ID,
+                AttachPullRequestArgs(pull_request=_PR_URL),
+            )
+        finally:
+            await _close_cache()
+
+        assert [a.session_id for a in adapter._artifact_service.list_artifacts()] == [
+            SESSION_ID
+        ]
+        (_, created) = services.notifications[-1]
+        assert isinstance(created, ArtifactCreatedParams)
+        assert created.session_id == SESSION_ID
+
+    @pytest.mark.asyncio
+    async def test_a_detached_pull_request_stays_gone_until_the_agent_attaches_it(
+        self, tmp_path: Path, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot(is_auto_merge_enabled=False)
+        adapter, services = self._adapter(tmp_path)
+        host = self._host_of(tmp_path, adapter)
+
+        try:
+            await host.attach_pull_request(
+                SESSION_ID, AttachPullRequestArgs(pull_request=_PR_URL)
+            )
+            detached = await host.detach_pull_request(
+                SESSION_ID, DetachPullRequestArgs(pull_request="#86105")
+            )
+            metadata = SessionLoader.load_metadata(
+                adapter._artifact_service._session_dir
+            )
+            again = await host.attach_pull_request(
+                SESSION_ID, AttachPullRequestArgs(pull_request=_PR_URL)
+            )
+        finally:
+            await _close_cache()
+
+        assert detached.url == _PR_URL
+        assert metadata.artifacts == []
+        assert [a.external_url for a in metadata.dismissed_artifacts] == [_PR_URL]
+        assert [
+            method
+            for method, _ in services.notifications
+            if method != "artifacts/updated"
+        ] == ["artifacts/created", "artifacts/dismissed", "artifacts/created"]
+        assert again.attached is True
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            _PR_URL
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_pull_request_the_session_does_not_show_is_not_detached(
+        self, tmp_path: Path
+    ) -> None:
+        adapter, _services = self._adapter(tmp_path)
+
+        with pytest.raises(PullRequestToolError, match="does not show"):
+            await adapter.detach_pull_request(DetachPullRequestArgs(pull_request="7"))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("github_listed", "says"),
+        [(False, "is a GitLab merge request"), (True, "pass the URL")],
+    )
+    async def test_a_bare_number_never_detaches_a_github_pr_for_a_listed_gitlab_mr(
+        self,
+        tmp_path: Path,
+        github: _GitHub,
+        monkeypatch: pytest.MonkeyPatch,
+        github_listed: bool,
+        says: str,
+    ) -> None:
+        github.snapshot = _snapshot()
+        monkeypatch.setattr(
+            "agere.app_server._session_artifacts.resolve_gitlab_repo_id",
+            AsyncMock(return_value=4242),
+        )
+        adapter, _services = self._adapter(tmp_path)
+        await adapter._artifact_service.on_shell_effect(
+            GLAB_COMMAND, GLAB_STDOUT, "", "completed"
+        )
+
+        try:
+            if github_listed:
+                await adapter.attach_pull_request(
+                    AttachPullRequestArgs(
+                        pull_request="https://github.com/mistralai/dashboard/pull/7"
+                    )
+                )
+            with pytest.raises(PullRequestToolError, match=says):
+                await adapter.detach_pull_request(
+                    DetachPullRequestArgs(pull_request="7")
+                )
+        finally:
+            await _close_cache()
+
+        assert len(adapter._artifact_service.list_artifacts()) == 1 + github_listed
+
+    @pytest.mark.asyncio
+    async def test_a_github_url_never_detaches_an_enterprise_pull_request(
+        self, tmp_path: Path
+    ) -> None:
+        adapter, _services = self._adapter(tmp_path)
+        github_com = _github_artifact()
+        assert github_com.details is not None
+        enterprise = github_com.model_copy(
+            update={
+                "external_key": "ghe.example.com/mistralai/dashboard/pull/86105",
+                "external_url": "https://ghe.example.com/mistralai/dashboard/pull/86105",
+                "details": github_com.details.model_copy(
+                    update={"repo_host": "ghe.example.com"}
+                ),
+            }
+        )
+        adapter._artifact_service._artifacts[enterprise.external_key] = enterprise
+
+        with pytest.raises(PullRequestToolError, match="does not show"):
+            await adapter.detach_pull_request(
+                DetachPullRequestArgs(pull_request=_PR_URL)
+            )
+
+        assert adapter._artifact_service.list_artifacts() == [enterprise]
+
+    @pytest.mark.asyncio
+    async def test_a_subagent_cannot_detach_its_roots_pull_request(
+        self, tmp_path: Path, github: _GitHub
+    ) -> None:
+        github.snapshot = _snapshot()
+        adapter, _services = self._adapter(tmp_path)
+        await TestSubagentShellEffects._register_then_update(
+            adapter, registered=[], updated=[]
+        )
+        host = self._host_of(tmp_path, adapter)
+
+        try:
+            await host.attach_pull_request(
+                SESSION_ID, AttachPullRequestArgs(pull_request=_PR_URL)
+            )
+            with pytest.raises(PullRequestToolError, match="Only a top-level session"):
+                await host.detach_pull_request(
+                    TestSubagentShellEffects.CHILD_ID,
+                    DetachPullRequestArgs(pull_request=_PR_URL),
+                )
+        finally:
+            await _close_cache()
+
+        assert [a.external_url for a in adapter._artifact_service.list_artifacts()] == [
+            _PR_URL
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_subscription_store_failure_is_a_tool_error(
+        self, tmp_path: Path, github: _GitHub, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        github.snapshot = _snapshot(is_auto_merge_enabled=False)
+        adapter, _services = self._adapter(tmp_path)
+
+        async def refuse(*_args: Any, **_kwargs: Any) -> None:
+            raise SessionBackendError(
+                ProtocolErrorCode.INTERNAL_ERROR, "Could not save the subscriptions"
+            )
+
+        monkeypatch.setattr(adapter, "dismiss_artifact", refuse)
+
+        try:
+            await adapter.attach_pull_request(
+                AttachPullRequestArgs(pull_request=_PR_URL)
+            )
+            with pytest.raises(PullRequestToolError, match="Could not save"):
+                await adapter.detach_pull_request(
+                    DetachPullRequestArgs(pull_request=_PR_URL)
+                )
+        finally:
+            await _close_cache()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("pull_request", "says"),
+        [
+            ("https://gitlab.com/group/project/-/merge_requests/5", "GitLab merge"),
+            ("https://ghe.example.com/o/r/pull/5", "Only github.com"),
+        ],
+    )
+    async def test_only_github_pull_requests_are_attached(
+        self, tmp_path: Path, pull_request: str, says: str
+    ) -> None:
+        adapter, _services = self._adapter(tmp_path)
+
+        with pytest.raises(PullRequestToolError, match=says):
+            await adapter.attach_pull_request(
+                AttachPullRequestArgs(pull_request=pull_request)
+            )
+
+        assert adapter._artifact_service.list_artifacts() == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("pr_monitoring", "sandbox", "says"),
+        [(False, None, "PR monitoring is off"), (True, object(), "sandboxed")],
+    )
+    async def test_nothing_is_attached_where_agere_does_not_read_pull_requests(
+        self, tmp_path: Path, pr_monitoring: bool, sandbox: object, says: str
+    ) -> None:
+        adapter, _services = self._adapter(tmp_path, pr_monitoring=pr_monitoring)
+        if sandbox is not None:
+            adapter._adapter_config = cast(Any, SimpleNamespace(sandbox=sandbox))
+
+        with pytest.raises(PullRequestToolError, match=says):
+            await adapter.attach_pull_request(
+                AttachPullRequestArgs(pull_request=_PR_URL)
+            )

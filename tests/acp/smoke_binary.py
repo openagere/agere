@@ -217,6 +217,7 @@ def _screen_text(output: bytearray) -> str:
 
 
 def test_setup_renders_onboarding(binary: Path) -> None:
+    assert sys.platform != "win32"
     if platform.system() == "Windows":
         # Windows does not provide the Unix pty module used to drive the TUI here.
         print("SKIP: --setup pty smoke test (Windows)")

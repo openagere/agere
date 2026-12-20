@@ -1,0 +1,70 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": [
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "load the review skill"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_call",
+              "id": "direct-skill",
+              "name": "skill",
+              "arguments": {
+                "type": "json",
+                "raw": "{\"name\":\"zeta-review\"}",
+                "value": {
+                  "name": "zeta-review"
+                }
+              }
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      }
+    ]
+  },
+  "compaction_count": 0,
+  "turn": {
+    "type": "active",
+    "turn_id": "turn-skill-read",
+    "iterations": 1,
+    "phase": {
+      "type": "awaiting_tool_batch",
+      "batch": {
+        "executions": [
+          {
+            "type": "direct_pending",
+            "call": {
+              "type": "runtime_builtin",
+              "name": "skill.read",
+              "arguments": {
+                "name": "zeta-review"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "queued": {
+      "type": "empty"
+    },
+    "pending_steer": [],
+    "model_input_ready": false
+  },
+  "notifications": []
+}

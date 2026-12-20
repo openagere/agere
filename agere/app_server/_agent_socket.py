@@ -101,6 +101,7 @@ from dataclasses import dataclass
 import itertools
 import json
 from pathlib import Path, PurePosixPath
+import sys
 from typing import Literal
 
 from pydantic import ConfigDict, Field, JsonValue, ValidationError
@@ -512,6 +513,8 @@ async def _call[ResultT: _Reply](
 
 async def _exchange(path: Path, line: bytes) -> bytes:
     """Send one request line and read one reply line on a new connection."""
+    if sys.platform == "win32":
+        raise OSError("_exchange requires POSIX")
     try:
         reader, writer = await asyncio.open_unix_connection(
             path, limit=REPLY_LIMIT_BYTES

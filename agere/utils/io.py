@@ -376,7 +376,7 @@ def _write_temp(tmp: Path, data: bytes, *, mode: int | None = None) -> None:
     try:
         # Not mkstemp: when mode is None, 0o600 would hide a new file from other users.
         with open(tmp, "xb", opener=opener) as handle:
-            if mode is not None and hasattr(os, "fchmod"):
+            if mode is not None and sys.platform != "win32" and hasattr(os, "fchmod"):
                 os.fchmod(handle.fileno(), mode)
             handle.write(data)
             handle.flush()

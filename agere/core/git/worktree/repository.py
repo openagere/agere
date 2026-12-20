@@ -720,7 +720,7 @@ class WorktreeRepository:
         ref = self._git.remote_default_branch_ref()
         if ref is None:
             return None
-        remote, _, branch = ref.partition("/")
+        remote, _, branch = ref.removeprefix("refs/remotes/").partition("/")
         if on_progress is not None:
             on_progress(WorktreeCreationProgress(WorktreeCreationPhase.FETCHING))
         try:

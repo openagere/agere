@@ -624,6 +624,8 @@ def test_todo_is_routed_to_the_name_its_permission_is_configured_under() -> None
         f"{AGERE_TOOL_GROUP}.set_pr_auto_fix": "set_pr_auto_fix",
         f"{AGERE_TOOL_GROUP}.set_pr_archive_on_merge": "set_pr_archive_on_merge",
         f"{AGERE_TOOL_GROUP}.set_pr_auto_merge": "set_pr_auto_merge",
+        f"{AGERE_TOOL_GROUP}.attach_pull_request": "attach_pull_request",
+        f"{AGERE_TOOL_GROUP}.detach_pull_request": "detach_pull_request",
         f"{AGERE_TOOL_GROUP}.web_fetch": "web_fetch",
     }
     assert AGERE_PROVIDED_TOOL_MODES == {
@@ -648,6 +650,8 @@ def test_todo_is_routed_to_the_name_its_permission_is_configured_under() -> None
         "set_pr_auto_fix": "ask",
         "set_pr_archive_on_merge": "ask",
         "set_pr_auto_merge": "ask",
+        "attach_pull_request": "ask",
+        "detach_pull_request": "ask",
         "web_fetch": "ask",
     }
 

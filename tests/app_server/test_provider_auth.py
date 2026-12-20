@@ -11,6 +11,7 @@ from collections.abc import Iterator
 import os
 from pathlib import Path
 import socket
+import sys
 import threading
 
 import keyring
@@ -748,6 +749,7 @@ class TestReadProviderAuth:
         ``/status``: both answer with the value loaded from it at start, and
         neither blocks on the pipe (nothing writes to it here).
         """
+        assert sys.platform != "win32"
         env_file = GLOBAL_ENV_FILE.path
         env_file.parent.mkdir(parents=True, exist_ok=True)
         env_file.unlink(missing_ok=True)

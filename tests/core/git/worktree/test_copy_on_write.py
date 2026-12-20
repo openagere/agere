@@ -108,6 +108,7 @@ def _create(repo: Path, name: str) -> PreparedWorktree:
 
 
 def _fake_ficlone(dest_fd: int, src_fd: int) -> None:
+    assert sys.platform != "win32"
     data = os.pread(src_fd, os.fstat(src_fd).st_size, 0)
     os.pwrite(dest_fd, data, 0)
 

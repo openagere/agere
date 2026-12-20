@@ -780,6 +780,7 @@ class TestEnvFileSafetyGuards:
     def test_remove_skips_fifo_env_file_without_hanging(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        assert sys.platform != "win32"
         env_path = GLOBAL_ENV_FILE.path
         env_path.parent.mkdir(parents=True, exist_ok=True)
         os.mkfifo(env_path)
@@ -896,6 +897,7 @@ class TestEnvFileSafetyGuards:
     def test_save_fallback_refuses_fifo_without_hanging(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        assert sys.platform != "win32"
         env_path = GLOBAL_ENV_FILE.path
         env_path.parent.mkdir(parents=True, exist_ok=True)
         os.mkfifo(env_path)

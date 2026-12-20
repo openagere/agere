@@ -181,6 +181,7 @@ from agere.app_server._local_projects import (
     LocalProjectStoreUnreadable,
     stamped_project,
 )
+from agere.app_server._log_level import log_level_response
 from agere.app_server._loop_prompt import (
     is_loop_prompt,
     prepare_loop_queue,
@@ -241,6 +242,12 @@ from agere.app_server._pr_archive_on_merge import (
     SET_PR_ARCHIVE_ON_MERGE_TOOL_NAME,
     SetPrArchiveOnMergeArgs,
     SetPrArchiveOnMergeResult,
+)
+from agere.app_server._pr_attach import (
+    AttachPullRequestArgs,
+    AttachPullRequestResult,
+    DetachPullRequestArgs,
+    DetachPullRequestResult,
 )
 from agere.app_server._pr_auto_fix import (
     SET_PR_AUTO_FIX_TOOL_NAME,
@@ -734,6 +741,7 @@ from agere.app_server.protocol import (
     AgentSwitchParams,
     ApprovalPolicySwitchParams,
     ArtifactCreatedParams,
+    ArtifactDismissedParams,
     ArtifactsListParams,
     ArtifactsListResponse,
     ArtifactsMarkViewedParams,
@@ -776,6 +784,8 @@ from agere.app_server.protocol import (
     EventNotificationParams,
     HistoryEntryAddedParams,
     LocalProjectCloudOwner,
+    LogLevelResponse,
+    LogLevelWriteParams,
     LoopsClearParams,
     LoopsClearResponse,
     LoopsCreateParams,
@@ -998,7 +1008,11 @@ from agere.core.types import (
     SessionProject,
     UsageSnapshot,
 )
-from agere.observability.logging import logger
+from agere.observability.logging import (
+    logger,
+    set_config_log_level,
+    set_session_override,
+)
 from agere.user_content import UserDisplayContent
 from agere.utils import AGERE_WARNING_TAG, AgentEntrypoint
 from agere.utils.io import file_signature
@@ -1789,9 +1803,11 @@ async def _turn_off_automations(
     artifact: SessionArtifact,
     subscription: Subscription | None,
     turn_off: Callable[[SubscriptionsSetParams], Awaitable[object]],
+    *,
+    github_auto_merge: bool = True,
 ) -> dict[str, bool]:
     # GitHub can refuse: it goes first, so a refusal changes nothing.
-    had_auto_merge = await read_auto_merge(artifact)
+    had_auto_merge = github_auto_merge and await read_auto_merge(artifact)
     if had_auto_merge:
         try:
             await set_auto_merge(artifact, enabled=False)
@@ -5385,6 +5401,8 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
             set_pr_auto_fix=self.set_pr_auto_fix,
             set_pr_archive_on_merge=self.set_pr_archive_on_merge,
             set_pr_auto_merge=self.set_pr_auto_merge,
+            attach_pull_request=self.attach_pull_request,
+            detach_pull_request=self.detach_pull_request,
             # Read per call, not captured: `/config` can raise or lower the cap
             # inside a session's life.
             max_todos=lambda: resolved_max_todos(
@@ -7064,6 +7082,28 @@ class UnifiedHarnessBackendHostAdapter:  # noqa: PLR0904 - implements app-server
     ) -> SetPrAutoMergeResult:
         adapter = self._pull_request_automations_of(session_id)
         return await adapter.set_pr_auto_merge(args)
+
+    async def attach_pull_request(
+        self, session_id: str, args: AttachPullRequestArgs
+    ) -> AttachPullRequestResult:
+        return await self._pull_request_list_of(session_id).attach_pull_request(args)
+
+    async def detach_pull_request(
+        self, session_id: str, args: DetachPullRequestArgs
+    ) -> DetachPullRequestResult:
+        adapter = self._adapter_of(session_id)
+        if adapter is None or adapter.session_id != session_id:
+            raise PullRequestToolError(
+                "Only a top-level session can remove its pull requests: ask the "
+                "user, or the session that started you, to do it"
+            )
+        return await adapter.detach_pull_request(args)
+
+    def _pull_request_list_of(self, session_id: str) -> UnifiedHarnessBackendAdapter:
+        adapter = self._adapter_of(session_id)
+        if adapter is None:
+            raise PullRequestToolError("This session's pull requests are unknown")
+        return adapter
 
     def _pull_request_automations_of(
         self, session_id: str
@@ -11835,6 +11875,10 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 return result
             case _ if method.startswith("skills/"):
                 return await self._skills_controller.dispatch(method, raw_params)
+            case "diagnostics/logLevel/write":
+                log_write = validate_wire(LogLevelWriteParams, raw_params)
+                self._require_session(log_write.session_id)
+                response = await self._write_log_level(log_write)
             case "diagnostics/logs/read":
                 params = validate_wire(DiagnosticsLogsReadParams, raw_params)
                 self._require_session(params.session_id)
@@ -13212,6 +13256,40 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         )
         await self._apply_derivation()
         return SessionBackendResult(response=EmptyResponse())
+
+    async def _write_log_level(self, params: LogLevelWriteParams) -> LogLevelResponse:
+        """Apply a log-level change to this process's own chain.
+
+        The settings surface writes two independent knobs, and an absent key
+        means "keep": a per-process session override, and the config layer's
+        ``log_level`` (persisted through the same ``config/write`` the Host
+        uses, so it survives a restart and reloads the runtime).
+        """
+        if "config_level" in params.model_fields_set:
+            op = (
+                ConfigWriteOpWire(
+                    op="set", path="/log_level", value=params.config_level
+                )
+                if params.config_level is not None
+                else ConfigWriteOpWire(op="remove", path="/log_level")
+            )
+            write = await self.write_config(
+                ConfigWriteParams(
+                    session_id=params.session_id,
+                    ops=[op],
+                    reason="app-server log level write",
+                    reload_runtime=True,
+                )
+            )
+            if write.response.rejected or write.response.failures:
+                raise SessionBackendError(
+                    ProtocolErrorCode.INVALID_PARAMS,
+                    "; ".join(write.response.failures) or "Log level write rejected",
+                )
+            set_config_log_level(params.config_level)
+        if "session_override" in params.model_fields_set:
+            set_session_override(params.session_override)
+        return log_level_response()
 
     async def write_config(
         self, params: ConfigWriteParams
@@ -23238,11 +23316,14 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
     async def carry_dismissed_artifacts(self, dismissed: list[SessionArtifact]) -> None:
         await self._artifact_service.carry_dismissed(dismissed)
 
-    async def dismiss_artifact(self, artifact: SessionArtifact) -> None:
+    async def dismiss_artifact(
+        self, artifact: SessionArtifact, *, github_auto_merge: bool = True
+    ) -> None:
         automations = await _turn_off_automations(
             artifact,
             self._subscriptions.find(artifact.external_key),
             self.turn_off_subscription,
+            github_auto_merge=github_auto_merge,
         )
         dismissed = await self._artifact_service.dismiss(artifact.id, **automations)
         if dismissed is None or self._closed:
@@ -23253,6 +23334,15 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             )
         if self.subscriptions_available():
             await self._emit_subscriptions_updated()
+        await self._emit_artifact_dismissed(dismissed)
+
+    def _check_pull_request_list(self) -> None:
+        if not self._pr_monitoring_enabled():
+            raise PullRequestToolError("PR monitoring is off in Agere's settings")
+        if self._adapter_config.sandbox is not None:
+            raise PullRequestToolError(
+                "A sandboxed session cannot read pull requests from GitHub"
+            )
 
     async def _effect_artifacts(
         self, effect: _PendingShellEffect | _PendingToolEffect
@@ -23308,6 +23398,19 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             "artifacts/created",
             ArtifactCreatedParams(
                 event_id=0,  # numbered when the session announces it
+                session_id=self.session_id,
+                emitted_at=now_ms(),
+                artifact=to_public_artifact(artifact),
+            ),
+        )
+
+    async def _emit_artifact_dismissed(self, artifact: SessionArtifact) -> None:
+        if self._services is None:
+            return
+        await self._services.notify(
+            "artifacts/dismissed",
+            ArtifactDismissedParams(
+                event_id=0,
                 session_id=self.session_id,
                 emitted_at=now_ms(),
                 artifact=to_public_artifact(artifact),

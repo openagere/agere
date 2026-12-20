@@ -74,6 +74,7 @@ def bash(tmp_path, monkeypatch):
 
 
 def _hide_standard_git_installs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("agere.utils.platform.resolve_git_executable", lambda: None)
     monkeypatch.delenv("ProgramFiles", raising=False)
     monkeypatch.delenv("ProgramFiles(x86)", raising=False)
     monkeypatch.delenv("LOCALAPPDATA", raising=False)

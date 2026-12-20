@@ -1,0 +1,42 @@
+{
+  "type": "hook_call",
+  "action_id": "151b813e-6f15-53b8-a281-cb17bde75a10",
+  "turn_id": "old-agent",
+  "hook_binding_ids": [
+    "saved-post"
+  ],
+  "hook": "post_tool_call",
+  "input": {
+    "tool_call": {
+      "action_id": "14dc286c-889c-5b77-8a90-44f8758e3cc2",
+      "call_id": "typescript:3:program:0:tool:0",
+      "call": {
+        "type": "runtime_builtin",
+        "name": "subagent.spawn",
+        "arguments": {
+          "name": "child",
+          "message": "work",
+          "instructions": "Work."
+        }
+      }
+    },
+    "tool_result": {
+      "type": "success",
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"path\":\"sample.png\",\"mime_type\":\"image/png\",\"file_size_bytes\":11}"
+        },
+        {
+          "type": "image",
+          "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+          "mimeType": "image/png"
+        }
+      ],
+      "structured_content": {
+        "type": "success"
+      }
+    },
+    "duration_ms": 1
+  }
+}

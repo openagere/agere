@@ -165,6 +165,7 @@ def escaped(tmp_path: Path) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
     process it left behind with a double fork: no longer its descendant,
     still in its session.
     """
+    assert sys.platform != "win32"
     pid_file = tmp_path / "escaped.pid"
     command = subprocess.Popen(
         ["/bin/sh", "-c", f"(sleep 60 & echo $! > {pid_file}); sleep 60"],
@@ -275,6 +276,7 @@ def test_the_servers_private_variables_leave_its_environment() -> None:
 @pytest.mark.asyncio
 async def test_the_checks_ask_about_the_process_that_connected() -> None:
     """Not about the pid the hello carries, which is for logs."""
+    assert sys.platform != "win32"
     cli = FileId.of(this_program())
     first, second = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     with first, second:
@@ -304,6 +306,7 @@ async def test_a_peer_that_exits_while_checked_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Its pid may name another process by the time the check read it."""
+    assert sys.platform != "win32"
 
     @contextlib.contextmanager
     def gone_once_checked(_sock: socket.socket) -> Iterator[ConnectedPeer]:

@@ -347,6 +347,7 @@ def _assert_is_this_process(peer: HelloPeer) -> None:
     """The checks get the pid and the connection itself, whose credentials
     are this test's.
     """
+    assert sys.platform != "win32"
     assert peer.pid == os.getpid()
     assert peer.sock is not None
     assert peer_uid(peer.sock) == os.geteuid()
@@ -362,6 +363,7 @@ async def _exchange(path: Path, *lines: bytes) -> list[dict[str, Any]]:
     """Every line the server sends for ``lines``, until it closes the
     connection or sends nothing more for a moment.
     """
+    assert sys.platform != "win32"
     reader, writer = await asyncio.open_unix_connection(os.fspath(path))
     try:
         writer.write(b"".join(lines))
@@ -474,6 +476,7 @@ async def test_a_newer_clients_hello_is_understood(
 async def test_a_connection_that_says_nothing_is_closed_after_the_hello_timeout(
     in_process_setup: SharedServerSetup,
 ) -> None:
+    assert sys.platform != "win32"
     host = EchoHost()
     async with _listening(in_process_setup, host, hello_timeout_s=0.1):
         reader, writer = await asyncio.open_unix_connection(
@@ -607,6 +610,7 @@ def _session(session_id: str, state: Any) -> SharedSession:
 async def test_status_counts_connected_clients_and_stop_waits_for_turns(
     in_process_setup: SharedServerSetup,
 ) -> None:
+    assert sys.platform != "win32"
     sessions = [
         _session("working", "working"),
         _session("idle", "idle"),
@@ -653,6 +657,7 @@ async def test_status_counts_connected_clients_and_stop_waits_for_turns(
 async def test_only_an_accepted_connect_counts_as_a_client(
     in_process_setup: SharedServerSetup,
 ) -> None:
+    assert sys.platform != "win32"
     host = EchoHost()
     checks = _Refusing(intents={"stop": "not_agere_cli"})
     path = in_process_setup.endpoint.socket
@@ -690,6 +695,7 @@ async def test_after_answering_stop_no_new_connection_is_served(
     """The stopper may keep its connection open: the server stops taking
     connections once the answer is out, not once the stopper hangs up.
     """
+    assert sys.platform != "win32"
     host = EchoHost()
     path = in_process_setup.endpoint.socket
     listener = SharedListenerServer(
@@ -764,6 +770,7 @@ async def test_a_connect_sent_with_its_first_request_reads_the_ok_then_the_answe
     """A smoke test: the request in the same write as the hello is served
     once the ``ok`` is out, and a stop then ends the stream cleanly.
     """
+    assert sys.platform != "win32"
     host = EchoHost()
     listener = SharedListenerServer(
         host, in_process_setup, self_check_interval_s=60, sessions=no_sessions

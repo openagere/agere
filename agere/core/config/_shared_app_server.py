@@ -25,6 +25,7 @@ SHARED_APP_SERVER_LAYERS: frozenset[str] = frozenset({
     "user-toml",
     "user-supplied",
     "admin",
+    "managed-toml",
 })
 # Layers a person writes that may not set it, with how a warning names them.
 _WARNED_LAYERS: Mapping[str, str] = {
