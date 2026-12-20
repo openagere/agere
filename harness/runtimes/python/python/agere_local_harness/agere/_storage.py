@@ -7583,11 +7583,21 @@ def _write_chunks(chunk_root: Path, plan: _ChunkPlan | None) -> ChunkPublication
     return stats
 
 
+def _temporary_sibling(path: Path) -> Path:
+    """A short temporary name beside ``path``.
+
+    A temporary named after its target puts a session stored deep in a Windows
+    profile past MAX_PATH: a chunk is named by a 64-character digest, and a
+    generation's documents live under a staging directory.
+    """
+    return path.with_name(f".{secrets.token_hex(8)}.tmp")
+
+
 def _write_pooled_chunk(path: Path, body: bytes) -> None:
     # Content-addressed, so a concurrent publication writing the same name writes
     # the same bytes; replacing through a temporary keeps a reader from seeing a
     # partial one either way.
-    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    temporary = _temporary_sibling(path)
     try:
         temporary.touch(mode=0o600, exist_ok=False)
         with temporary.open("wb") as file:
@@ -8020,7 +8030,7 @@ def _write_document(path: Path, value: JsonValue) -> bytes:
 
 
 def _replace_document(path: Path, value: JsonValue) -> bytes:
-    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    temporary = _temporary_sibling(path)
     try:
         body = _write_document(temporary, value) + b"\n"
         _durable_replace(temporary, path)
@@ -8089,7 +8099,7 @@ def _create_empty_file(path: Path) -> None:
     _reject_symlink(path)
     if path.exists():
         return
-    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    temporary = _temporary_sibling(path)
     try:
         temporary.touch(mode=0o600, exist_ok=False)
         with temporary.open("r+b") as file:
@@ -8145,7 +8155,7 @@ def _empty_journal_segment(path: Path) -> None:
     contents or none.
     """
     _reject_symlink(path)
-    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    temporary = _temporary_sibling(path)
     try:
         temporary.touch(mode=0o600, exist_ok=False)
         with temporary.open("r+b") as file:

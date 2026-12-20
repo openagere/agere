@@ -418,17 +418,18 @@ def test_field_wire_serializes_origin_and_locked() -> None:
 
 
 @pytest.mark.asyncio
-async def test_locking_layers_are_the_environment_above_the_target(
+async def test_locking_layers_are_the_environment_and_managed_above_the_target(
     config_dir: Path,
 ) -> None:
     from agere.core.config import build_default_orchestrator
 
-    # The default stack has no admin layer: the environment is the only unwritable one.
+    # The default stack has no admin layer: the environment and the local
+    # managed file are the only unwritable ones.
     orchestrator = await build_default_orchestrator()
 
-    assert locking_layers(orchestrator) == {"environment"}
-    # The session override sits above the environment, and nothing above it locks.
-    assert locking_layers(orchestrator, OverridesLayer.NAME) == frozenset()
+    assert locking_layers(orchestrator) == {"environment", "managed-toml"}
+    # The session override sits above the environment.
+    assert locking_layers(orchestrator, OverridesLayer.NAME) == {"managed-toml"}
 
 
 @pytest.mark.asyncio
