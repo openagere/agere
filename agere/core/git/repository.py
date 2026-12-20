@@ -155,9 +155,9 @@ def _current_branch(repo: Repo) -> str | None:
 def _remote_ref_branch_name(ref: str | None, remote: str) -> str | None:
     if ref is None:
         return None
-    prefix = f"{remote}/"
-    if ref.startswith(prefix):
-        return ref.removeprefix(prefix)
+    for prefix in (f"refs/remotes/{remote}/", f"{remote}/"):
+        if ref.startswith(prefix):
+            return ref.removeprefix(prefix)
     return ref
 
 

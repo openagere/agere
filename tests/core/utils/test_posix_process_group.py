@@ -103,6 +103,7 @@ def _record_lifecycle(
     *,
     on_killpg: Callable[[int, int], bool | None] | None = None,
 ) -> tuple[list[_LifecycleEvent], _Killpg, _Waitpid]:
+    assert sys.platform != "win32"
     real_killpg, real_waitpid = os.killpg, os.waitpid
     timeline: list[_LifecycleEvent] = []
 
@@ -457,6 +458,7 @@ def _controlled_sigterm_ignoring_child_code(
 async def test_preserves_unreaped_leader_for_retry_when_darwin_terminate_times_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force: bool
 ) -> None:
+    assert sys.platform != "win32"
     child_pid_file, stop_marker = tmp_path / "child.pid", tmp_path / "stop.flag"
     child = _py(_controlled_sigterm_ignoring_child_code(child_pid_file, stop_marker))
     managed = await spawn_posix_process_group(
@@ -579,6 +581,7 @@ def _cleanup_live_test_group(
     pid: int, real_killpg: _Killpg, real_waitpid: _Waitpid
 ) -> None:
     """Reap an exited test leader without signaling, or kill and reap if still live."""
+    assert sys.platform != "win32"
     try:
         reaped_pid, _ = real_waitpid(pid, os.WNOHANG)
     except ChildProcessError:

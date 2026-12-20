@@ -71,6 +71,11 @@ def _killpg(pgid: int, sig: int) -> None:
             killpg_fn(pgid, sig)
 
 
+def _require_posix() -> None:
+    if sys.platform == "win32":
+        raise OSError(_POSIX_ONLY_ERROR)
+
+
 class PosixProcessGroup:
     """Exclusively owned POSIX leader kept unreaped until after its final signal."""
 
@@ -91,8 +96,7 @@ class PosixProcessGroup:
     def _init_state(
         self, process: subprocess.Popen[bytes], loop: asyncio.AbstractEventLoop
     ) -> None:
-        if sys.platform == "win32":
-            raise OSError(_POSIX_ONLY_ERROR)
+        _require_posix()
         if isinstance(process.pid, bool) or process.pid <= 0:
             raise ValueError("pid must be positive")
         self._process = process
@@ -362,6 +366,8 @@ class PosixProcessGroup:
         return False
 
     async def _force_kill_passes(self, half_kill: float) -> bool:
+        if sys.platform == "win32":
+            raise OSError(_POSIX_ONLY_ERROR)
         drained = False
         for pass_idx in range(2):
             if self._reaped or self._ownership_lost:

@@ -411,6 +411,8 @@ class SharedListenerServer:
         task = asyncio.current_task()
         try:
             try:
+                if sys.platform == "win32":
+                    raise OSError("Queued Unix sockets require POSIX")
                 reader, writer = await asyncio.open_unix_connection(
                     sock=connection, limit=MAX_LINE_BYTES
                 )

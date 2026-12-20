@@ -256,6 +256,7 @@ def test_home_and_root_are_offered_but_cannot_be_added(
     home = tmp_path / "users" / "me"
     home.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(Path, "home", lambda: home)
     trust_store = TrustedFoldersManager()
 

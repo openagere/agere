@@ -1,0 +1,33 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": []
+  },
+  "compaction_count": 0,
+  "turn": {
+    "type": "active",
+    "turn_id": "turn-pre-agent",
+    "iterations": 0,
+    "phase": {
+      "type": "awaiting_hook",
+      "pending": {
+        "hook": "pre_agent_turn",
+        "hook_binding_ids": [
+          "hook-pre-agent"
+        ],
+        "user_content": [
+          {
+            "type": "text",
+            "text": "start work"
+          }
+        ]
+      }
+    },
+    "queued": {
+      "type": "empty"
+    },
+    "pending_steer": [],
+    "model_input_ready": false
+  },
+  "notifications": []
+}

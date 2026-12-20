@@ -233,6 +233,7 @@ def test_git_status_main_branch_ignores_refs_only_prefixed_by_master(
 def test_run_git_timeout_returns_while_a_git_child_holds_the_output_pipe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert sys.platform != "win32"
     project = tmp_path / "project"
     project.mkdir()
     child_pid = tmp_path / "child.pid"

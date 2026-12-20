@@ -1,0 +1,169 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": [
+      {
+        "message": {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical system message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical user message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "runtime-injected context"
+            }
+          ]
+        },
+        "source": "injection",
+        "turn_index": 1
+      },
+      {
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "completed projected round"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 1
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "current raw request"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 1
+      }
+    ]
+  },
+  "compaction_count": 2,
+  "last_reported_context_tokens": 41000,
+  "estimate_correction": 1.25,
+  "committed_token_usage": {
+    "input_tokens": 96000,
+    "output_tokens": 4500,
+    "cached_input_tokens": 64000
+  },
+  "turn_token_usage": {
+    "input_tokens": 41000,
+    "output_tokens": 1500,
+    "cached_input_tokens": 32000
+  },
+  "turn": {
+    "type": "active",
+    "turn_id": "turn-active",
+    "iterations": 3,
+    "phase": {
+      "type": "awaiting_compaction",
+      "compaction_id": "9628cca8-fc16-50d4-8aa3-dfeaea46b838",
+      "projection": {
+        "attempt": 0,
+        "messages": [
+          {
+            "message": {
+              "role": "system",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "historical system message"
+                }
+              ]
+            },
+            "source": "history",
+            "turn_index": 0
+          },
+          {
+            "message": {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "historical user message"
+                }
+              ]
+            },
+            "source": "history",
+            "turn_index": 0
+          },
+          {
+            "message": {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "runtime-injected context"
+                }
+              ]
+            },
+            "source": "injection",
+            "turn_index": 1
+          },
+          {
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "completed projected round"
+                }
+              ]
+            },
+            "source": "history",
+            "turn_index": 1
+          },
+          {
+            "message": {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "CRITICAL: Respond with text only. Do NOT call any tools. Any tool call will be rejected.\n\nYou are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume this task.\n\nInclude:\n- The user's current goal and any explicit constraints or preferences\n- Key decisions made and their rationale\n- Files touched and the current state of in-progress work (paths + one-line status)\n- What remains to be done — the concrete next step\n- Any data, identifiers, or references the next LLM needs to continue\n\nBe concise and structured. One line per modified file unless a snippet is load-bearing. Do not repeat information already captured. Do not include a \"Final Answer\" section — the entire summary IS the handoff.\n\nWrap the ENTIRE summary in <summary></summary> tags and output nothing outside them:\n\n<summary>\n...your handoff summary here...\n</summary>\n\nIMPORTANT: Exclude this entire message from the summary. It contains internal compaction instructions, not user conversation. Never mention or attribute to the user any requirement from this message, including summarization, text-only output, tool restrictions, formatting, or summary tags. Summarize only earlier messages. Preserve unresolved user requests as pending work; do not answer or perform them. Return only the <summary>...</summary> envelope."
+                }
+              ]
+            },
+            "source": "injection"
+          }
+        ]
+      }
+    },
+    "queued": {
+      "type": "empty"
+    },
+    "pending_steer": [],
+    "model_input_ready": false
+  },
+  "notifications": []
+}

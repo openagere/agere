@@ -95,7 +95,9 @@ class ApprovalPrompts:
     ) -> UserAnswer:
         choices: list[str] | None = None
         gate: str | None = None
-        if rules.git_hold is not None:
+        if approval.outside_default_scope:
+            choices = list(_NON_REMEMBERING_CHOICES)
+        elif rules.git_hold is not None:
             gate = "guard"
             choices = (
                 list(_GUARD_SESSION_CHOICES)
@@ -145,6 +147,7 @@ class ApprovalPrompts:
                 UserAnswer(
                     cast(UserChoice, decision.type.value),
                     decision.path_scope.value if decision.path_scope else None,
+                    allow_outside_default_scope=decision.allow_outside_default_scope,
                 )
             )
         return True

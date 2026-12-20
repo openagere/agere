@@ -1,0 +1,53 @@
+{
+  "model_call_pending": {
+    "type": "llm_call",
+    "action_id": "ba634eef-6950-5db5-880c-0232c9092e39",
+    "turn_id": "old-search",
+    "purpose": "agent",
+    "iteration": 1,
+    "max_iterations": 8,
+    "model_input": {
+      "messages": {
+        "type": "append",
+        "base_revision": 1,
+        "revision": 2,
+        "messages": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool_call",
+                "id": "search-1",
+                "name": "search_tool_functions",
+                "arguments": {
+                  "type": "json",
+                  "raw": "{\"mode\":\"best_match\",\"query\":\"city\"}",
+                  "value": {
+                    "mode": "best_match",
+                    "query": "city"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "search-1",
+            "name": "search_tool_functions",
+            "outcome": "success",
+            "content": [
+              {
+                "type": "text",
+                "text": "---\nmode: best_match\nrelevantFunctionCount: 0\nrelatedFunctionCount: 0\nrelatedConnectorCount: 0\nrelevantConnectorNoticeCount: 0\n---\n\nNo matching tool functions found for query \"city\". If no other connector applies, continue without a tool function."
+              }
+            ]
+          }
+        ]
+      },
+      "tool_catalog": {
+        "type": "keep",
+        "revision": 0
+      }
+    }
+  }
+}

@@ -1,0 +1,123 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": [
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "delegate"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_id": "old-agent"
+      },
+      {
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_call",
+              "id": "program",
+              "name": "run_typescript",
+              "arguments": {
+                "type": "json",
+                "raw": "{\"code\":\"async function main() { await tools.agent.spawn({name: 'child', message: 'work', instructions: 'Work.'}); return tools.self.sleep({seconds:1}); }\"}",
+                "value": {
+                  "code": "async function main() { await tools.agent.spawn({name: 'child', message: 'work', instructions: 'Work.'}); return tools.self.sleep({seconds:1}); }"
+                }
+              }
+            }
+          ]
+        },
+        "source": "history",
+        "turn_id": "old-agent"
+      }
+    ]
+  },
+  "compaction_count": 0,
+  "committed_token_usage": {
+    "input_tokens": 0,
+    "output_tokens": 20,
+    "cached_input_tokens": 0
+  },
+  "turn_token_usage": {
+    "input_tokens": 0,
+    "output_tokens": 20,
+    "cached_input_tokens": 0
+  },
+  "turn": {
+    "type": "active",
+    "turn_id": "old-agent",
+    "iterations": 1,
+    "phase": {
+      "type": "awaiting_tool_batch",
+      "batch": {
+        "executions": [
+          {
+            "type": "program_pending",
+            "execution": {
+              "operations": [
+                {
+                  "type": "external",
+                  "id": "typescript:3:program:0:tool:0",
+                  "function": {
+                    "name": "agent_spawn",
+                    "arguments": {
+                      "name": "child",
+                      "message": "work",
+                      "instructions": "Work."
+                    }
+                  },
+                  "execution": {
+                    "type": "awaiting_post_hook",
+                    "hook_binding_ids": [
+                      "saved-post"
+                    ],
+                    "call": {
+                      "type": "runtime_builtin",
+                      "name": "subagent.spawn",
+                      "arguments": {
+                        "name": "child",
+                        "message": "work",
+                        "instructions": "Work."
+                      }
+                    },
+                    "result": {
+                      "type": "success",
+                      "content": [
+                        {
+                          "type": "text",
+                          "text": "{\"path\":\"sample.png\",\"mime_type\":\"image/png\",\"file_size_bytes\":11}"
+                        },
+                        {
+                          "type": "image",
+                          "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+                          "mimeType": "image/png"
+                        }
+                      ],
+                      "structured_content": {
+                        "type": "success"
+                      }
+                    }
+                  }
+                }
+              ],
+              "round": 0,
+              "started_at_unix_ms": 1700000000002
+            }
+          }
+        ]
+      }
+    },
+    "queued": {
+      "type": "empty"
+    },
+    "pending_steer": [],
+    "model_input_ready": false
+  },
+  "notifications": []
+}

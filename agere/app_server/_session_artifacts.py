@@ -109,7 +109,10 @@ _DetectionStage = Literal[
     "persist",
 ]
 _DetectionProvider = Literal["github", "gitlab", "unknown"]
-_ArtifactSource = Literal["detected", "checked_out", "continued", "attached"]
+_AttachSource = Literal["attached", "agent_attached"]
+_ArtifactSource = Literal[
+    "agent_attached", "detected", "checked_out", "continued", "attached"
+]
 OpenedBySession = Literal["created", "continued"]
 
 
@@ -580,7 +583,11 @@ class SessionArtifactService:
         return artifact
 
     async def attach_github_pull_request(
-        self, ref: GitHubPullRequestRef, *, attach_missing: bool = True
+        self,
+        ref: GitHubPullRequestRef,
+        *,
+        attach_missing: bool = True,
+        source: _AttachSource = "attached",
     ) -> tuple[SessionArtifact, bool]:
         """The session's artifact for a github.com pull request, and whether it
         was attached by this call. One GitHub cannot read is not attached, and
@@ -595,6 +602,13 @@ class SessionArtifactService:
             number=ref.number,
         )
         held = self._find_duplicate_key(detected)
+        if (
+            held is not None
+            and attach_missing
+            and source == "agent_attached"
+            and held in self._dismissed
+        ):
+            return await self._restore_dismissed(held, detected.url, source)
         if held is not None:
             return self._held_for_attach(held, detected.url), False
         if not attach_missing:
@@ -614,7 +628,7 @@ class SessionArtifactService:
             raise PullRequestAttachError(f"Could not read {detected.url}{reason}")
         # The read above is in the cache, so recording does not read again.
         artifact = await self._record_new_artifact(
-            detected, message_id=None, source="attached", read=False
+            detected, message_id=None, source=source, read=False
         )
         if artifact is not None:
             return artifact, True
@@ -623,6 +637,54 @@ class SessionArtifactService:
         if held is None:
             raise PullRequestAttachError(f"Could not attach {detected.url}")
         return self._held_for_attach(held, detected.url), False
+
+    async def _restore_dismissed(
+        self, key: str, url: str, source: _AttachSource
+    ) -> tuple[SessionArtifact, bool]:
+        async with self._acquire_metadata_lock():
+            artifact = self._dismissed.pop(key, None)
+            if artifact is None:
+                held = self._artifacts.get(key)
+                if held is None:
+                    raise PullRequestAttachError(f"Could not attach {url}")
+                return held, False
+            self._artifacts[key] = artifact
+            self._dirty = True
+            try:
+                await self._persist_unlocked()
+            except Exception:
+                del self._artifacts[key]
+                self._dismissed[key] = artifact
+                if self._on_artifacts_changed is not None:
+                    self._on_artifacts_changed(
+                        self.list_artifacts(),
+                        self.list_dismissed(),
+                        self.list_worktrees(),
+                    )
+                raise
+        self._record_created(artifact, message_id=None, source=source)
+        return await self._read_new_artifact(artifact), True
+
+    def find_github_pull_requests(
+        self, number: int, *, owner: str | None = None, repo: str | None = None
+    ) -> list[SessionArtifact]:
+        return [
+            artifact
+            for artifact in self.list_artifacts()
+            if isinstance(details := artifact.details, GitHubPullRequestDetails)
+            and details.repo_host.lower() == "github.com"
+            and details.pull_request_number == number
+            and (owner is None or details.repo_owner.lower() == owner.lower())
+            and (repo is None or details.repo_name.lower() == repo.lower())
+        ]
+
+    def find_gitlab_merge_requests(self, iid: int) -> list[SessionArtifact]:
+        return [
+            artifact
+            for artifact in self.list_artifacts()
+            if isinstance(details := artifact.details, GitLabMergeRequestDetails)
+            and details.merge_request_iid == iid
+        ]
 
     def _held_for_attach(self, key: str, url: str) -> SessionArtifact:
         artifact = self._artifacts.get(key)

@@ -1,0 +1,88 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": [
+      {
+        "message": {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical system message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical user message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "runtime-injected context"
+            }
+          ]
+        },
+        "source": "injection",
+        "turn_index": 1
+      }
+    ]
+  },
+  "compaction_count": 2,
+  "last_reported_context_tokens": 41000,
+  "estimate_correction": 1.25,
+  "committed_token_usage": {
+    "input_tokens": 96000,
+    "output_tokens": 4500,
+    "cached_input_tokens": 64000
+  },
+  "turn_token_usage": {
+    "input_tokens": 41000,
+    "output_tokens": 1500,
+    "cached_input_tokens": 32000
+  },
+  "turn": {
+    "type": "active",
+    "turn_id": "turn-active",
+    "iterations": 3,
+    "phase": {
+      "type": "awaiting_completion",
+      "action_id": "f801c064-e3eb-5e7a-91fa-0e61dbdc8057"
+    },
+    "queued": {
+      "type": "empty"
+    },
+    "pending_steer": [],
+    "model_input_ready": false,
+    "output_type": {
+      "name": "City",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    }
+  },
+  "notifications": []
+}

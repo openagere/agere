@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 from threading import Lock, RLock
 
 from filelock import FileLock
@@ -169,6 +170,8 @@ class FileTokenStore:
             raise TokenStoreError("Could not read token store file") from None
 
     def _validate_and_tighten_posix_fd(self, fd: int, path: Path) -> None:
+        if sys.platform == "win32":
+            raise OSError("_validate_and_tighten_posix_fd requires POSIX")
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise TokenStoreError("Token store path is not a regular file")

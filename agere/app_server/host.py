@@ -14,6 +14,8 @@ from agere.app_server.models import (
 from agere.app_server.protocol import (
     ClientCapabilities,
     ClientInfo,
+    CommandsListParams,
+    CommandsListResponse,
     ConfigReadParams,
     ConfigReadResponse,
     ConfigSchemaReadParams,
@@ -236,6 +238,13 @@ class AppServerHost:
                     source_session_id=source_session_id, entry_id=entry_id, attach=False
                 ),
             ),
+        )
+
+    async def list_commands(self) -> CommandsListResponse:
+        self._require_host()
+        return validate_wire(
+            CommandsListResponse,
+            await self._client.request("commands/list", CommandsListParams()),
         )
 
     async def read_config_schema(self) -> ConfigSchemaReadResponse:

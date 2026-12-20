@@ -207,6 +207,7 @@ def test_no_cgroup_of_its_own_at_the_root_or_on_cgroup_v1(tmp_path: Path) -> Non
 @_posix_only
 @pytest.mark.usefixtures("host_platform")
 def test_the_process_that_connected_is_the_one_at_the_other_end() -> None:
+    assert sys.platform != "win32"
     first, second = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     with first, second, connected_peer(first) as peer:
         assert peer is not None
@@ -219,6 +220,7 @@ def test_the_process_that_connected_is_the_one_at_the_other_end() -> None:
 def test_a_peer_that_exited_is_not_the_process_its_pid_names() -> None:
     """Its pid may name another process by then."""
     # Short, under /tmp: a socket path must fit in 104 bytes on macOS.
+    assert sys.platform != "win32"
     path = Path(tempfile.mkdtemp(prefix="vs-", dir="/tmp")) / "s"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(os.fspath(path))

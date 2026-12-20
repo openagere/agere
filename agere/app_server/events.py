@@ -25,6 +25,7 @@ from agere.app_server.models import (
 )
 from agere.app_server.protocol import (
     ArtifactCreatedParams,
+    ArtifactDismissedParams,
     ArtifactUpdatedParams,
     ChildSessionUpdatedParams,
     ConnectorAuthRequiredParams,
@@ -155,6 +156,11 @@ class ArtifactUpdated:
 
 
 @dataclass(frozen=True, slots=True)
+class ArtifactDismissed:
+    artifact: PublicSessionArtifact
+
+
+@dataclass(frozen=True, slots=True)
 class SubscriptionsUpdated:
     """The session's subscriptions changed: one was turned on or off, paused,
     or delivered an event.
@@ -184,6 +190,7 @@ type AppServerEvent = (
     | ConnectorAuthorizationRequiredEvent
     | ArtifactCreated
     | ArtifactUpdated
+    | ArtifactDismissed
     | SubscriptionsUpdated
 )
 
@@ -360,6 +367,7 @@ type _KnownEventParams = (
     | TurnStartedParams
     | ArtifactCreatedParams
     | ArtifactUpdatedParams
+    | ArtifactDismissedParams
     | SubscriptionsUpdatedParams
 )
 
@@ -516,7 +524,10 @@ class ClientProjection:
         if isinstance(params, SessionSnapshotParams):
             self._validate_snapshot(params)
         if (
-            isinstance(params, ArtifactCreatedParams | ArtifactUpdatedParams)
+            isinstance(
+                params,
+                ArtifactCreatedParams | ArtifactUpdatedParams | ArtifactDismissedParams,
+            )
             and params.event_id == 0
             and params.session_id == self.state.session.id
         ):
@@ -563,6 +574,8 @@ class ClientProjection:
                 event = ArtifactCreated(params.artifact)
             case ArtifactUpdatedParams():
                 event = ArtifactUpdated(params.artifact)
+            case ArtifactDismissedParams():
+                event = ArtifactDismissed(params.artifact)
             case SubscriptionsUpdatedParams():
                 event = SubscriptionsUpdated(params.available, params.subscriptions)
             case SessionCompactedParams() | SessionContextClearedParams():
@@ -759,38 +772,29 @@ class ClientProjection:
         return SessionUpdated(previous=previous, session=session, patch=params.patch)
 
 
+_EVENT_PARAM_MODELS: dict[str, type[_KnownEventParams]] = {
+    "session/snapshot": SessionSnapshotParams,
+    "session/compacted": SessionCompactedParams,
+    "session/contextCleared": SessionContextClearedParams,
+    "session/updated": SessionUpdatedParams,
+    "history/entryAdded": HistoryEntryAddedParams,
+    "history/entryUpdated": HistoryEntryUpdatedParams,
+    "turn/started": TurnStartedParams,
+    "turn/completed": TurnCompletedParams,
+    "turn/queueUpdated": TurnQueueUpdatedParams,
+    "session/statsUpdated": StatsUpdatedParams,
+    "session/childSessionUpdated": ChildSessionUpdatedParams,
+    "artifacts/created": ArtifactCreatedParams,
+    "artifacts/dismissed": ArtifactDismissedParams,
+    "artifacts/updated": ArtifactUpdatedParams,
+    "subscriptions/updated": SubscriptionsUpdatedParams,
+}
+
+
 def _parse_event_params(notification: Notification) -> _KnownEventParams:
-    match notification.method:
-        case "session/snapshot":
-            params = validate_wire(SessionSnapshotParams, notification.params)
-        case "session/compacted":
-            params = validate_wire(SessionCompactedParams, notification.params)
-        case "session/contextCleared":
-            params = validate_wire(SessionContextClearedParams, notification.params)
-        case "session/updated":
-            params = validate_wire(SessionUpdatedParams, notification.params)
-        case "history/entryAdded":
-            params = validate_wire(HistoryEntryAddedParams, notification.params)
-        case "history/entryUpdated":
-            params = validate_wire(HistoryEntryUpdatedParams, notification.params)
-        case "turn/started":
-            params = validate_wire(TurnStartedParams, notification.params)
-        case "turn/completed":
-            params = validate_wire(TurnCompletedParams, notification.params)
-        case "turn/queueUpdated":
-            params = validate_wire(TurnQueueUpdatedParams, notification.params)
-        case "session/statsUpdated":
-            params = validate_wire(StatsUpdatedParams, notification.params)
-        case "session/childSessionUpdated":
-            params = validate_wire(ChildSessionUpdatedParams, notification.params)
-        case "artifacts/created":
-            params = validate_wire(ArtifactCreatedParams, notification.params)
-        case "artifacts/updated":
-            params = validate_wire(ArtifactUpdatedParams, notification.params)
-        case "subscriptions/updated":
-            params = validate_wire(SubscriptionsUpdatedParams, notification.params)
-        case _:
-            raise UnknownNotificationError(
-                f"Unknown app-server notification: {notification.method}"
-            )
-    return params
+    model = _EVENT_PARAM_MODELS.get(notification.method)
+    if model is None:
+        raise UnknownNotificationError(
+            f"Unknown app-server notification: {notification.method}"
+        )
+    return validate_wire(model, notification.params)

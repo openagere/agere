@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import threading
 
@@ -132,6 +133,7 @@ class FakeAgentServer:
         self._handlers: set[asyncio.Task[None]] = set()
 
     async def __aenter__(self) -> FakeAgentServer:
+        assert sys.platform != "win32"
         self._server = await asyncio.start_unix_server(
             self._handle, path=str(self.socket_path), limit=_LINE_LIMIT_BYTES
         )

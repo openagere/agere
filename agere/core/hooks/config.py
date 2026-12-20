@@ -97,7 +97,14 @@ def load_hooks_from_fs(
     seen_names: set[str] = set()
     mgr = harness_files or get_harness_files_manager()
 
-    for path in mgr.hook_files:
+    managed = mgr.managed_hook_files
+    managed_names: set[str] = set()
+    user = mgr.user_hook_file
+    for path in [
+        *managed,
+        *mgr.project_hook_files,
+        *([user] if user is not None else []),
+    ]:
         result = load_hooks_file(path)
         all_issues.extend(result.issues)
         for hook in result.hooks:
@@ -109,6 +116,10 @@ def load_hooks_from_fs(
                 )
                 continue
             seen_names.add(hook.name)
+            if path in managed:
+                managed_names.add(hook.name)
             all_hooks.append(hook)
 
-    return HookConfigResult(hooks=all_hooks, issues=all_issues)
+    return HookConfigResult(
+        hooks=all_hooks, issues=all_issues, managed_names=frozenset(managed_names)
+    )

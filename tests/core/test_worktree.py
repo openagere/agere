@@ -4034,6 +4034,27 @@ def test_new_branch_starts_from_the_fetched_remote_default(tmp_path: Path) -> No
     assert worktree.base_commit == ahead
 
 
+@pytest.mark.parametrize("kind", ["branch", "tag"])
+def test_new_branch_starts_from_the_remote_default_beside_a_local_namesake(
+    tmp_path: Path, kind: str
+) -> None:
+    """*Prepare*: A clone behind its remote, with a local branch or tag named
+    ``origin/main`` at its own HEAD.
+    *Do*: Prepare a worktree for a new branch.
+    *Assert*: It starts from the fetched remote default, not the namesake, and
+    git does not reject ``origin/main`` as ambiguous.
+    """
+    clone, ahead = _clone_behind_origin(tmp_path)
+    if kind == "branch":
+        clone.create_head("origin/main")
+    else:
+        clone.create_tag("origin/main")
+
+    worktree = _prepare("feature", Path(clone.working_dir))
+
+    assert worktree.base_commit == ahead
+
+
 def test_a_branch_only_the_remote_has_is_checked_out_from_it(tmp_path: Path) -> None:
     """*Prepare*: A clone whose remote has a branch (a PR's, say) it never
     checked out.

@@ -13,6 +13,7 @@ from pydantic import (
     Field,
     JsonValue,
     PrivateAttr,
+    StrictBool,
     StrictInt,
     StrictStr,
     StringConstraints,
@@ -129,6 +130,7 @@ from agere.app_server.review import (
     ReviewScope,
     ReviewTarget,
 )
+from agere.observability.logging import LOG_LEVELS
 from agere.utils.mcp import MCPAddTransport
 
 SERVER_METHODS: tuple[str, ...] = (
@@ -140,6 +142,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "artifacts/subscribe",
     "artifacts/sync",
     "callback/result",
+    "commands/list",
     "config/effective/read",
     "config/fields/read",
     "config/proxy/read",
@@ -162,6 +165,8 @@ SERVER_METHODS: tuple[str, ...] = (
     "connector_catalog/read",
     "connector_catalog/refresh",
     "connector_catalog/toggle",
+    "diagnostics/logLevel/read",
+    "diagnostics/logLevel/write",
     "diagnostics/logs/read",
     "events/read",
     "feedback/record",
@@ -280,6 +285,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "session/turns/list",
     "session/turnsInFlight/interrupt",
     "session/turnsInFlight/read",
+    "session/clientLoss/update",
     "session/view",
     "setup/logout",
     "setup/oidc-start",
@@ -783,6 +789,18 @@ class SessionStopParams(ProtocolModel):
 
 class SessionStopResponse(ProtocolModel):
     closed: bool = True
+
+
+class SessionClientLossUpdateParams(ProtocolModel):
+    """The connection's keep-running switch, for the shared server: whether
+    the session it holds runs on with no client, as a background session, if
+    the connection ends without ``session/stop`` (a quit, a crash, a closed
+    terminal), or stops as ``session/stop`` would (the default). It stays set
+    when the connection opens another session. Other app servers ignore it.
+    """
+
+    session_id: str
+    keep_running: StrictBool
 
 
 class SessionSubagentsWaitParams(ProtocolModel):
@@ -2261,6 +2279,20 @@ class ArtifactsRunActionResponse(ProtocolModel):
     artifact: PublicSessionArtifact
 
 
+class CommandView(ProtocolModel):
+    name: str = Field(min_length=1)
+    description: str
+    input_hint: str | None = None
+
+
+class CommandsListParams(ProtocolModel):
+    pass
+
+
+class CommandsListResponse(ProtocolModel):
+    commands: list[CommandView]
+
+
 class ConfigSchemaReadParams(ProtocolModel):
     pass
 
@@ -3105,6 +3137,38 @@ class SkillsSessionImportResponse(RuntimeMutationResponse):
     """What the session loads the pick as; a clash with another skill renames it."""
 
 
+class LogLevelReadParams(ProtocolModel):
+    pass
+
+
+class LogLevelResponse(ProtocolModel):
+    """This app-server process's log-level chain, as the settings surface reads it."""
+
+    session: str | None = None
+    env: str | None = None
+    config: str | None = None
+    effective: str
+
+
+class LogLevelWriteParams(ProtocolModel):
+    session_id: str
+    # A level for this process only, until it restarts. Absent means keep.
+    session_override: str | None = None
+    # The config layer's `log_level`: a level persists it, null clears it back
+    # to the layer default. Absent means keep.
+    config_level: str | None = None
+
+    @field_validator("session_override", "config_level")
+    @classmethod
+    def valid_level(cls, level: str | None) -> str | None:
+        if level is None:
+            return None
+        level = level.strip().upper()
+        if level not in LOG_LEVELS:
+            raise ValueError("Unknown log level")
+        return level
+
+
 class DiagnosticsLogsReadParams(ProtocolModel):
     session_id: str
     limit: int = Field(default=100, ge=1, le=500)
@@ -3758,7 +3822,9 @@ type HookEventType = Literal[
     "session_end",
 ]
 # Where a hooks file sits: a project's `.agere/hooks.toml`, the user's, or a plugin's.
-type HookFileScope = Literal["project", "user", "project_plugin", "user_plugin"]
+type HookFileScope = Literal[
+    "managed", "project", "user", "project_plugin", "user_plugin"
+]
 
 
 class HookEntry(ProtocolModel):
@@ -5219,6 +5285,10 @@ class ArtifactCreatedParams(EventNotificationParams):
 
 
 class ArtifactUpdatedParams(EventNotificationParams):
+    artifact: PublicSessionArtifact
+
+
+class ArtifactDismissedParams(EventNotificationParams):
     artifact: PublicSessionArtifact
 
 

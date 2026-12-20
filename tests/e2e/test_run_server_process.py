@@ -11,6 +11,7 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import signal
+import sys
 import time
 
 from pydantic import JsonValue
@@ -309,6 +310,7 @@ def test_a_killed_server_leaves_no_app_server(
     parent-death signal; elsewhere once it reads the end of its stdin.
     """
     # Prepare
+    assert sys.platform != "win32"
     with run_server(tmp_path) as client:
         client.initialize()
         client.start_run("hangs", hanging_agent_server.socket_path)

@@ -84,6 +84,7 @@ def _mode(path: Path) -> int:
 
 @pytest.mark.usefixtures("loose_umask")
 def test_a_missing_run_dir_is_created_owner_only(tmp_path: Path) -> None:
+    assert sys.platform != "win32"
     run_dir = tmp_path / "run"
 
     prepare_run_dir(run_dir, euid=os.geteuid())
@@ -92,6 +93,7 @@ def test_a_missing_run_dir_is_created_owner_only(tmp_path: Path) -> None:
 
 
 def test_a_run_dir_with_a_loose_mode_is_refused_and_left_as_is(tmp_path: Path) -> None:
+    assert sys.platform != "win32"
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     run_dir.chmod(0o755)
@@ -102,6 +104,7 @@ def test_a_run_dir_with_a_loose_mode_is_refused_and_left_as_is(tmp_path: Path) -
 
 
 def test_a_symlinked_run_dir_is_refused(tmp_path: Path) -> None:
+    assert sys.platform != "win32"
     target = tmp_path / "elsewhere"
     target.mkdir(mode=0o700)
     run_dir = tmp_path / "run"
@@ -112,6 +115,7 @@ def test_a_symlinked_run_dir_is_refused(tmp_path: Path) -> None:
 
 
 def test_a_run_dir_that_is_a_file_is_refused(tmp_path: Path) -> None:
+    assert sys.platform != "win32"
     run_dir = tmp_path / "run"
     run_dir.touch()
 
@@ -120,6 +124,7 @@ def test_a_run_dir_that_is_a_file_is_refused(tmp_path: Path) -> None:
 
 
 def test_a_run_dir_of_another_user_is_refused(tmp_path: Path) -> None:
+    assert sys.platform != "win32"
     run_dir = tmp_path / "run"
     run_dir.mkdir(mode=0o700)
 
@@ -129,6 +134,7 @@ def test_a_run_dir_of_another_user_is_refused(tmp_path: Path) -> None:
 
 def test_a_agere_home_of_another_user_is_refused(tmp_path: Path) -> None:
     """``sudo agere`` on macOS keeps ``HOME``."""
+    assert sys.platform != "win32"
     check_agere_home_owner(tmp_path, euid=os.geteuid())
 
     with pytest.raises(RunDirRejected, match="belongs to uid"):
@@ -136,6 +142,7 @@ def test_a_agere_home_of_another_user_is_refused(tmp_path: Path) -> None:
 
 
 def test_the_server_cwd_is_empty_and_read_only(tmp_path: Path) -> None:
+    assert sys.platform != "win32"
     run_dir = tmp_path / "run"
     prepare_run_dir(run_dir, euid=os.geteuid())
 

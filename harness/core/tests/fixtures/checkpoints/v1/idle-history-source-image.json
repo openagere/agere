@@ -1,0 +1,50 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": [
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "describe this"
+            },
+            {
+              "type": "image",
+              "data": "",
+              "mimeType": "image/png",
+              "_meta": {
+                "ai.mistral.agents/source": {
+                  "version": 1,
+                  "type": "uri",
+                  "uri": "upload://agents/picture"
+                }
+              }
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "a picture"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      }
+    ]
+  },
+  "compaction_count": 0,
+  "turn": {
+    "type": "idle"
+  },
+  "notifications": []
+}

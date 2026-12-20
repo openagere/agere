@@ -64,6 +64,7 @@ EAGER_IMPORTS: tuple[str, ...] = (
     "agere_local_harness.session_api.app_server.session.models",
     "agere_local_harness.session_api.app_server.session.models.callbacks",
     "agere_local_harness.session_api.app_server.session.transport",
+    "agere_local_harness.session_api.session_values",
     "agere_local_harness.session_protocol",
     "agere_local_harness.agere",
     "agere_local_harness.agere._foreign_hooks",

@@ -14,6 +14,7 @@ from agere.core.config.layers.agent_profile import AgentProfileLayer
 from agere.core.config.layers.default import DefaultConfigLayer
 from agere.core.config.layers.environment import EnvironmentLayer
 from agere.core.config.layers.fragments import UserConfigFragmentsLayer
+from agere.core.config.layers.managed import LocalManagedConfigLayer
 from agere.core.config.layers.overrides import OverridesLayer
 from agere.core.config.layers.project import ProjectConfigLayer
 from agere.core.config.layers.user import SuppliedUserConfigLayer, UserConfigLayer
@@ -77,6 +78,7 @@ async def build_default_orchestrator(
         override_layer,
         # Empty slot filled in place by AgentManager when a profile is selected
         AgentProfileLayer(),
+        LocalManagedConfigLayer(),
     ]
 
     orchestrator = await ConfigOrchestrator.create(
@@ -112,7 +114,7 @@ async def with_project_layer(
     """A copy of *base*, built without a project, with the project layer a
     session opened with *harness_files* reads, where that session has it.
 
-    Saves building the shared layers (catalog, GrowthBook, user, admin) again
+    Saves building the shared layers (user files and local policy) again
     for each project. The layer goes just above the user's TOML, below the
     environment, overrides and admin, as in ``build_default_orchestrator``.
     """
@@ -137,13 +139,7 @@ def _user_layer(manager: HarnessFilesManager) -> ConfigLayer[RawConfig]:
 
 
 async def build_user_config_orchestrator() -> ConfigOrchestrator[AgereConfigSchema]:
-    """Build a user-config orchestrator that still honors org-enforced config.
-
-    Includes the admin layer so managed-config flags like ``enable_mcp`` are
-    visible to sessionless CLI commands (``agere mcp add`` / ``agere mcp remove``).
-    The layer starts empty; callers must load the org config into it
-    (``apply_held_admin_config``) before relying on the enforced values.
-    """
+    """Load user settings and local administrator policy for sessionless commands."""
     manager = get_harness_files_manager()
     user_layer = UserConfigLayer(path=manager.user_config_file)
     # Defaults and fragments ride along so a sparse entry refining a built-in
@@ -155,6 +151,7 @@ async def build_user_config_orchestrator() -> ConfigOrchestrator[AgereConfigSche
             path=manager.user_config_fragments_dir, schema=AgereConfigSchema
         ),
         user_layer,
+        LocalManagedConfigLayer(),
     ]
     # User-scope view: a project-defined ``local`` is invisible here, so a
     # sparse user entry may still get stamped. Harmless — a higher complete

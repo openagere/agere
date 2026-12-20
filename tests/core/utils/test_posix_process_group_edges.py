@@ -45,6 +45,7 @@ def _record_poll_reaps(
     timeline: list[tuple[str, int, int, bool]],
 ) -> None:
     """Record Popen.poll() reaps missed by os.waitpid monkeypatching."""
+    assert sys.platform != "win32"
     prev_poll = subprocess.Popen.poll
 
     def spy_poll(proc: subprocess.Popen[Any]) -> int | None:
@@ -349,6 +350,7 @@ async def test_allows_terminate_after_close_without_reopening_monitor(
 
 
 def _killpg_suppress(killpg_fn: Callable[[int, int], None], pgid: int) -> None:
+    assert sys.platform != "win32"
     with suppress(OSError):
         killpg_fn(pgid, signal.SIGKILL)
 

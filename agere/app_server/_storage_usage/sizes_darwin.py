@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import struct
+import sys
 import threading
 
 from agere.app_server._storage_usage.sizes import Budget, Measured, SeenFiles
@@ -263,6 +264,8 @@ def _read_folders(
 def _read_one(
     call: _BulkCall, folder: str, buffer: ctypes.Array[ctypes.c_char], walk: _Walk
 ) -> None:
+    if sys.platform == "win32":
+        raise OSError("_read_one requires POSIX")
     try:
         descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:

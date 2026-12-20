@@ -17,18 +17,22 @@ from agere.core.config.harness_files._paths import (
 from agere.core.paths import (
     AGENTS_MD_FILENAME,
     AGERE_HOME,
+    LOCAL_MANAGED_HOOKS_DIR,
+    LOCAL_MANAGED_HOOKS_FILE,
     LocalConfigDirs,
     dedup_paths,
     find_local_config_dirs,
 )
+from agere.core.paths._managed_trust import is_link_or_junction, managed_path_refusal
 from agere.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
+from agere.observability.logging import logger
 from agere.utils.io import read_safe
 from agere.utils.session_environment import fallback_cwd
 
 FileSource = Literal["user", "project"]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True)  # noqa: PLR0904 - path discovery for user, project and managed layers
 class HarnessFilesManager:
     sources: tuple[FileSource, ...] = ("user",)
     cwd: Path | None = field(default=None)
@@ -192,9 +196,18 @@ class HarnessFilesManager:
         return AGERE_HOME.path / "hooks.toml" if "user" in self.sources else None
 
     @property
+    def managed_hook_files(self) -> list[Path]:
+        """Read-only system hooks, independent of project trust and user settings."""
+        return _discover_local_managed_hook_files()
+
+    @property
     def hook_files(self) -> list[Path]:
         user = self.user_hook_file
-        return [*self.project_hook_files, *([user] if user is not None else [])]
+        return [
+            *self.managed_hook_files,
+            *self.project_hook_files,
+            *([user] if user is not None else []),
+        ]
 
     @property
     def persist_allowed(self) -> bool:
@@ -398,3 +411,65 @@ def reset_harness_files_manager() -> None:
 
 def _is_user_config_home(cwd: Path) -> bool:
     return (cwd / ".agere").resolve() == AGERE_HOME.path.resolve()
+
+
+def _discover_local_managed_hook_files() -> list[Path]:
+    """Read-only MDM-deployed ``hooks.toml`` and sorted ``hooks.d/*.toml`` drop-ins.
+
+    Symlinks, Windows directory junctions, and user-replaceable Windows managed
+    paths are ignored so a local user cannot plant or redirect an MDM hook.
+    """
+    # A probe error (e.g. an unreadable managed dir) must never break sessions.
+    try:
+        return _scan_local_managed_hook_files()
+    except Exception as exc:
+        logger.warning("Could not scan local managed hooks: %s", exc)
+        return []
+
+
+def _scan_local_managed_hook_files() -> list[Path]:
+    files: list[Path] = []
+    base = LOCAL_MANAGED_HOOKS_FILE.path
+    if base.exists() or is_link_or_junction(base) or is_link_or_junction(base.parent):
+        if reason := managed_path_refusal(base, managed_dir=base.parent):
+            logger.warning(
+                "Ignoring local managed hooks at %s because %s", base, reason
+            )
+        elif base.is_file():
+            files.append(base)
+
+    drop_in_dir = LOCAL_MANAGED_HOOKS_DIR.path
+    if (
+        drop_in_dir.exists()
+        or is_link_or_junction(drop_in_dir)
+        or is_link_or_junction(drop_in_dir.parent)
+    ):
+        if reason := managed_path_refusal(drop_in_dir, managed_dir=drop_in_dir.parent):
+            logger.warning(
+                "Ignoring local managed hooks dir at %s because %s", drop_in_dir, reason
+            )
+            return files
+        if not drop_in_dir.is_dir():
+            return files
+        try:
+            entries = sorted(drop_in_dir.iterdir(), key=lambda entry: entry.name)
+        except OSError as exc:
+            logger.warning(
+                "Could not read local managed hooks dir at %s: %s", drop_in_dir, exc
+            )
+        else:
+            for entry in entries:
+                if entry.suffix != ".toml":
+                    continue
+                if reason := managed_path_refusal(
+                    entry, managed_dir=drop_in_dir.parent
+                ):
+                    logger.warning(
+                        "Ignoring local managed hook drop-in at %s because %s",
+                        entry,
+                        reason,
+                    )
+                    continue
+                if entry.is_file():
+                    files.append(entry)
+    return files

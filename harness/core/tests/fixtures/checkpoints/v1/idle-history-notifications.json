@@ -1,0 +1,78 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": [
+      {
+        "message": {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical system message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "historical user message"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0
+      },
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "runtime-injected context"
+            }
+          ]
+        },
+        "source": "injection",
+        "turn_index": 1
+      }
+    ]
+  },
+  "compaction_count": 2,
+  "turn": {
+    "type": "idle"
+  },
+  "pending_input": [
+    {
+      "type": "notification",
+      "notification": {
+        "id": "notification-pending",
+        "source": {
+          "type": "background_process",
+          "process_id": "process-1",
+          "status": "completed",
+          "exit_code": 0
+        },
+        "level": "info",
+        "message": "background process completed",
+        "content": [
+          {
+            "type": "text",
+            "text": "notification attachment"
+          }
+        ]
+      }
+    }
+  ],
+  "notifications": [
+    {
+      "type": "received",
+      "id": "notification-received"
+    }
+  ]
+}

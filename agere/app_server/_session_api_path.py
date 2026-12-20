@@ -4660,9 +4660,10 @@ def _with_older_history(
     live: PublicSessionState, wide: PublicSessionState | ApiHistoryWindow
 ) -> PublicSessionState:
     """Fill only the prefix before the live window's public paging cursor."""
-    before = live.history_before_cursor
-    if before is None:
+    if live.history_before_cursor is None or not live.history:
         return live
+    # The paging cursor can be opaque. Join the windows by public entry ID.
+    before = live.history[0].id
     history = wide.history or []
     for index, entry in enumerate(history):
         if entry.id == before:

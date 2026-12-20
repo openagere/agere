@@ -19,6 +19,7 @@ async def test_killing_a_group_whose_leader_already_died_kills_its_children() ->
     *Assert*: `sleep` is killed too, so the shell's pipe closes at once.
     """
     # Prepare
+    assert sys.platform != "win32"
     shell = await asyncio.create_subprocess_shell(
         "sleep 30 & echo $!; wait",
         stdout=asyncio.subprocess.PIPE,
@@ -95,6 +96,7 @@ async def test_a_kill_returns_although_a_process_that_left_the_group_holds_the_p
     *Assert*: The kill returns within a second, with the shell killed.
     """
     # Prepare
+    assert sys.platform != "win32"
     shell = await _shell_in_its_own_group(
         "python3 -c 'import os, time; os.setsid(); print(os.getpid(), flush=True);"
         " time.sleep(30)' & wait"

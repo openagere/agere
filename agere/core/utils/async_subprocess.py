@@ -5,6 +5,7 @@ from contextlib import suppress
 import logging
 import os
 import signal
+import sys
 
 from agere.utils.platform import is_windows
 
@@ -82,6 +83,8 @@ async def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
 
 
 def _signal_process_group(pgid: int) -> None:
+    if sys.platform == "win32":
+        raise OSError("_signal_process_group requires POSIX")
     try:
         # The child leads its own group, so the group ID is its PID.
         # os.getpgid() fails once the leader has exited.

@@ -144,6 +144,7 @@ def test_a_dotenv_that_cannot_be_read_turns_telemetry_off(tmp_path: Path) -> Non
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")
 def test_a_dotenv_fifo_is_not_read_and_turns_telemetry_off(tmp_path: Path) -> None:
     # A read would block on it, or drain what another process writes.
+    assert sys.platform != "win32"
     os.mkfifo(tmp_path / ".env")
 
     assert not telemetry_allowed_at_start(tmp_path, {})

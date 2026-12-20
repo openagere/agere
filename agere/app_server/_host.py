@@ -36,6 +36,7 @@ from agere.app_server._local_skills_controller import (
     LOCAL_SKILL_METHODS,
     LocalSkillsController,
 )
+from agere.app_server._log_level import log_level_response
 from agere.app_server._model import ProtocolModel, validate_wire
 from agere.app_server._open_sessions import OpenSessions
 from agere.app_server._project_links import PROJECT_LINK_METHODS, ProjectLinksController
@@ -68,11 +69,15 @@ from agere.app_server._worktree_housekeeping import WorktreeHousekeeping
 from agere.app_server.protocol import (
     AgentsListParams,
     AgentsListResponse,
+    CommandsListParams,
+    CommandsListResponse,
+    CommandView,
     ConfigReadParams,
     ConfigReadResponse,
     ConfigSchemaReadParams,
     ConfigSchemaReadResponse,
     EmptyResponse,
+    LogLevelReadParams,
     PrAutomationDefaultsReadParams,
     PrAutomationDefaultsReadResponse,
     PrAutomationDefaultsUpdateParams,
@@ -116,6 +121,7 @@ from agere.app_server.protocol import (
     WorktreeRemoveOutcome,
 )
 from agere.core.agents.manager import AgentManager
+from agere.core.builtin_commands import AcpCommandRegistry
 from agere.core.config import AgereConfigSchema, build_default_orchestrator
 from agere.core.config._setting_keys import config_json_schema
 from agere.core.config.builder import InvalidConfigError
@@ -152,6 +158,7 @@ from agere.observability.logging import logger
 from agere.utils.session_environment import fallback_cwd
 
 _SETTING_METHODS = frozenset({
+    "diagnostics/logLevel/read",
     "config/pr_automations/read",
     "config/pr_automations/update",
     "config/telemetry/read",
@@ -160,6 +167,7 @@ _SETTING_METHODS = frozenset({
 _HOST_METHODS = frozenset({
     "agents/list",
     "config/read",
+    "commands/list",
     "config/schema",
     *_SETTING_METHODS,
     *PROJECT_LINK_METHODS,
@@ -315,6 +323,18 @@ class HostRequestHandler:
             case "config/schema":
                 validate_wire(ConfigSchemaReadParams, raw_params)
                 response: ProtocolModel = config_schema_response()
+            case "commands/list":
+                validate_wire(CommandsListParams, raw_params)
+                response = CommandsListResponse(
+                    commands=[
+                        CommandView(
+                            name=command.name,
+                            description=command.description,
+                            input_hint=command.input_hint,
+                        )
+                        for command in AcpCommandRegistry().commands.values()
+                    ]
+                )
             case _ if method in _SETTING_METHODS:
                 response = await self._dispatch_setting(method, raw_params)
             case "config/read":
@@ -789,6 +809,9 @@ class HostRequestHandler:
         self, method: str, raw_params: dict[str, Any]
     ) -> ProtocolModel:
         match method:
+            case "diagnostics/logLevel/read":
+                validate_wire(LogLevelReadParams, raw_params)
+                return log_level_response()
             case "config/telemetry/read":
                 validate_wire(TelemetrySettingReadParams, raw_params)
                 return TelemetrySettingReadResponse(

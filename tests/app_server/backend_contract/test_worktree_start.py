@@ -2001,12 +2001,14 @@ async def test_a_session_started_on_an_existing_branch_claims_its_pull_request(
 ) -> None:
     repo = _init_repo(tmp_path)
     repo.git.branch("feat/login")
+    recorded = asyncio.Event()
     continued: list[tuple[str, Path]] = []
 
     async def record(
         self: SessionArtifactService, branch: str, cwd: str
     ) -> list[object]:
         continued.append((branch, Path(cwd)))
+        recorded.set()
         return []
 
     monkeypatch.setattr(SessionArtifactService, "on_branch_continued", record)
@@ -2022,10 +2024,12 @@ async def test_a_session_started_on_an_existing_branch_claims_its_pull_request(
     try:
         session = await connection.host.start_session()
         cwd = await _settled_cwd(session, tmp_path)
-        for _attempt in range(50):
-            if continued:
-                break
-            await asyncio.sleep(0.01)
+        if claims:
+            async with asyncio.timeout(10):
+                await recorded.wait()
+        else:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(recorded.wait(), timeout=0.5)
 
         assert continued == ([("feat/login", cwd)] if claims else [])
     finally:

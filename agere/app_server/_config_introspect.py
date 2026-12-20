@@ -26,6 +26,7 @@ from agere.core.config._telemetry_off_only import without_telemetry_opt_ins
 from agere.core.config.agere_schema import AgereConfigSchema
 from agere.core.config.layer import ConfigLayer, ConfigLayerError, RawConfig
 from agere.core.config.layers.environment import EnvironmentLayer
+from agere.core.config.layers.managed import LocalManagedConfigLayer
 from agere.core.config.orchestrator import ConfigOrchestrator
 from agere.core.config.patch import (
     escape_json_pointer_token,
@@ -82,7 +83,7 @@ def locking_layers(
     orchestrator: ConfigOrchestrator[AgereConfigSchema], target: str | None = None
 ) -> frozenset[str]:
     """The layers that outrank ``target`` and cannot be written through the
-    config API: the environment and the org's admin config. A value one of them
+    config API: the environment and local administrator policy. A value one of them
     sets is locked: writing it to ``target`` changes nothing.
 
     ``target`` defaults to the layer an implicit write goes to. The session's
@@ -97,7 +98,7 @@ def locking_layers(
     return frozenset(name for name in above if name in _UNWRITABLE_LAYERS)
 
 
-_UNWRITABLE_LAYERS = frozenset({EnvironmentLayer.NAME})
+_UNWRITABLE_LAYERS = frozenset({EnvironmentLayer.NAME, LocalManagedConfigLayer.NAME})
 
 
 def field_origin(config: AgereConfigSchema, name: str) -> str:

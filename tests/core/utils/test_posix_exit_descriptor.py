@@ -93,6 +93,7 @@ def _wait_descriptor_ready(
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX exit descriptor test")
 def test_notifies_on_real_child_exit_without_reaping(tmp_path: Path) -> None:
+    assert sys.platform != "win32"
     proc = subprocess.Popen(
         ["/bin/sh", "-c", "cat >/dev/null"], cwd=tmp_path, stdin=subprocess.PIPE
     )
@@ -120,6 +121,7 @@ def test_notifies_on_real_child_exit_without_reaping(tmp_path: Path) -> None:
 def test_handles_pre_exited_zombie_and_reaped_pid_without_reaping(
     tmp_path: Path,
 ) -> None:
+    assert sys.platform != "win32"
     proc = subprocess.Popen(
         ["/bin/sh", "-c", "cat >/dev/null"], cwd=tmp_path, stdin=subprocess.PIPE
     )

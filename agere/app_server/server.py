@@ -200,6 +200,7 @@ from agere.app_server.protocol import (
     AgentSwitchParams,
     ApprovalPolicySwitchParams,
     ArtifactCreatedParams,
+    ArtifactDismissedParams,
     ArtifactsListParams,
     ArtifactsMarkViewedParams,
     ArtifactsRunActionParams,
@@ -253,6 +254,7 @@ from agere.app_server.protocol import (
     ServerRequest,
     SessionArchiveParams,
     SessionArchiveResponse,
+    SessionClientLossUpdateParams,
     SessionCompactParams,
     SessionContinueParams,
     SessionContinueResponse,
@@ -1514,6 +1516,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             from agere.app_server._loop_preview import preview_loop
 
             return DispatchResult(preview_loop(raw_params))
+        if method == "session/clientLoss/update":
+            return self._update_client_loss(raw_params)
         if method == "events/read":
             return self._events_read(raw_params)
         if method == "session/view":
@@ -1565,6 +1569,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 method, raw_params, root=self._root
             )
         if method in {
+            "commands/list",
+            "diagnostics/logLevel/read",
             "config/schema",
             "config/pr_automations/read",
             "config/pr_automations/update",
@@ -1646,6 +1652,27 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if method == "session/stop":
             await self._close_attached_runtime()
         return result
+
+    def _update_client_loss(self, raw_params: dict[str, Any]) -> DispatchResult:
+        """The connection's keep-running switch, read when it ends without
+        ``session/stop``. Only the shared server has it: the ownership rule
+        refused any connection but the holder already. In a multiplexed
+        process a running session parks when its channel closes, on a private
+        server it stops, whatever the switch says.
+        """
+        params = validate_wire(SessionClientLossUpdateParams, raw_params)
+        if not self._enforces_ownership():
+            return DispatchResult(EmptyResponse())
+        # As a request naming a session the connection does not hold is
+        # refused: before any session, then for another one.
+        if self._root is None:
+            raise RequestFailure(ProtocolErrorCode.CONFLICT, "No session attached")
+        if self._attached_root(params.session_id) is None:
+            raise RequestFailure(
+                ProtocolErrorCode.NOT_FOUND, f"Session not found: {params.session_id}"
+            )
+        self._park_on_close = params.keep_running
+        return DispatchResult(EmptyResponse())
 
     def _events_read(self, raw_params: dict[str, Any]) -> DispatchResult:
         """Serve bounded in-memory replay of sequenced session notifications."""
@@ -3011,7 +3038,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         ):
             return
         if (
-            isinstance(params, ArtifactCreatedParams | ArtifactUpdatedParams)
+            isinstance(
+                params,
+                ArtifactCreatedParams | ArtifactUpdatedParams | ArtifactDismissedParams,
+            )
             and root is not None
             and params.session_id == root.session_id
         ):

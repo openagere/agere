@@ -1,0 +1,101 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": [
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "work"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0,
+        "turn_id": "old-search"
+      },
+      {
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_call",
+              "id": "search-1",
+              "name": "search_tool_functions",
+              "arguments": {
+                "type": "json",
+                "raw": "{\"mode\":\"best_match\",\"query\":\"city\"}",
+                "value": {
+                  "mode": "best_match",
+                  "query": "city"
+                }
+              }
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0,
+        "turn_id": "old-search"
+      },
+      {
+        "message": {
+          "role": "tool",
+          "tool_call_id": "search-1",
+          "name": "search_tool_functions",
+          "outcome": "success",
+          "content": [
+            {
+              "type": "text",
+              "text": "---\nmode: best_match\nrelevantFunctionCount: 0\nrelatedFunctionCount: 0\nrelatedConnectorCount: 0\nrelevantConnectorNoticeCount: 0\n---\n\nNo matching tool functions found for query \"city\". If no other connector applies, continue without a tool function."
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0,
+        "turn_id": "old-search"
+      },
+      {
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "done"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0,
+        "turn_id": "old-search"
+      }
+    ]
+  },
+  "compaction_count": 0,
+  "committed_token_usage": {
+    "input_tokens": 0,
+    "output_tokens": 40,
+    "cached_input_tokens": 0
+  },
+  "turn_token_usage": {
+    "input_tokens": 0,
+    "output_tokens": 40,
+    "cached_input_tokens": 0
+  },
+  "turn": {
+    "type": "terminal",
+    "turn_id": "old-search",
+    "outcome": {
+      "type": "completed",
+      "output": [
+        {
+          "type": "text",
+          "text": "done"
+        }
+      ]
+    }
+  },
+  "last_finished_turn_id": "old-search",
+  "notifications": []
+}

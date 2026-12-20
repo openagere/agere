@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Iterator
 import json
 from pathlib import Path
+import sys
 import time
 
 from pydantic import JsonValue
@@ -794,6 +795,7 @@ def test_the_socket_request_is_one_json_line(
     *Do*: Connect.
     *Assert*: The request is one compact JSON-RPC 2.0 line.
     """
+    assert sys.platform != "win32"
     received: list[bytes] = []
 
     async def scenario() -> None:

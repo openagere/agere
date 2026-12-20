@@ -157,6 +157,10 @@ Before you edit a Agere config file, follow
 Custom prompt IDs are resolved from project-local `.agere/prompts/` first, then
 from `~/.agere/prompts/`, and finally from the built-in bundled prompts.
 
+### Managed configuration and hooks
+
+Agere reads administrator policy from `managed_config.toml` in `/etc/agere` on Linux, `/Library/Application Support/Agere` on macOS and the system ProgramData Agere directory on Windows. Managed settings override user, project and session choices. Managed hooks in `hooks.toml` and sorted `hooks.d/*.toml` files run before project and user hooks. Their names are reserved and the hooks editor displays them read-only.
+
 ### Read-only config fragments (config.d)
 
 If the user already keeps `~/.agere/config.d/*.toml` files, they are read-only
@@ -221,7 +225,7 @@ outside_workdir = "ask"            # Outside-workdir file/shell access: "ask" pr
 worktree_copy_on_write = true      # macOS/Linux: clone new worktrees of a trusted repo from a template checkout (APFS, Btrfs, XFS reflink); sets extensions.worktreeConfig in the repo
 enable_model_catalog = true        # List the models of Mistral's model catalog (needs a Mistral API key or sign-in); false keeps the built-in models
 enable_builtin_models = true       # Offer Mistral Large 4 when the model catalog lists none; false (e.g. a self-hosted deployment that does not serve it) leaves only your [[models]] entries, and a config left with no model fails with "No models are configured"
-enable_pr_monitoring = true        # Track the PRs/MRs the session or its subagents create or check out with gh/glab, or whose branch it continues in a worktree, and keep their status fresh; ones opened by hand or by a script are not tracked
+enable_pr_monitoring = true        # Track the PRs/MRs the session or its subagents create or check out with gh/glab, or whose branch it continues in a worktree, and keep their status fresh; attach_pull_request can add a GitHub PR opened elsewhere. detach_pull_request removes it locally without changing GitHub auto-merge
 pr_auto_fix_new_prs = false        # Agere Desktop, with PR auto-fix offered: turn auto-fix on for each GitHub PR a session creates, or whose branch (opened by you) it continues, in its own linked git worktree, unless another session already auto-fixes it; applied once per PR, its own switch decides after
 pr_auto_merge_new_prs = false      # Same PRs and conditions: turn auto-merge on at GitHub, once the PR is ready for review (a draft waits); GitHub still decides, so a repository that does not allow auto-merge keeps it off
 pr_archive_on_merge_new_prs = false # Same PRs and conditions: turn "archive session after merge" on
