@@ -23,8 +23,8 @@
   "python.testing.pytestEnabled": true,
   "ruff.enable": true,
   "ruff.organizeImports": true,
-  "rust-analyzer.linkedProjects": ["agere/cli-rust/Cargo.toml"],
+  "rust-analyzer.linkedProjects": ["harness/core/Cargo.toml"],
   "files.watcherExclude": {
-    "**/cli-rust/target/**": true
+    "**/harness/core/target/**": true
   }
 }
