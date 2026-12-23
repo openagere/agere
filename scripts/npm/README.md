@@ -15,12 +15,14 @@ Run `agere --version` for the installed npm package and `agere --tui-version`
 for its terminal UI. They have independent release schedules.
 
 Interactive launches without arguments use the TUI's cached
-`enable_update_checks` setting. When enabled, Agere asks npm for the
-`latest` version in the background and caches the result for 20 hours.
-A later launch prints the upgrade command if a newer stable package exists.
-No upgrade runs automatically. Set `AGERE_NO_UPDATE_CHECK=1` to skip the
-check immediately, or set `enable_update_checks = false` in `config.toml`
-for subsequent launches.
+`enable_update_checks` setting. When enabled, Agere prompts with the last
+cached newer stable version on launch (like Codex) and refreshes the cache
+from npm in the background whenever it is missing or older than 20 hours.
+The prompt offers three choices: update now, skip, or skip until the next
+version. Choosing update now runs `npm install -g @openagere/agere@latest`
+and exits so you can restart `agere`. No upgrade runs without confirmation.
+Set `AGERE_NO_UPDATE_CHECK=1` to skip the check immediately, or set
+`enable_update_checks = false` in `config.toml` for subsequent launches.
 
 - User configuration lives in `~/.agere/` (`config.toml`, sessions, skills);
   set `AGERE_HOME` to move it.
