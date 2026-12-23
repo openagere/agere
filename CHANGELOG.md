@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.5] - 2026-12-23
+
+### Changed
+
+- The project version now follows the pinned `agere-tui` release, `v0.0.5` (`d205369`).
+
+### Added
+
+- The pinned `agere-tui` gains the `/usage`, `/scratchpad` and `/btw` slash commands.
+- The config orchestrator reads the MDM-deployed local managed TOML as its own layer, and the harness files manager picks up a read-only managed hooks file and drop-in dir. Symlinked, junctioned and user-replaceable Windows managed paths are refused, and a managed `allowed_models` fails closed.
+- The `attach_pull_request` and `detach_pull_request` tools manage a session's pull request list, and the `artifacts/dismissed` notification reports an artifact that left the session.
+- The app server gains `commands/list`, `diagnostics/logLevel/read` and `diagnostics/logLevel/write`, and `session/clientLoss/update` for the shared server's keep-running switch.
+- Approval decisions carry `allow_outside_default_scope`, and approval callbacks carry the resolved path and whether it sits outside the default scope.
+- Every npm package and the PyInstaller bundle ship `NOTICE` alongside `LICENSE`; `NOTICE` states what Agere changes in Mistral Vibe.
+- Port of Vibe 3.2.7 harness, session and ACP updates, with the Chinese Harness guide under `docs/harness-guide/`.
+
+### Fixed
+
+- An MCP app request is no longer refused as changed when the app server's folder differs from the session's: the check reads the catalog with the session's stdio defaults.
+- Session store temporaries use short random names, so a session stored deep in a Windows profile no longer fails with `ENOENT`.
+- The release workflows wait for the published npm versions before verifying the install, and `download-tui.sh` extracts the Windows TUI zip without `unzip`.
+
 ## [0.0.1] - 2026-12-15
 
 ### Added

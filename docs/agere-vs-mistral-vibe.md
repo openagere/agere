@@ -114,7 +114,7 @@ Vibe:   vibe/cli-rust (仓库内, Ratatui)  →  vibe/app_server  →  mistralai
 | --- | --- | --- |
 | harness 来源 | 内置在本仓库 `harness/` 并随包编译 | 同样是本仓库 `harness/`，但另外在依赖里带 `mistralai-vibe-harness==0.1.40` |
 | 依赖注入方式 | `AGERE_EXTERNAL_HARNESS=1`、`AGERE_PREBUILT_HARNESS_WHEEL` | `VIBE_EXTERNAL_HARNESS`、`VIBE_PREBUILT_HARNESS_WHEEL`、`VIBE_PREBUILT_RUST_TUI` |
-| TUI 二进制来源 | `AGERE_TUI_BIN` → `agere/_bin` → `PATH`，版本由 `scripts/ci/tui.lock` 锁定（当前 `v0.0.3` / `f5c751f`） | wheel 内打包 `vibe/_bin/vibe-rs`，与主包同版本 |
+| TUI 二进制来源 | `AGERE_TUI_BIN` → `agere/_bin` → `PATH`，版本由 `scripts/ci/tui.lock` 锁定（当前 `v0.0.5` / `d205369`） | wheel 内打包 `vibe/_bin/vibe-rs`，与主包同版本 |
 | 排行榜/基准二进制 | 保留 `benchmark-engine`、`benchmark-tool-discovery` | 保留 `vibe-replay` 回放工具 |
 
 ---
@@ -247,7 +247,7 @@ Rust 侧的策略接线同样保留：`agere_local_harness/agere/_tool_policy.py
 | 斜杠命令 | 42 条（`docs/reference/agere-commands.md`，中文） | 约 46 条（`vibe-cli` 技能文档，英文） |
 | 入口脚本 | `agere`、`agere-acp`、`agere-app-server` | `vibe`、`vibe-acp`、`vibe-app-server`，另有 `vibe-rs`、`vibe-replay` |
 
-Agere 的 `docs/reference/agere-commands.md` 是一份中文整理稿，明确记录了口径：命令行为以 `agere-tui` 为准，本项目 `scripts/ci/tui.lock` 锁定 `v0.0.3`（`f5c751f`），并注明 2026-12-17 核对过 `--help` 与安装版一致。
+Agere 的 `docs/reference/agere-commands.md` 是一份中文整理稿，明确记录了口径：命令行为以 `agere-tui` 为准，本项目 `scripts/ci/tui.lock` 锁定 `v0.0.5`（`d205369`），并注明 2026-12-17 核对过 `--help` 与安装版一致。
 
 ---
 
