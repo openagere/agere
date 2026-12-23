@@ -2,7 +2,7 @@
 
 `agere` 是 Rust 终端界面（`openagere/agere-tui` 仓库的 `agere-tui` 二进制）。`agere/cli/launcher.py` 只负责找到该二进制并原样转发参数，因此命令行为以 agere-tui 为准。
 
-**版本基准**：agere-tui 远端 `main` 为 `d205369`（2026-12-23 核对，即当前最新提交，也是 `v0.0.5` 标签）。本项目 `scripts/ci/tui.lock` 锁定的发布版是 `v0.0.5`（`d205369`）。CLI 参数（`cli.rs`）、`mcp`/`config` 子命令在这三者之间没有变化；斜杠命令（`commands/`）新增了 `/usage`、`/scratchpad`、`/btw`，见第 5 节。2026-12-17 用当前工作区（含未提交的 UI 改动）重新构建的 `agere-tui --help`、`mcp --help`、`mcp add --help`、`config --help` 与安装版输出一致；`cli.rs`、`mcp_command/`、`config_command.rs` 在 `v0.0.3` 之后未改动。
+**版本基准**：agere-tui 远端 `main` 为 `ee03e42`（2026-12-23 核对，即当前最新提交，也是 `v0.0.6` 标签）。本项目 `scripts/ci/tui.lock` 锁定的发布版是 `v0.0.6`（`ee03e42`）。CLI 参数（`cli.rs`）、`mcp`/`config` 子命令在这三者之间没有变化；斜杠命令（`commands/`）在 `v0.0.5` 新增了 `/usage`、`/scratchpad`、`/btw`，见第 5 节，`v0.0.6` 未改动命令注册表。2026-12-17 用当前工作区（含未提交的 UI 改动）重新构建的 `agere-tui --help`、`mcp --help`、`mcp add --help`、`config --help` 与安装版输出一致；`cli.rs`、`mcp_command/`、`config_command.rs` 在 `v0.0.3` 之后未改动。
 
 同一安装里还有两个入口：`agere-acp`（`agere.acp.entrypoint:main`，ACP 桥接，`--setup` 运行引导向导）和 `agere-app-server`（`agere.app_server.stdio:main`）。
 
