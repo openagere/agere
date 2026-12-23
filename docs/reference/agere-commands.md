@@ -2,7 +2,7 @@
 
 `agere` 是 Rust 终端界面（`openagere/agere-tui` 仓库的 `agere-tui` 二进制）。`agere/cli/launcher.py` 只负责找到该二进制并原样转发参数，因此命令行为以 agere-tui 为准。
 
-**版本基准**：agere-tui 远端 `main` 为 `dffc39d`（2026-12-17 核对，即当前最新提交）。本项目 `scripts/ci/tui.lock` 锁定的发布版是 `v0.0.3`（`f5c751f`）。CLI 参数（`cli.rs`）、斜杠命令（`commands/`）、`mcp`/`config` 子命令在这三者之间没有变化。2026-12-17 用当前工作区（含未提交的 UI 改动）重新构建的 `agere-tui --help`、`mcp --help`、`mcp add --help`、`config --help` 与安装版输出一致。
+**版本基准**：agere-tui 远端 `main` 为 `d205369`（2026-12-23 核对，即当前最新提交，也是 `v0.0.5` 标签）。本项目 `scripts/ci/tui.lock` 锁定的发布版是 `v0.0.5`（`d205369`）。CLI 参数（`cli.rs`）、`mcp`/`config` 子命令在这三者之间没有变化；斜杠命令（`commands/`）新增了 `/usage`、`/scratchpad`、`/btw`，见第 5 节。2026-12-17 用当前工作区（含未提交的 UI 改动）重新构建的 `agere-tui --help`、`mcp --help`、`mcp add --help`、`config --help` 与安装版输出一致；`cli.rs`、`mcp_command/`、`config_command.rs` 在 `v0.0.3` 之后未改动。
 
 同一安装里还有两个入口：`agere-acp`（`agere.acp.entrypoint:main`，ACP 桥接，`--setup` 运行引导向导）和 `agere-app-server`（`agere.app_server.stdio:main`）。
 
@@ -153,6 +153,7 @@ agere mcp remove fs
 | `/find [query]` | | 在对话和工具输出中搜索。忙时可用。 |
 | `/copy` | | 把最后一条 agent 消息复制到剪贴板。忙时可用。 |
 | `/raw [on\|off]` | | 以原始 Markdown 显示 agent 消息，便于复制。忙时可用。 |
+| `/btw [question]` | | 提一个旁支问题，不打断正在运行的 agent，也不加入对话。忙时可用。 |
 | `/paste-image` | | 把操作系统剪贴板中的图片粘贴进输入框（仅桌面环境）。 |
 
 ### 模型与 agent
@@ -163,6 +164,7 @@ agere mcp remove fs
 | `/thinking [level]` | `/effort` | 选择思考级别。忙时可用。 |
 | `/agent [name]` | | 列出 agent，或切换会话到指定 agent。 |
 | `/status` | | 显示 agent 统计、模型和提供方详情。忙时可用。 |
+| `/usage` | | 显示本会话的 token 用量和估算费用。忙时可用。 |
 | `/context` | | 显示上下文窗口中的内容（系统提示、技能、对话）。忙时可用。 |
 | `/whoami` | | 显示当前登录用户、工作区和套餐。忙时可用。 |
 
@@ -194,6 +196,7 @@ agere mcp remove fs
 | 命令 | 说明 |
 | --- | --- |
 | `/storage` | 查看 Agere 占用的磁盘，归档或删除旧会话。忙时可用。**仅当 StorageUsage 功能开启时出现。** |
+| `/scratchpad` | 显示 agent 保存在 scratchpad 里的笔记，不询问模型。忙时可用。 |
 | `/pr` | 显示本会话的 pull request 和 merge request。**仅当 PR 监控功能开启时出现。** |
 | `/log` | 显示当前交互日志文件路径。忙时可用。 |
 | `/debug` | 切换调试控制台。忙时可用。 |
