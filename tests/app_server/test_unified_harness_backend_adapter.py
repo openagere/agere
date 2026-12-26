@@ -9063,6 +9063,16 @@ def test_unified_system_instructions_ask_for_a_plan_only_when_the_client_shows_i
 
     assert runtime_module._PLAN_INSTRUCTIONS.strip() in instructions(todo_plan=True)
     assert "## Plans" not in instructions(todo_plan=False)
+    from agere.core.tools.builtins.todo import Todo
+
+    plan_text = runtime_module._PLAN_INSTRUCTIONS
+    todo_prompt = Todo.get_tool_prompt()
+    assert todo_prompt is not None
+    for text in (plan_text, todo_prompt):
+        assert "wait" in text
+        assert "spot-check" in text
+        assert "final answer" in text
+        assert "in_progress" in text
 
 
 # Adapter tests that install a plugin from the agere_sdk fixtures live in

@@ -347,7 +347,12 @@ The user follows long work through your todo list, shown in the turn while it \
 runs. Use it without being asked whenever a task has three or more steps, the \
 user gives several tasks, or a skill you follow has phases: write the list \
 before the first step and advance it as each step finishes. Answer a question \
-or make a single quick change without one. Send the first list in a response \
+or make a single quick change without one. When subagents run in parallel, \
+update the list as each result returns from `wait` instead of deferring \
+updates until the end. Add any extra step you introduce mid-work (such as \
+verification or spot-checking) to the list before doing it, and before your \
+final answer mark every finished item completed (or cancelled if dropped) so \
+nothing completed remains in_progress. Send the first list in a response \
 of its own: the turn shows a tool call only once its response completes. The \
 list shows only on the reply that wrote it, and a new reply starts with every \
 user message, including one sent while you work, and with every turn that \
