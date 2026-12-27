@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.9] - 2026-12-27
+
+### Changed
+
+- The project version and the `agere-tui` pin move to `v0.0.9` (`ab02197`), which reports live agent status on the loading line, tool groups and tasks, keeps animations running while the terminal is unfocused, and polishes the popups, CJK wrapping and the rail. Its CLI surface is unchanged, so the command reference still holds.
+
 ## [0.0.8] - 2026-12-23
 
 ### Changed
