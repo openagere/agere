@@ -28,7 +28,6 @@ __all__ = [
     "INPUT_ENTRY_ID",
     "NOTICE_DETAILS_KEY",
     "OUTCOME",
-    "PLUGIN_COMMAND_MARKER",
     "RELATED_ENTRY_ID",
     "SOURCE",
     "USER_DISPLAY_CONTENT",
@@ -41,7 +40,6 @@ AGERE_ANNOTATION_PREFIX: Final = "agere."
 RELATED_ENTRY_ID: Final = "agere.relatedEntryId"
 INPUT_ENTRY_ID: Final = "agere.inputEntryId"
 SOURCE: Final = "agere.source"
-PLUGIN_COMMAND_MARKER: Final = "agere.plugin_command"
 USER_DISPLAY_CONTENT: Final = "agere.userDisplayContent"
 OUTCOME: Final = "agere.outcome"
 NOTICE_DETAILS_KEY: Final = "agere.noticeDetailsKey"

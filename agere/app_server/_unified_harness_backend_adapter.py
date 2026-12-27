@@ -732,11 +732,6 @@ from agere.app_server.models import (
     turn_retryable,
     validate_history_entry,
 )
-from agere.app_server.plugin_commands import (
-    CommandTools,
-    PluginCommandSession,
-    command_input,
-)
 from agere.app_server.protocol import (
     INTEGRATIONS_UNAVAILABLE_WARNING,
     NOTHING_TO_RETRY_REASON,
@@ -810,7 +805,6 @@ from agere.app_server.protocol import (
     ModelConfigWriteParams,
     PageRequest,
     PeerRefusal,
-    PluginCommandParams,
     PluginInfoParams,
     PluginInfoResponse,
     PluginReloadParams,
@@ -10418,7 +10412,6 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         # A plugin switch saved during a turn, run at its boundary.
         self._plugin_reload_parked = False
         self._plugin_reloading = asyncio.Lock()
-        self._plugin_commands = PluginCommandSession()
         self._completion_attribution = completion_attribution
         # Anchor for the legacy-semantics init duration ("session start ->
         # ready"), stamped when this adapter is built so every lifecycle path
@@ -12047,7 +12040,6 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             )
         # Set before the first await: a prompt queued from here on waits for
         # the command's output to reach the model.
-        self._plugin_commands.require_available()
         self._running_shells += 1
         # A request refused before its command runs stops nothing.
         stopped = False
@@ -12455,29 +12447,6 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
     async def _dispatch_plugin(
         self, method: str, raw_params: dict[str, Any]
     ) -> DispatchResult:
-        if method == "plugin/command":
-            request = validate_wire(PluginCommandParams, raw_params)
-            self._require_session(request.session_id)
-            async with self._plugin_commands.reserve(
-                turns=self._turn_starts,
-                reloading=self._plugin_reloading,
-                require_idle=self._require_idle,
-                busy=lambda: (
-                    self.has_turn_work
-                    or self.queue_running_shell()
-                    or self.has_active_goal
-                ),
-            ):
-                tools = CommandTools(
-                    self.plugin_mcp_catalog,
-                    self._mcp_app_sources.plugin_name,
-                    self._mcp_app_requests(),
-                )
-                return DispatchResult(
-                    await self._plugin_commands.run(
-                        request, self._runtime, self.session_plugins, tools
-                    )
-                )
         if method == "plugin/info":
             params = validate_wire(PluginInfoParams, raw_params)
             self._require_session(params.session_id)
@@ -13780,7 +13749,6 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         pick a running turn would only park: there is no later boundary to land
         it on that the rewrite has not already read past.
         """
-        self._plugin_commands.require_available()
         if self._defer_event_flush:
             raise SessionBackendError(
                 ProtocolErrorCode.CONFLICT, "Context compaction is already running"
@@ -19736,7 +19704,6 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             raise SessionBackendError(
                 ProtocolErrorCode.CONFLICT, "Context compaction is already running"
             )
-        self._plugin_commands.require_available()
         self._defer_event_flush = True
 
     def _release_event_hold(self) -> None:
@@ -20041,7 +20008,6 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         # summarizing from here on, also while this summary waits for the hold
         # and the settle check: a second summary, a compaction or a config
         # change is refused, and queued prompts wait.
-        self._plugin_commands.require_available()
         self._summarizing = True
         try:
             # As for a move: no Turn starts until the cut lands, whoever
@@ -21138,10 +21104,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         if is_loop_prompt(text):
             return []
         names = invoked_skill_names(text)
-        # A command and an explicit plugin mention can select the same skill.
-        for name in selected:
-            if name.casefold() not in names:
-                names.append(name.casefold())
+        names += [name.casefold() for name in selected if name.casefold() not in names]
         resolved: list[tuple[str, str]] = []
         for typed in names:
             skill = next(
@@ -21214,23 +21177,11 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         plugins = self._mentioned_plugins(user_display_content)
         selected = selected_plugin_skills(plugins) if inject_skill else []
         prompt = strip_session_context_blocks(params.message)
-        command_skills, command_hints = command_input(
-            user_display_content,
-            _text_from_blocks(prompt),
-            self._runtime,
-            self.session_plugins,
-            allowed=inject_skill
-            and not (isinstance(params, TurnStartParams) and params.injected),
-        )
-        selected = command_skills + selected
         invoked = (
             await self._invoked_skill_blocks(prompt, selected) if inject_skill else []
         )
         loaded = {name for name, _block in invoked}
-        hints = [
-            TextContentBlock(text=hint)
-            for hint in command_hints + plugin_hints(plugins, loaded)
-        ]
+        hints = [TextContentBlock(text=hint) for hint in plugin_hints(plugins, loaded)]
         try:
             # Ahead of the mentioned files, so an image description is steered
             # by what the user typed rather than by an inlined file's contents.
@@ -21312,20 +21263,11 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             plugins = self._mentioned_plugins(
                 user_entry.annotations.agere_user_display_content
             )
+            selected = selected_plugin_skills(plugins)
             text = _text_from_session_blocks(user_entry.content)
-            selected, hints = command_input(
-                user_entry.annotations.agere_user_display_content,
-                text,
-                self._runtime,
-                self.session_plugins,
-                allowed=not (
-                    isinstance(params, TurnEnqueueParams) and params.from_session
-                ),
-            )
-            selected.extend(selected_plugin_skills(plugins))
             invoked_skills = self._resolved_invoked_skills(text, selected)
             calls = self._skill_calls(text, invoked_skills)
-            hints += plugin_hints(plugins, {name for name, _body in invoked_skills})
+            hints = plugin_hints(plugins, {name for name, _body in invoked_skills})
 
         params = await self._with_mentioned_file_entries(params)
         mention = None

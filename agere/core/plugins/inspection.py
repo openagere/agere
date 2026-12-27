@@ -9,14 +9,14 @@ import shutil
 import tempfile
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 from agere.core.plugins._compatibility import (
     DetectedPluginFormat,
     PluginFormatDetection as _FormatDetection,
     detect_plugin_source_format,
 )
-from agere.core.plugins._native import PluginConfigIssue, _command_file
+from agere.core.plugins._native import PluginConfigIssue
 
 
 def _to_camel(value: str) -> str:
@@ -113,7 +113,6 @@ class PluginInspection(_InspectionModel):
     valid: bool
     plugin: InspectedPlugin | None
     skills: tuple[InspectedSkill, ...]
-    commands: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     tool_groups: tuple[InspectedToolGroup, ...] = ()
     hooks: tuple[InspectedHook, ...] = ()
     knowledge: tuple[InspectedKnowledge, ...] = ()
@@ -347,11 +346,6 @@ def _inspect_with_native_resolver(
         source_format=source_format,
         valid=plugin is not None,
         plugin=plugin,
-        commands=tuple(
-            name
-            for command in (descriptor.commands if descriptor is not None else ())
-            for name in command.paths
-        ),
         skills=skills,
         hooks=hooks,
         knowledge=knowledge,
@@ -361,23 +355,7 @@ def _inspect_with_native_resolver(
         unsupported_components=unsupported_components,
         diagnostics=diagnostics,
         content_digest=(
-            _content_digest(
-                root,
-                manifest_path,
-                skills,
-                {
-                    Path("commands") / f"{command.name}.json"
-                    for command in (
-                        descriptor.commands if descriptor is not None else ()
-                    )
-                }
-                | {
-                    Path(issue.path)
-                    for issue in diagnostics
-                    if issue.code == "plugin.command.invalid"
-                    and Path(issue.path).parent == Path("commands")
-                },
-            )
+            _content_digest(root, manifest_path, skills)
             if plugin is not None and manifest_path is not None
             else None
         ),
@@ -508,24 +486,15 @@ def _relative_path(path: Path, root: Path) -> str:
 
 
 def _content_digest(
-    root: Path,
-    manifest_path: Path,
-    skills: tuple[InspectedSkill, ...],
-    commands: set[Path],
+    root: Path, manifest_path: Path, skills: tuple[InspectedSkill, ...]
 ) -> str:
     digest = hashlib.sha256()
     paths = [manifest_path.relative_to(root), *(Path(skill.path) for skill in skills)]
-    paths.extend(commands)
     for relative in sorted(paths):
         path = root / relative
         try:
-            if relative in commands:
-                path = _command_file(root, path)
             content = path.read_bytes()
-        except (OSError, ValueError) as error:
-            if relative in commands:
-                # Broken command declarations are nonfatal during inspection too.
-                continue
+        except OSError as error:
             raise PluginInspectionError(f"Cannot hash {relative}: {error}") from error
         encoded_path = relative.as_posix().encode()
         digest.update(len(encoded_path).to_bytes(8, "big"))

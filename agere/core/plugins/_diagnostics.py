@@ -14,7 +14,6 @@ _ABSOLUTE_PATH = re.compile(r"^(?:[/\\]|[A-Za-z]:[/\\])")
 
 PluginComponent = Literal[
     "manifest",
-    "command",
     "skill",
     "hook",
     "knowledge",
@@ -42,7 +41,6 @@ class PluginDiagnosticCode(StrEnum):
     ENCODING_INVALID = "plugin.encoding.invalid"
     FILESYSTEM_ERROR = "plugin.filesystem.error"
     SKILL_INVALID = "plugin.skill.invalid"
-    COMMAND_INVALID = "plugin.command.invalid"
     HOOK_INVALID = "plugin.hook.invalid"
     KNOWLEDGE_INVALID = "plugin.knowledge.invalid"
     AGENT_INVALID = "plugin.agent.invalid"

@@ -187,54 +187,6 @@ is off or gone, or that has no skill or tool to list, adds nothing. Public histo
 show the text and keep the marker, so a client renders the mention again after
 a reload; a loaded skill shows as a settled `skill` effect.
 
-`runtime/read` and runtime updates may include `runtime.pluginCommands`.
-Each row has `name` (a path such as `git review` without a slash), `plugin`,
-`revision`, `description`, `kind`, `grouped`, optional `argumentHint` and
-`required`. An absent list means no commands. The server reserves its own /loop directive. Clients filter their reserved
-names and keep `group` and `conflict` rows non-executable. Refresh the list on
-reload. A changed name, owner, revision or action kind invalidates a pending
-selection, even if the visible label stays the same.
-
-Plugin details in `plugin_catalog/read` list declared paths as
-`command` components without a leading slash. They include unavailable skill
-targets and shadowed names. Runtime-bound components in `plugin/info` stay
-unchanged. Use `runtime.pluginCommands` for completion and execution.
-
-For `prompt` and `skill`, send the original slash text with one
-`{type: "agere.plugin_command", name, plugin, revision, kind}` marker in the user
-display content. Preserve the marker on queue edits of the same command.
-The server validates the selection against the text and current catalogue.
-Only the server expands the instruction or loads the skill. Public history
-retains the original input.
-
-For `view`, `tool` or `workflow`, send `plugin/command` with
-`{sessionId, name, plugin, revision, kind, text, idempotencyKey}` while idle.
-The server accepts a missing `kind` for older selections and checks any
-supplied value. No model turn is created. Tool steps must belong to this
-plugin, pass MCP App access checks and receive an allow decision.
-
-Choose a new key per intentional invocation. For tools and workflows a key
-of 1–128 characters is required. Retry a transport failure with the same key
-and identical parameters. The live session retains its last 64 tool and
-workflow receipts in memory, in insertion order. An identical retry returns
-the retained outcome even after plugin reload. New keys require a current
-selection. Different parameters under a retained key
-conflict. A request still running is busy. An interrupted request of unknown
-outcome is never replayed automatically. The protection ends on eviction or
-session teardown. Views do not require a key.
-
-A response contains `title`, `body`, `executionId`, `status` (`success`,
-`partial_failure` or `failed`), `truncated`, ordered `steps` (empty for views) and a nullable
-`error` with `code` and `message` when present. Each step identifies `server` and `tool`
-and reports `success`, `failed`, `unknown` or `skipped`. An MCP timeout or the
-60-second command deadline during a call yields `error.code = "timeout"`,
-marks that step `unknown` and skips subsequent steps. Tool arguments must be
-JSON objects with finite numbers at every depth. A validation or authorization
-refusal before execution remains an RPC error. A replay of a retained first-step
-refusal includes its structured error data. If a later
-step is refused the response retains completed steps. There is no rollback.
-See [plugin commands](../plugin-commands/README.md) for authoring details.
-
 A completed turn may carry `finalAnswer`: the text of the answer that ended
 it, never a draft a hook sent back for a retry. When it is absent, a client
 reads the turn's last assistant message from history. A turn a hook skipped or

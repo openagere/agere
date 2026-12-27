@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import JsonValue
 
-from agere.app_server._agere_annotations import PLUGIN_COMMAND_MARKER
 from agere.app_server._skill_invocation import public_session_preview
 from agere.core.skills.models import SkillScope
 from agere.user_content import UserDisplayContent
@@ -342,9 +341,7 @@ def plugin_hint_indices(
     texts: Sequence[str | None], display: UserDisplayContent | None
 ) -> set[int]:
     """Indices of the blocks that are hints for plugins the message mentions."""
-    if not plugin_mention_names(display) and not (
-        display and any(b.get("type") == PLUGIN_COMMAND_MARKER for b in display.content)
-    ):
+    if not plugin_mention_names(display):
         return set()
     return {
         index

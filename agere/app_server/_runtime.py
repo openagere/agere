@@ -122,11 +122,9 @@ from agere.app_server.models import (
     PublicChildModel,
     ToolSummary,
 )
-from agere.app_server.plugin_commands import command_catalog
 from agere.app_server.protocol import (
     ClientCapabilities,
     ClientInfo,
-    PluginCommandSummary,
     RuntimeSnapshot,
     SessionMCPHttpServer,
     SessionMCPServer,
@@ -2455,7 +2453,6 @@ class HarnessProcess:
                 if capabilities.declared_tool_groups
                 else ()
             )
-            command_rows, command_issues = command_catalog(session_plugins, skills)
             return UnifiedRuntimeDerivation(
                 app_server_tool_groups=app_server_tool_groups,
                 runtime=build_unified_runtime_snapshot(
@@ -2463,7 +2460,6 @@ class HarnessProcess:
                     agent_view,
                     issues=[
                         *plugin_issues(session_plugins),
-                        *command_issues,
                         *skill_issues,
                         *(
                             rejection.issue()
@@ -2497,7 +2493,6 @@ class HarnessProcess:
                         ),
                     ],
                     skills=skills.catalogue,
-                    plugin_commands=command_rows,
                     tools=available_tools,
                     hooks_count=(
                         (len(hook_result.hooks) if hook_result is not None else 0)
@@ -3488,7 +3483,6 @@ def build_unified_runtime_snapshot(
     *,
     issues: Sequence[ConfigIssue] = (),
     skills: Iterable[SkillInfo] = (),
-    plugin_commands: Sequence[PluginCommandSummary] = (),
     tools: Iterable[str] = (),
     hooks_count: int = 0,
     auto_approve: bool = False,
@@ -3532,7 +3526,6 @@ def build_unified_runtime_snapshot(
         active_approval_policy=selection.active_approval_policy,
         approval_policies=selection.approval_policies,
         skills=project_skill_summaries(skills),
-        plugin_commands=list(plugin_commands),
         tools=[ToolSummary(name=name) for name in tools],
         stats=AgentStatsSnapshot(
             input_price_per_million=active_model.input_price,

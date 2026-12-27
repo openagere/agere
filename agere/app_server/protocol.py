@@ -205,7 +205,6 @@ SERVER_METHODS: tuple[str, ...] = (
     "mcp_local/tools/call",
     "mcp_local/tools/list",
     "narration/summarize",
-    "plugin/command",
     "plugin/info",
     "plugin/reload",
     "platformCredentials/headers",
@@ -2357,56 +2356,6 @@ class SessionSettingsUpdateParams(ProtocolModel):
         return self
 
 
-type PluginCommandKind = Literal[
-    "group", "prompt", "skill", "view", "tool", "workflow", "conflict"
-]
-
-
-class PluginCommandSummary(ProtocolModel):
-    name: str
-    plugin: str
-    revision: str
-    description: str
-    kind: PluginCommandKind
-    grouped: bool = False
-    argument_hint: str | None = None
-    required: bool = False
-
-
-class PluginCommandSelection(ProtocolModel):
-    name: str
-    plugin: str
-    revision: str
-    kind: PluginCommandKind | None = None
-
-
-class PluginCommandParams(PluginCommandSelection):
-    session_id: str
-    text: str = Field(max_length=65536)
-    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
-
-
-class PluginCommandStep(ProtocolModel):
-    server: str
-    tool: str
-    status: Literal["success", "failed", "unknown", "skipped"]
-
-
-class PluginCommandError(ProtocolModel):
-    code: str
-    message: str
-
-
-class PluginCommandResponse(ProtocolModel):
-    title: str
-    body: str
-    execution_id: str
-    status: Literal["success", "failed", "partial_failure"]
-    steps: list[PluginCommandStep] = Field(default_factory=list)
-    error: PluginCommandError | None = None
-    truncated: bool = False
-
-
 class RuntimeSnapshot(ProtocolModel):
     config: ConfigView
     active_agent: AgentSummary
@@ -2414,9 +2363,6 @@ class RuntimeSnapshot(ProtocolModel):
     active_approval_policy: ApprovalPolicySummary
     approval_policies: list[ApprovalPolicySummary]
     skills: list[SkillSummary]
-    plugin_commands: list[PluginCommandSummary] = Field(
-        default_factory=list, exclude_if=lambda value: not value
-    )
     tools: list[ToolSummary]
     stats: AgentStatsSnapshot
     context_window: int
