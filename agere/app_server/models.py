@@ -712,7 +712,7 @@ type PluginScope = Literal["builtin", "global", "project", "remote"]
 # The Agere-owned catalogue behind /plugins. It carries no component config, so
 # an MCP env value, a header value and a URL query have no route into it.
 class PluginCatalogComponent(ProtocolModel):
-    kind: PluginComponentKind
+    kind: PluginComponentKind | Literal["command"]
     name: str
     # Populated for tools alone, and only once a route has drifted: absent
     # means live, the convention plugin/info already uses.

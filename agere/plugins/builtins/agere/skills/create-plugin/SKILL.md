@@ -28,6 +28,8 @@ my-plugin/
   mcp.json                    # optional — MCP server definitions
   libraries.json              # optional — Node/Python library dependencies
   connectors.json             # optional — managed connector requirements
+  commands/                   # optional — list each file in the Agere extension
+    review.json
   skills/                     # optional — one subdirectory per skill
     my-skill/
       SKILL.md
@@ -76,7 +78,7 @@ Rules:
 
 ## Step 2 — Agere extension (optional)
 
-To use Agere-specific components (hooks, knowledge, agents, libraries,
+To use Agere-specific components (commands, hooks, knowledge, agents, libraries,
 connectors), add an `ai.agere.app` extension to `plugin.json`:
 
 ```json
@@ -85,6 +87,7 @@ connectors), add an `ai.agere.app` extension to `plugin.json`:
     "ai.agere.app": {
       "schemaVersion": 1,
       "displayName": "My Plugin",
+      "commands": ["commands/review.json"],
       "toolNamespace": "myPlugin",
       "toolOverrides": {
         "lookup": {
@@ -114,8 +117,53 @@ tool name from MCP servers or connectors. `exposure` is one of
 
 Agere ignores a key the extension's schema does not define, with a
 `plugin.extension.unknown_field` warning, and keeps the rest of the extension.
-An invalid value for a defined key drops the whole extension, and with it the
-plugin's hooks, knowledge, agents, libraries, and connectors.
+Command files and their list are checked separately. An invalid value for
+another defined key drops the whole extension, and with it the
+plugin's commands, hooks, knowledge, agents, libraries, and connectors.
+
+### Slash commands (optional)
+
+List each `commands/<name>.json` file under `extensions["ai.agere.app"].commands`.
+No skill is required. For example, `commands/review.json` can provide both
+`/review` and `/review staged` with this definition.
+
+```json
+{
+  "name": "review",
+  "description": "Review changes",
+  "argumentHint": "[scope]",
+  "action": {"type": "prompt", "text": "Review the requested changes for regressions."},
+  "subcommands": [
+    {
+      "name": "staged",
+      "description": "Check staged changes",
+      "action": {"type": "prompt", "text": "Review only staged changes."}
+    }
+  ]
+}
+```
+
+Use lowercase kebab-case names starting with a letter (max 32 characters).
+Match the root to its filename. Each description is required (max 120 characters).
+A root may omit its action when it has subcommands. Children must have an
+action and cannot nest. For a root with both, use `/review -- src/` to pass
+arguments to the default action. Keep each file within 64 KiB and the entire
+plugin within 32 rows including group names. Built-ins and existing skills
+take priority. Two plugins claiming the same root disable that command group.
+The session catalogue holds 512 rows. A `plugin.command.limit` warning
+identifies each group skipped when too few slots remain.
+
+- `prompt` supplies `text` for the current request. `skill` takes a local `name`
+  of a user-invocable skill from this plugin.
+- `view` renders a read-only Markdown `body` under a `title`.
+- `tool` supplies `server` (local MCP ID), `tool` and optional fixed `arguments`.
+  A JSON object after the command can add keys. Each tool must be available
+  to apps, owned by this plugin and allowed by policy.
+- `workflow` runs one to eight `tool` actions in `steps` in order, stopping at
+  the first error. Earlier steps may already have taken effect.
+
+Only prompt, skill and tool accept `argumentHint` (max 64 characters) and
+`required` (boolean). Use `/reload-plugins` in the CLI after editing.
 
 ## Step 3 — Skills (optional)
 
@@ -359,6 +407,7 @@ most common ones:
 | `plugin.path.outside_root` | yes | a declared path escapes the plugin root |
 | `plugin.manifest.unknown_field` | no | `plugin.json` has a field Agent Plugins 1.0 does not define; it is ignored |
 | `plugin.extension.unknown_field` | no | the `ai.agere.app` extension has a key its schema does not define; it is ignored |
+| `plugin.command.invalid` | no | Check the command list, file path, name and action schema |
 | `plugin.skill.invalid` | no | one `SKILL.md` failed to parse |
 | `plugin.hooks.invalid` | no | one hook entry failed validation |
 | `plugin.knowledge.invalid` | no | one knowledge folder failed validation |

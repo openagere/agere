@@ -1357,7 +1357,7 @@ session's model.
 
 ## Plugins
 
-Plugins are bundled extension packages that can contribute skills, MCP servers,
+Plugins are bundled extension packages that can contribute slash commands, skills, MCP servers,
 hooks, agents, knowledge, connectors, and tool libraries to a session. They are
 discovered from two locations:
 
@@ -1429,6 +1429,7 @@ A plugin tree may contain any combination of:
 | Component | Location | Notes |
 |---|---|---|
 | Skills | `skills/<name>/SKILL.md` | Standard skill format |
+| Slash commands | `commands/<name>.json` | List the paths in `extensions["ai.agere.app"].commands`. Up to 32 rows including subcommands. |
 | MCP servers | `mcp.json` | `$schema` + `mcpServers` dict; stdio, streamable-http, sse |
 | Hooks | `ai.agere.app/hooks.toml` | Max 128 hooks, 64 KiB |
 | Knowledge | `ai.agere.app/knowledge/<name>/KNOWLEDGE.md` | Max 100 entries |
@@ -1552,6 +1553,18 @@ using OpenAI's `agents/openai.yaml` convention can set
 `policy.allow_implicit_invocation: false` for the same provider-independent behavior.
 
 A `/` at the very start of the input opens the slash menu (commands and skills).
+Open `/plugins` for the commands declared by each plugin, including hidden
+or conflicting names. The slash menu lists available paths such as
+`/review` and `/git review`. Type `/git ` to narrow to that group. A plugin can
+provide a prompt, read-only Markdown view, MCP tool call, workflow or explicit
+skill action. Only the skill action needs a skill. Existing built-ins and
+skills take precedence. Use `/reload-plugins` after editing a command file.
+Confirm a changed selection or a tool or workflow recalled from history with
+Tab. Drafts keep their command binding through stash and undo. During startup,
+wait for the catalogue and press Enter again. Tool arguments must be JSON
+objects with finite numbers. On failure or timeout, check completed and
+uncertain steps before rerunning the command. A new submission may repeat
+their effects.
 A skill row's description starts with its scope in the theme's primary color,
 whether it is a local, plugin or registry skill: `project · …` (this project
 only), `user · …` (the user's, in every project), `agere · …` (shipped with

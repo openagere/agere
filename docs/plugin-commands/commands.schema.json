@@ -1,0 +1,263 @@
+{
+  "$defs": {
+    "Body": {
+      "maxLength": 8192,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f]+$",
+      "type": "string"
+    },
+    "CommandAction": {
+      "discriminator": {
+        "mapping": {
+          "prompt": "#/$defs/PromptAction",
+          "skill": "#/$defs/SkillAction",
+          "tool": "#/$defs/ToolAction",
+          "view": "#/$defs/ViewAction",
+          "workflow": "#/$defs/WorkflowAction"
+        },
+        "propertyName": "type"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/PromptAction"
+        },
+        {
+          "$ref": "#/$defs/SkillAction"
+        },
+        {
+          "$ref": "#/$defs/ViewAction"
+        },
+        {
+          "$ref": "#/$defs/ToolAction"
+        },
+        {
+          "$ref": "#/$defs/WorkflowAction"
+        }
+      ]
+    },
+    "CommandName": {
+      "maxLength": 32,
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+      "type": "string"
+    },
+    "JsonValue": {},
+    "PromptAction": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "prompt",
+          "title": "Type",
+          "type": "string"
+        },
+        "text": {
+          "$ref": "#/$defs/Body"
+        }
+      },
+      "required": [
+        "type",
+        "text"
+      ],
+      "title": "PromptAction",
+      "type": "object"
+    },
+    "SkillAction": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "skill",
+          "title": "Type",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 64,
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "name"
+      ],
+      "title": "SkillAction",
+      "type": "object"
+    },
+    "Subcommand": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/CommandName"
+        },
+        "description": {
+          "$ref": "#/$defs/agere__core__plugins__commands__Label__1"
+        },
+        "argumentHint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/agere__core__plugins__commands__Label__2"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "required": {
+          "default": false,
+          "title": "Required",
+          "type": "boolean"
+        },
+        "action": {
+          "$ref": "#/$defs/CommandAction"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "action"
+      ],
+      "title": "Subcommand",
+      "type": "object"
+    },
+    "ToolAction": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "tool",
+          "title": "Type",
+          "type": "string"
+        },
+        "server": {
+          "$ref": "#/$defs/agere__core__plugins__commands__Label__1"
+        },
+        "tool": {
+          "$ref": "#/$defs/agere__core__plugins__commands__Label__1"
+        },
+        "arguments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Arguments",
+          "type": "object"
+        }
+      },
+      "required": [
+        "type",
+        "server",
+        "tool"
+      ],
+      "title": "ToolAction",
+      "type": "object"
+    },
+    "ViewAction": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "view",
+          "title": "Type",
+          "type": "string"
+        },
+        "title": {
+          "$ref": "#/$defs/agere__core__plugins__commands__Label__1"
+        },
+        "body": {
+          "$ref": "#/$defs/Body"
+        }
+      },
+      "required": [
+        "type",
+        "title",
+        "body"
+      ],
+      "title": "ViewAction",
+      "type": "object"
+    },
+    "WorkflowAction": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "workflow",
+          "title": "Type",
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/ToolAction"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "title": "Steps",
+          "type": "array"
+        }
+      },
+      "required": [
+        "type",
+        "steps"
+      ],
+      "title": "WorkflowAction",
+      "type": "object"
+    },
+    "agere__core__plugins__commands__Label__1": {
+      "maxLength": 120,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\\u2028-\\u202e\\u2066-\\u2069]+$",
+      "type": "string"
+    },
+    "agere__core__plugins__commands__Label__2": {
+      "maxLength": 64,
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\\u2028-\\u202e\\u2066-\\u2069]+$",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "$ref": "#/$defs/CommandName"
+    },
+    "description": {
+      "$ref": "#/$defs/agere__core__plugins__commands__Label__1"
+    },
+    "argumentHint": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/agere__core__plugins__commands__Label__2"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "required": {
+      "default": false,
+      "title": "Required",
+      "type": "boolean"
+    },
+    "action": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CommandAction"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "subcommands": {
+      "items": {
+        "$ref": "#/$defs/Subcommand"
+      },
+      "maxItems": 31,
+      "title": "Subcommands",
+      "type": "array"
+    }
+  },
+  "required": [
+    "name",
+    "description"
+  ],
+  "title": "PluginCommand",
+  "type": "object"
+}

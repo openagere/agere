@@ -154,6 +154,15 @@ def _entry(
     *,
     mentionable: bool,
 ) -> PluginCatalogEntry:
+    listed = [_component(component, statuses) for component in components]
+    # Commands are app-server declarations. The Runtime's plugin/info model
+    # describes only the components it binds and has a closed set of kinds.
+    if descriptor is not None and descriptor.manifest_digest == entry.manifest_digest:
+        listed.extend(
+            PluginCatalogComponent(kind="command", name=path)
+            for command in descriptor.commands
+            for path in command.paths
+        )
     return PluginCatalogEntry(
         name=entry.name,
         version=entry.version,
@@ -169,7 +178,7 @@ def _entry(
         # resolves from the read-only copy the Runtime rebuilt.
         pinned_root=None if descriptor is None else str(descriptor.root),
         installed_root=None if installed is None else str(installed),
-        components=[_component(component, statuses) for component in components],
+        components=listed,
         drifted=len(statuses),
         mentionable=mentionable,
     )

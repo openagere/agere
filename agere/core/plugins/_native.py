@@ -16,6 +16,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     TypeAdapter,
     ValidationError,
     field_validator,
@@ -62,6 +63,7 @@ from agere.core.plugins._diagnostics import PluginDiagnosticCode
 from agere.core.plugins._enablement import is_plugin_enabled
 from agere.core.plugins._foreign import OpenCodePluginAdapter
 from agere.core.plugins._kimi import KimiPluginAdapter
+from agere.core.plugins.commands import PluginCommand
 from agere.core.skills.models import (
     DISABLE_MODEL_INVOCATION_FIELD,
     SkillInfo,
@@ -120,6 +122,8 @@ _MAX_PLUGIN_COMPONENT_PATH_LENGTH = 1024
 _MAX_NODE_LIBRARY_ALIAS_LENGTH = 214
 _MAX_PYTHON_LIBRARY_ALIAS_LENGTH = 128
 _MAX_CONNECTOR_TOOL_NAME_LENGTH = 256
+_MAX_COMMANDS = 32
+_MAX_COMMAND_BYTES = 65536
 # A managed connector's MCP server URL, as connectors.schema.json allows it:
 # http(s), without credentials, a query or a fragment.
 _CONNECTOR_SERVER_PATTERN = r"^https?://[^/?#@\s]+(/[^?#\s]*)?$"
@@ -320,6 +324,8 @@ class _AgerePluginExtension(BaseModel):
     # Read by hosts that open files; the CLI only validates it, so that it
     # keeps the extensions other readers keep.
     opens: list[_Opener] = Field(default_factory=list, max_length=16)
+    # Validate this optional component separately so a bad command cannot drop hooks.
+    commands: JsonValue = Field(default_factory=list)
 
     @field_validator("starter_prompt", mode="before")
     @classmethod
@@ -610,6 +616,7 @@ class PluginDescriptor:
     # (DSK-2284): read once here so callers need not parse the manifest again.
     starter_prompt: PluginStarterPrompt | None = None
     has_volumes: bool = False
+    commands: tuple[PluginCommand, ...] = ()
 
     @property
     def component_prefix(self) -> str:
@@ -776,6 +783,7 @@ class _NativePluginBase:
     skills: Mapping[str, SkillInfo]
     issues: tuple[PluginConfigIssue, ...]
     had_io_error: bool = False
+    commands: tuple[PluginCommand, ...] = ()
 
 
 def _component_prefix(name: str, namespace: str) -> str:
@@ -1266,6 +1274,7 @@ class PluginResolver:
                 component_prefix=_component_prefix(manifest.name, namespace),
                 skill_roots=(root / "skills",),
             )
+            commands = self._load_commands(root, extension)
             had_io_error = self._had_io_error
         finally:
             self._issues = saved_issues
@@ -1280,7 +1289,65 @@ class PluginResolver:
             skills=MappingProxyType(skills),
             issues=tuple(issues),
             had_io_error=had_io_error,
+            commands=commands,
         )
+
+    def _load_commands(
+        self, root: Path, extension: _AgerePluginExtension | None
+    ) -> tuple[PluginCommand, ...]:
+        if extension is None or extension.commands == []:
+            return ()
+
+        def invalid(message: str, path: Path = root / "plugin.json") -> None:
+            self._issues.append(
+                PluginConfigIssue(
+                    file=path,
+                    message=message,
+                    code=PluginDiagnosticCode.COMMAND_INVALID,
+                    component="command",
+                    severity="warning",
+                    source_format=DetectedPluginFormat.AGENT_PLUGINS_1_0,
+                )
+            )
+
+        files = extension.commands
+        if not isinstance(files, list) or len(files) > _MAX_COMMANDS:
+            invalid("commands must list at most 32 command files")
+            return ()
+        roots: dict[str, PluginCommand] = {}
+        duplicates: set[str] = set()
+        for index, filename in enumerate(files):
+            if not isinstance(filename, str) or not re.fullmatch(
+                r"commands/[a-z][a-z0-9-]{0,31}\.json", filename
+            ):
+                invalid(f"commands[{index}] must be commands/<name>.json")
+                continue
+            path = root / filename
+            try:
+                resolved = _command_file(root, path)
+                command = PluginCommand.model_validate_json(
+                    read_safe(resolved, raise_on_error=True).text
+                )
+                if command.name != path.stem:
+                    raise ValueError("Command name must match its filename")
+            except ValidationError as exc:
+                error = exc.errors(include_input=False)[0]
+                invalid(f"Invalid command file ({error['type']})", path)
+                continue
+            except (ValueError, OSError) as exc:
+                # A missing declaration is stable until the tree fingerprint changes.
+                if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
+                    self._had_io_error = True
+                invalid(f"Cannot load command: {exc}", path)
+                continue
+            if command.name in roots:
+                duplicates.add(command.name)
+                invalid(f"Duplicate command /{command.name}", path)
+            roots[command.name] = command
+        if sum(1 + len(cmd.subcommands) for cmd in roots.values()) > _MAX_COMMANDS:
+            invalid("A plugin may declare at most 32 commands including subcommands")
+            return ()
+        return tuple(cmd for name, cmd in roots.items() if name not in duplicates)
 
     def _load_native_plugin(
         self, root: Path, scope: SkillScope
@@ -1342,6 +1409,7 @@ class PluginResolver:
             if extension is not None
             else True,
             starter_prompt=_starter_prompt(extension),
+            commands=base.commands,
             has_volumes=extension is not None and bool(extension.volumes),
         )
         mcp_servers = self._load_mcp_servers(descriptor)
@@ -2823,8 +2891,19 @@ def _resolve_plugin_cwd(plugin: PluginDescriptor, value: str | None) -> Path:
     return resolved
 
 
+def _command_file(root: Path, path: Path) -> Path:
+    resolved = _contained_component_file(root, path)
+    if resolved.stat().st_size > _MAX_COMMAND_BYTES:
+        raise ValueError("Command file exceeds 64 KiB")
+    return resolved
+
+
 def _contained_component_file(plugin_root: Path, path: Path) -> Path:
-    resolved = path.resolve(strict=True)
+    try:
+        resolved = path.resolve(strict=True)
+    except RuntimeError as exc:
+        # Python 3.12 reports symlink loops as RuntimeError instead of OSError.
+        raise OSError(str(exc)) from exc
     if not resolved.is_relative_to(plugin_root) or not resolved.is_file():
         raise ValueError(
             "component must resolve to a regular file inside the plugin root"

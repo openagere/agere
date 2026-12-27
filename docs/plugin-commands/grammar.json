@@ -1,0 +1,142 @@
+{
+  "rows": [
+    {
+      "name": "review",
+      "kind": "prompt",
+      "grouped": false,
+      "required": false
+    },
+    {
+      "name": "git",
+      "kind": "prompt",
+      "grouped": true,
+      "required": false
+    },
+    {
+      "name": "git review",
+      "kind": "prompt",
+      "grouped": false,
+      "required": true
+    },
+    {
+      "name": "git summary",
+      "kind": "skill",
+      "grouped": false,
+      "required": false
+    },
+    {
+      "name": "kit",
+      "kind": "group",
+      "grouped": true,
+      "required": false
+    },
+    {
+      "name": "kit info",
+      "kind": "view",
+      "grouped": false,
+      "required": false
+    }
+  ],
+  "cases": [
+    [
+      "/review",
+      "review",
+      ""
+    ],
+    [
+      "/REVIEW  abc  ",
+      "review",
+      "abc"
+    ],
+    [
+      "/review\nmulti\nline",
+      "review",
+      "multi\nline"
+    ],
+    [
+      "/review -- src",
+      "review",
+      "-- src"
+    ],
+    [
+      "/git",
+      "git",
+      ""
+    ],
+    [
+      "/git -- src",
+      "git",
+      "src"
+    ],
+    [
+      "/git --",
+      "git",
+      ""
+    ],
+    [
+      "/Git\t ReView  abc",
+      "git review",
+      "abc"
+    ],
+    [
+      "/git review\nfoo",
+      "git review",
+      "foo"
+    ],
+    [
+      "/git summary",
+      "git summary",
+      ""
+    ],
+    [
+      "/git re",
+      null,
+      null
+    ],
+    [
+      "/git oops",
+      null,
+      null
+    ],
+    [
+      "/git\nreview abc",
+      null,
+      null
+    ],
+    [
+      "/git review",
+      null,
+      null
+    ],
+    [
+      "/kit",
+      null,
+      null
+    ],
+    [
+      "/kit -- xyz",
+      null,
+      null
+    ],
+    [
+      "/kit info",
+      "kit info",
+      ""
+    ],
+    [
+      "/kit info xyz",
+      null,
+      null
+    ],
+    [
+      "/reviewer",
+      null,
+      null
+    ],
+    [
+      "/git  \nreview xx",
+      null,
+      null
+    ]
+  ]
+}
