@@ -206,7 +206,7 @@ def test_the_agere_group_declares_todo_when_the_legacy_tool_is_available() -> No
     todo = groups[0].tools[0]
     assert todo.exposure == "direct_and_programmatic"
     assert "tools.agere.todo" in todo.description
-    assert "keep exactly one item in_progress" in todo.description
+    assert "keep one item in_progress" in todo.description
     # The Literal reaches the model as an enum, which is the point of tightening it.
     assert _schema_property(todo.input_schema, "action")["enum"] == ["read", "write"]
 

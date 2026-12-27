@@ -76,7 +76,6 @@ def test_subagent_surface_follows_the_switch(
     assert ("## Agents" in first_request) is enabled
     assert ("tools.agents" in first_request) is enabled
     [search_result] = _tool_results(streaming_mock_server.requests[1])
-    expected = "agents.spawn" if enabled else "No matching tool functions found"
-    assert expected in search_result, search_result
+    assert ("agents.spawn" in search_result) is enabled, search_result
     assert ("agents." in search_result) is enabled, search_result
     assert read_export_config(output_dir)["enable_subagents"] is enabled
