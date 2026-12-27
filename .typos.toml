@@ -15,6 +15,11 @@ extend-ignore-re = [
   "\\[[^\\]]+\\]lient\\.ecko",
   "inventory\\.delte_item",
   "\\b\\w+_ser_schema\\b",
+  # Hex-hash identifiers quoted verbatim in
+  # docs/harness-guide/agere-tui-python-rust-flow.md (sandbox working-dir
+  # names such as "c_d7afe8b08c9c4e33"); typos otherwise reads the "afe"
+  # fragment as a misspelling of "safe".
+  "[0-9a-f]{12,}",
 ]
 
 [default.extend-words]
