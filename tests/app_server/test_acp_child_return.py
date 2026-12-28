@@ -12,11 +12,12 @@ import pytest
 
 from agere.app_server._acp_children import (
     REVIEW_ROUNDS,
+    BriefFingerprint,
     ChildResult,
     HandoffDecision,
     HandoffRefused,
     ParentIntent,
-    ResultLedger,
+    PlanHandoff,
     ReviewRound,
     review_decision,
     take_result,
@@ -87,41 +88,37 @@ def test_plan_only() -> None:
             take_result(result, intent=_intent())
 
 
-def test_consume_once() -> None:
-    """*Prepare*: One committed child result.
-    *Do*: Take it, then take it again, and once more through a ledger that
-        was written out and read back as a restarted Session would.
-    *Assert*: The result is taken once; the second take is refused, also
-        after the ledger round trip.
-    """
-    ledger = ResultLedger()
-    result = ledger.take(_result())
-    assert result.turn_id == "turn-child-1"
+def test_confirmation_binds_the_exact_result_and_inputs() -> None:
+    from dataclasses import replace
 
-    with pytest.raises(HandoffRefused, match="already consumed"):
-        ledger.take(_result())
+    fingerprint = BriefFingerprint("digest", (("a", "v1"),), "workspace")
+    grant = PlanHandoff(
+        "root",
+        "lead-1",
+        "child",
+        "child:turn:1",
+        "plugin:agent",
+        "revision",
+        fingerprint,
+        "plan",
+    )
+    assert grant.call_id == replace(grant).call_id
+    for changed in (
+        replace(grant, session_id="fork"),
+        replace(grant, turn_id="lead-2"),
+        replace(grant, child_id="another"),
+        replace(grant, child_turn="child:turn:2"),
+        replace(grant, command_id="another:agent"),
+        replace(grant, revision="changed"),
+        replace(grant, fingerprint=replace(fingerprint, workspace="other")),
+        replace(grant, fingerprint=replace(fingerprint, versions=(("a", "v2"),))),
+        replace(grant, fingerprint=replace(fingerprint, text_digest="changed")),
+        replace(grant, plan="revised plan"),
+    ):
+        assert changed.call_id != grant.call_id
 
-    restarted = ResultLedger.from_json(ledger.to_json())
-    with pytest.raises(HandoffRefused, match="already consumed"):
-        restarted.take(_result())
 
-
-def test_crash_recovery() -> None:
-    """*Prepare*: A result committed before a restart and never consumed.
-    *Do*: Read the ledger back and take the result.
-    *Assert*: It is taken once; a result the parent did not wait for is
-        refused, and a consumed one never comes back.
-    """
-    committed = _result(turn_id="turn-child-7")
-    before_restart = ResultLedger()
-    restarted = ResultLedger.from_json(before_restart.to_json())
-
-    taken = restarted.take(committed)
-    assert taken.key == committed.key
-    assert taken.key != _result(turn_id="turn-child-7", generation=2).key
-    with pytest.raises(HandoffRefused, match="already consumed"):
-        restarted.take(committed)
-
+def test_stale_generation_is_refused() -> None:
     with pytest.raises(HandoffRefused, match="did not wait for|the parent waited"):
         take_result(_result(generation=1), intent=_intent(), expected_generation=2)
 

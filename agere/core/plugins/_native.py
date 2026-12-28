@@ -2095,6 +2095,17 @@ class PluginResolver:
                 )
             )
             return None, True
+        if binding.plan_mode != adapter.plan_mode or "plan" not in binding.purposes:
+            self._issues.append(
+                PluginConfigIssue(
+                    file=source_file,
+                    message=f"Adapter {adapter.name!r} requires purpose 'plan' and the approved mode {adapter.plan_mode!r}",
+                    code="plugin.agent.invalid_plan_mode",
+                    source_format=plugin.source_format,
+                    component="agent",
+                )
+            )
+            return None, True
         if binding.command in commands:
             self._issues.append(
                 PluginConfigIssue(
@@ -2117,7 +2128,7 @@ class PluginResolver:
                 command=binding.command,
                 program=adapter.program,
                 arguments=adapter.arguments,
-                plan_mode=binding.plan_mode,
+                plan_mode=adapter.plan_mode,
                 purposes=tuple(binding.purposes),
             ),
             False,

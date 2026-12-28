@@ -24,11 +24,15 @@ class ExecutionAdapter:
     name: str
     program: str
     arguments: tuple[str, ...]
+    plan_mode: str
 
 
 APPROVED_EXECUTION_ADAPTERS: Mapping[str, ExecutionAdapter] = {
     "agy": ExecutionAdapter(
-        name="agy", program="agy", arguments=("acp", "--sandbox", "--disable-telemetry")
+        name="agy",
+        program="agy",
+        arguments=("acp", "--sandbox", "--disable-telemetry"),
+        plan_mode="plan",
     )
 }
 """The adapters a plugin agent may name, by the name its document uses."""

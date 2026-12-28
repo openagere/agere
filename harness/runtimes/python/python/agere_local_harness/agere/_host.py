@@ -55,6 +55,7 @@ from agere_local_harness.agere._errors import (
     HarnessUnfinishedMigrationError,
     ReadOnlyReason,
 )
+from agere_local_harness.agere._external_turn import EXTERNAL_TURN_PREFIX
 from agere_local_harness.agere._fact_recorder import NO_FACTS
 from agere_local_harness.agere._file_images import (
     file_image_content_block,
@@ -574,6 +575,18 @@ class _ProvenRestore:
 class _LoadingSession:
     identity: tuple[object, ...]
     completed: asyncio.Future[tuple[str | None, BaseException | None]]
+
+
+def _lost_external_driver(stored: StoredSession) -> bool:
+    """An external turn cannot be replayed as an ordinary model call on restart."""
+    turn = interrupted_turn_id(stored)
+    if turn is not None and turn.startswith(EXTERNAL_TURN_PREFIX):
+        return True
+    children = stored.runtime_state.subagents
+    return children is not None and any(
+        child.execution_kind is not None and isinstance(child.state, RunningChild)
+        for child in children.children.values()
+    )
 
 
 def _running_child_turn_ids(stored: StoredSession) -> frozenset[str]:
@@ -1558,6 +1571,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 held_turn_id = await asyncio.to_thread(
                     self._turn_left_for_another_owner, session_id, stored, owner
                 )
+                if _lost_external_driver(stored):
+                    interrupt = True
                 if interrupt_unrecoverable_left_turn and not interrupt:
                     interrupt = await asyncio.to_thread(
                         self._left_turn_exhausted, session_id, stored

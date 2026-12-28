@@ -692,7 +692,7 @@ async def test_acp_reads_only_approved_native_result(
         )
 
     result = await delegate(
-        launch=_launch(tmp_path, {"read": path}),
+        launch=_launch(tmp_path, {"readBeforeMode": "note.txt", "read": path}),
         workspace=tmp_path,
         draft=_one_fact_draft(),
         evidence=evidence,
@@ -719,11 +719,20 @@ async def test_acp_reads_only_approved_native_result(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("queued", "allowed"), [(False, True), (True, True), (True, False)]
+    ("queued", "allowed", "handoff"),
+    [
+        (False, True, "plan"),
+        (True, True, "plan"),
+        (True, False, "plan"),
+        (False, True, "implement"),
+        (True, True, "decline"),
+        (False, True, "stale"),
+    ],
 )
 async def test_plugin_command_starts_native_plan(
     queued: bool,
     allowed: bool,
+    handoff: str,
     root: _Harness,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -766,7 +775,28 @@ async def test_plugin_command_starts_native_plan(
     )
     from agere.app_server.protocol import TurnEnqueueParams
 
-    prompt = "/other plan check README.md"
+    model_calls: list[tuple[str, str]] = []
+
+    async def implement(
+        action: Any, messages: Any, *_args: Any, **_kwargs: Any
+    ) -> RustCompletionSucceededEvent:
+        model_calls.append((action.turn_id, str(messages)))
+        if len(model_calls) == 1:
+            write = RustCompletionResultToolCallPart(
+                id="native-implementation",
+                name="write_file",
+                arguments_json=json.dumps({
+                    "path": "README.md",
+                    "content": "implemented",
+                }),
+            )
+            return model_answer(action, [write], finish_reason="tool_call")
+        return model_answer(action, [RustTextContentBlock(text="Implemented")])
+
+    monkeypatch.setattr(_local_actions, "execute_completion", implement)
+    prompt = (
+        "/other plan check README.md" if handoff == "plan" else "/other fix README.md"
+    )
     if queued:
         submitted = await adapter.enqueue_turn(
             TurnEnqueueParams.model_validate({
@@ -789,6 +819,7 @@ async def test_plugin_command_starts_native_plan(
             )
         )
     transport = api_transport(adapter)
+    shared = False
     async with asyncio.timeout(18):
         while True:
             tree = await transport.request(
@@ -802,11 +833,19 @@ async def test_plugin_command_starts_native_plan(
                     callback.kind == "client_tool"
                     and callback.name == "ui.ask_user_question"
                 ), callback
-                assert not log.exists()
+                assert log.exists() == shared
                 turn_id = callback.turn_id
                 assert turn_id is not None
                 question = callback.model_dump()["input"]["questions"][0]
                 assert "README.md" in question["context"]
+                if shared:
+                    assert "reading samplestep one" in question["context"]
+                    assert not model_calls
+                    if handoff == "stale":
+                        (tmp_path / "README.md").write_text("changed", encoding="utf-8")
+                    choice = "Decline" if handoff == "decline" else "Implement once"
+                else:
+                    choice = "Share once" if allowed else "Decline"
                 await transport.request(
                     "app_server/session/callback/result",
                     CallbackResultParams(
@@ -815,19 +854,16 @@ async def test_plugin_command_starts_native_plan(
                             callback_id=callback.id,
                             output={
                                 "answers": [
-                                    {
-                                        "question": question["question"],
-                                        "answer": "Share once"
-                                        if allowed
-                                        else "Decline",
-                                    }
+                                    {"question": question["question"], "answer": choice}
                                 ]
                             },
                         ),
                     ),
                     CallbackResultResponse,
                 )
-                break
+                if shared or handoff == "plan" or not allowed:
+                    break
+                shared = True
             await asyncio.sleep(0.02)
         final = await transport.request(
             "app_server/session/external/result",
@@ -838,7 +874,36 @@ async def test_plugin_command_starts_native_plan(
         assert not log.exists()
         assert "declined" in final.text
         return
-    assert final.text == "reading samplestep one", final
+    assert turn_id.startswith("turn-external-")
+    if handoff == "implement":
+        assert final.text == "Implemented", final
+        [(model_turn, model_input), (after_tool, _)] = model_calls
+        assert turn_id == model_turn == after_tool
+        assert (tmp_path / "README.md").read_text(encoding="utf-8") == "implemented"
+        stored = await asyncio.to_thread(
+            root.api.runtime_session._runtime_for_host().stored_session
+        )
+        facts = stored.projection_state.session_api
+        assert facts is not None
+        receipt = facts.message_receipts[f"external/handoff:{turn_id}"]
+        assert str(receipt["fingerprint"]).startswith("implement-")
+        assert (
+            "reading samplestep one" in model_input and "Implement once" in model_input
+        )
+        with pytest.raises(RuntimeError, match="already consumed"):
+            await transport.request(
+                "app_server/session/external/handoff",
+                ExternalTurnResultParams(
+                    session_id=adapter.session_id, turn_id=turn_id
+                ),
+                ExternalTurnEndResponse,
+            )
+    else:
+        assert not model_calls
+        if handoff == "stale":
+            assert "inputs changed" in final.text
+        else:
+            assert final.text == "reading samplestep one", final
     assert root.model.root_completions == root.model.child_completions == 0
     sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     assert sum(msg.get("method") == "session/prompt" for msg in sent) == 1
@@ -860,6 +925,8 @@ async def test_native_interrupt_cancels_waiting_adapter(
     transport = api_transport(root.api.adapter)
     parent_id = root.api.adapter.session_id
     log = tmp_path / "messages"
+    api_path = root.api.adapter._api_path
+    assert api_path is not None
     _, evidence = await _explored(tmp_path)
 
     async def allow(_request: ShareRequest) -> bool:
@@ -868,11 +935,50 @@ async def test_native_interrupt_cancels_waiting_adapter(
     async with asyncio.timeout(15), asyncio.TaskGroup() as group:
         pending = group.create_task(
             delegate(
-                launch=_launch(tmp_path, {"waitForCancel": True}, log=log),
+                launch=_launch(
+                    tmp_path,
+                    {
+                        "waitForCancel": True,
+                        "updates": [
+                            {
+                                "sessionUpdate": "plan",
+                                "entries": [
+                                    {
+                                        "content": "private title",
+                                        "priority": "high",
+                                        "status": "completed",
+                                    },
+                                    {
+                                        "content": "private title",
+                                        "priority": "low",
+                                        "status": "pending",
+                                    },
+                                ],
+                            },
+                            {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "t1",
+                                "title": "sensitive",
+                                "status": "in_progress",
+                            },
+                            {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": "t1",
+                                "status": "failed",
+                            },
+                        ],
+                    },
+                    log=log,
+                ),
                 workspace=tmp_path,
                 draft=_one_fact_draft(),
                 evidence=evidence,
-                target=ChildTarget(transport.request, parent_id, "planner"),
+                target=ChildTarget(
+                    transport.request,
+                    parent_id,
+                    "planner",
+                    publish_progress=api_path.publish_child_progress,
+                ),
                 ask_user=allow,
                 on_permission=_deny,
                 plan_mode="plan",
@@ -911,6 +1017,18 @@ async def test_native_interrupt_cancels_waiting_adapter(
                         projected.provider_label,
                         projected.purpose,
                     ) == ("acp", "fake", "plan")
+                    progress = projected.progress
+                    if progress is None or progress.failed_tools != 1:
+                        continue
+                    assert progress.completed_steps == 1 and progress.total_steps == 2
+                    assert progress.running_tools == 0
+                    assert "sensitive" not in projected.model_dump_json()
+                    assert (
+                        api_path.child_progress(
+                            child.session.id, state.state.active_turn_id
+                        )
+                        == progress
+                    )
                     break
             else:
                 raise AssertionError("No live child event")
@@ -925,7 +1043,103 @@ async def test_native_interrupt_cancels_waiting_adapter(
         )
         delegation = await pending
     assert delegation.result and delegation.result.status == "cancelled"
+    assert api_path.child_progress(child.session.id, state.state.active_turn_id) is None
     assert "session/cancel" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consumed", [False, True])
+async def test_lost_external_lead_cannot_resume_as_a_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    consumed: bool,
+) -> None:
+    from agere.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+    from agere.app_server.protocol import SessionReadParams as Read, SessionResumeParams
+    from agere_local_harness.session_api.app_server.session.models import (
+        TextContentBlock as Text,
+    )
+    from agere_local_harness.session_api.app_server.session.procedures import (
+        TurnStartParams as Start,
+        TurnStartResponse as Started,
+    )
+    from tests.app_server._session_api_harness import api_host
+
+    async with _root(
+        tmp_path, monkeypatch, process_services, auto_approve=True
+    ) as harness:
+        session_id = harness.api.adapter.session_id
+        transport = api_transport(harness.api.adapter)
+        started = await transport.request(
+            "app_server/session/external/lead",
+            Start(session_id=session_id, message=[Text(text="pending delegation")]),
+            Started,
+        )
+        with pytest.raises(RuntimeError, match="settled successful"):
+            await transport.request(
+                "app_server/session/external/handoff",
+                ExternalTurnResultParams(
+                    session_id=session_id, turn_id=started.turn.id
+                ),
+                ExternalTurnEndResponse,
+            )
+        assert started.turn.status == "running"
+        if consumed:
+            entered = asyncio.Event()
+
+            async def held_model(*_args: Any, **_kwargs: Any) -> None:
+                entered.set()
+                await asyncio.Future[None]()
+
+            (tmp_path / "note.txt").write_text("sample", encoding="utf-8")
+            result = await transport.request(
+                "app_server/session/external/tool",
+                ExternalTurnToolParams(
+                    session_id=session_id,
+                    turn_id=started.turn.id,
+                    call_id="settled",
+                    name="read_file",
+                    arguments={"path": "note.txt"},
+                ),
+                ExternalTurnToolResponse,
+            )
+            assert not result.is_error
+            monkeypatch.setattr(_local_actions, "execute_completion", held_model)
+            await transport.request(
+                "app_server/session/external/handoff",
+                ExternalTurnResultParams(
+                    session_id=session_id, turn_id=started.turn.id
+                ),
+                ExternalTurnEndResponse,
+            )
+            await asyncio.wait_for(entered.wait(), timeout=4)
+    monkeypatch.setattr(_local_actions, "execute_completion", harness.model)
+    options = SessionOptions(cwd=str(tmp_path), auto_approve=True)
+    host = await api_host(tmp_path, options, process_services=process_services)
+    try:
+        resumed = await host.resume(
+            SessionResumeParams(session_id=session_id, agent_config=options)
+        )
+        read = await resumed.backend.read(Read(session_id=session_id))
+        assert read.state.latest_turn and read.state.latest_turn.id == started.turn.id
+        assert read.state.latest_turn.status == "interrupted"
+        assert isinstance(resumed.backend, UnifiedHarnessBackendAdapter)
+        with pytest.raises(
+            RuntimeError, match="already consumed" if consumed else "No matching"
+        ):
+            await api_transport(resumed.backend).request(
+                "app_server/session/external/handoff",
+                ExternalTurnResultParams(
+                    session_id=session_id, turn_id=started.turn.id
+                ),
+                ExternalTurnEndResponse,
+            )
+        assert harness.model.root_completions == harness.model.child_completions == 0
+    finally:
+        await host.shutdown()
 
 
 @pytest.mark.asyncio

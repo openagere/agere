@@ -94,6 +94,9 @@ def main() -> int:
             )
         elif method == "session/new":
             servers = message["params"].get("mcpServers", [])
+            if path := scenario.get("readBeforeMode"):
+                if _read(servers[0], path) != "Tool unavailable for this request":
+                    return 3
             modes = scenario.get("modes", ["ask", "plan"])
             _reply(
                 message["id"],

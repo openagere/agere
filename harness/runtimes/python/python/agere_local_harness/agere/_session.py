@@ -53,7 +53,10 @@ from agere_local_harness.agere._errors import (
     HarnessTurnQueueItemNotFoundError,
     HarnessTurnQueuePendingError,
 )
-from agere_local_harness.agere._external_turn import ExternalTurnDriver
+from agere_local_harness.agere._external_turn import (
+    EXTERNAL_TURN_PREFIX,
+    ExternalTurnDriver,
+)
 from agere_local_harness.agere._fact_recorder import (
     NO_FACTS,
     FactRecorder,
@@ -5560,7 +5563,10 @@ def _turn_start_payload(
         raise ValueError(
             "Unified Harness turn/start currently supports text input only"
         )
-    turn_id = f"turn-{secrets.token_hex(16)}"
+    prefix = (
+        EXTERNAL_TURN_PREFIX if getattr(raw, "externally_driven", False) else "turn-"
+    )
+    turn_id = f"{prefix}{secrets.token_hex(16)}"
     dumped = raw.model_dump(mode="json", by_alias=True, exclude_none=True)
     idempotency_key = getattr(raw, "idempotency_key", None)
     return _TurnStartPayload(

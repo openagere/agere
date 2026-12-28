@@ -16798,6 +16798,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
 
         if (
             not isinstance(self._commands, SessionApiCommands)
+            or self._api_path is None
             or self.runtime_host.runtime_type == "target"
             or plugin_command.command not in self.session_plugin_commands()
         ):
@@ -16821,6 +16822,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 and workspace == self._cwd_path()
                 and plugin_command.command in self.session_plugin_commands()
             ),
+            publish_progress=self._api_path.publish_child_progress,
         )
         result = await harness_call(self._commands.start_turn(params, external=True))
         task = asyncio.create_task(plan.run(result.response.id))
@@ -22659,6 +22661,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
     ) -> PublicChildSession:
         identity = self._child_identities.get(session.id)
         stopped_at = self._stopped_children.get(session.id)
+        status = self._child_status(session, gone=gone)
         return PublicChildSession(
             id=session.id,
             # Subagents get no titles: one whose identity is unknown shows its ID.
@@ -22670,7 +22673,15 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 if identity is not None and identity.agent_name is not None
                 else None
             ),
-            status=self._child_status(session, gone=gone),
+            status=status,
+            progress=(
+                self._api_path.child_progress(session.id, status.active_turn_id)
+                if self._api_path is not None
+                and isinstance(
+                    status, AgereRunningSessionStatus | AgereBlockedSessionStatus
+                )
+                else None
+            ),
             model=(
                 self._running.child_models.get(identity.agent_type)
                 if identity is not None

@@ -14,7 +14,10 @@ from typing import Literal, Protocol
 
 from agere_local_harness._native import process_tools_timeout_advice
 from agere_local_harness.agere._completion import execute_completion, request_route
-from agere_local_harness.agere._external_turn import ExternalTurnDriver
+from agere_local_harness.agere._external_turn import (
+    EXTERNAL_TURN_PREFIX,
+    ExternalTurnDriver,
+)
 from agere_local_harness.agere._file_tools import execute_file_tool
 from agere_local_harness.agere._hook_matcher import qualified_tool_name
 from agere_local_harness.agere._mcp_apps import MCPAppToolDenied
@@ -110,6 +113,7 @@ from agere_local_harness.protocol import (
     RustHookFailedEvent,
     RustHookSkip,
     RustHookToolCall,
+    RustInterruptEvent,
     RustLLMCallAction,
     RustMessage,
     RustModelMessageAppend,
@@ -872,10 +876,13 @@ class _LocalActionState:
         # host drives one: its model steps are answered by the host, not a
         # model.
         self._external_driver: ExternalTurnDriver | None = None
+        self._external_turn_id: str | None = None
 
     def set_external_driver(self, driver: ExternalTurnDriver | None) -> None:
         """Drive this Session's model steps from ``driver``, or from its model."""
         self._external_driver = driver
+        if driver is not None:
+            self._external_turn_id = driver.turn_id
 
     def bind_pending_model_input(
         self, pending: Callable[[], Sequence[RustMessage]]
@@ -1201,7 +1208,22 @@ class _LocalActionState:
                 and action.purpose == "agent"
                 and driver.turn_id == action.turn_id
             ):
-                return await driver.complete(action, self._delta_sink)
+                external = await driver.complete(action, self._delta_sink)
+                if external is not None:
+                    return external
+            elif (
+                action.purpose == "agent"
+                and action.turn_id
+                and (
+                    action.turn_id == self._external_turn_id
+                    or action.turn_id.startswith(EXTERNAL_TURN_PREFIX)
+                )
+            ):
+                # A transport can close before the first model action starts.
+                return RustInterruptEvent(
+                    expected_turn_id=action.turn_id,
+                    reason="External driver disconnected",
+                )
             config = self._config
             if self._model_execution_sink is not None:
                 try:

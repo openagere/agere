@@ -89,13 +89,44 @@ async def test_live_updates_before_result(tmp_path: Path) -> None:
     )
     await asyncio.wait_for(first_seen.wait(), timeout=10)
     assert not task.done()
-    assert seen[0].kind == "text" and seen[0].text == "first"
+    await asyncio.sleep(0.05)
+    assert [item.text for item in seen] == ["first"]
+    assert not task.done()
 
     release.set()
     result = await asyncio.wait_for(task, timeout=20)
 
     assert result.status == "completed", result
     assert [update.text for update in seen] == ["first", "second"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["mode", "sink"])
+async def test_failed_delivery_stops_a_silent_adapter(
+    tmp_path: Path, failure: str
+) -> None:
+    log = tmp_path / "failed.log"
+    change = {"sessionUpdate": "current_mode_update", "currentModeId": "auto"}
+    updates = [change if failure == "mode" else _message("first"), _message("late")]
+    launch = _launch(tmp_path, {"updates": updates, "waitForCancel": True}, log=log)
+    seen: list[str] = []
+
+    async def reject(item: AcpUpdate) -> None:
+        seen.append(item.text)
+        raise RuntimeError("private error")
+
+    async with asyncio.timeout(10):
+        result = await run_prompt(
+            launch,
+            message="hello",
+            plan_mode="plan",
+            on_update=reject,
+            on_permission=_deny,
+        )
+    assert result.status == "failed"
+    assert result.error and "private" not in result.error
+    assert seen == ([] if failure == "mode" else ["first"])
+    assert "session/cancel" in _methods(log)
 
 
 @pytest.mark.asyncio
@@ -356,6 +387,33 @@ async def test_output_limit_stops_turn(tmp_path: Path) -> None:
     )
     assert result.status == "failed"
     assert api.calls[-1][0] == "interrupt"
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_parent_task_notifies_the_adapter(tmp_path: Path) -> None:
+    log = tmp_path / "parent.log"
+    ready = asyncio.Event()
+
+    async def observe(_update: AcpUpdate) -> None:
+        ready.set()
+
+    launch = _launch(
+        tmp_path, {"waitForCancel": True, "updates": [_message("ready")]}, log=log
+    )
+    async with asyncio.timeout(8), asyncio.TaskGroup() as group:
+        task = group.create_task(
+            run_prompt(
+                launch,
+                message="hello",
+                plan_mode="plan",
+                on_update=observe,
+                on_permission=_deny,
+            )
+        )
+        await ready.wait()
+        task.cancel()
+    assert task.cancelled()
+    assert _methods(log).count("session/cancel") == 1
 
 
 @pytest.mark.asyncio

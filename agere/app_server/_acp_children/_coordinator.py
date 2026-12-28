@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 import json
@@ -37,6 +37,7 @@ from agere.app_server._acp_children._mcp_binding import (
     child_turn_call,
 )
 from agere.app_server._acp_children._mcp_catalog import build_catalog
+from agere.app_server._acp_children._progress import PublishProgress, TurnProgress
 from agere_local_harness.session_api.app_server.session.models import ToolDefinition
 
 
@@ -46,6 +47,8 @@ class ChildTarget:
     parent_id: str
     agent_name: str
     agent_type: str | None = None
+    publish_progress: PublishProgress | None = None
+    current: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +71,8 @@ async def _bind_tools(
     child: ApprovedChild,
     brief: VerifiedBrief,
     turn_id: str,
+    current: Callable[[], bool] | None,
+    stopped: asyncio.Event,
 ) -> AsyncIterator[AcpLaunch]:
     if not brief.allowed_followup:
         yield launch
@@ -103,7 +108,9 @@ async def _bind_tools(
             raise McpRefused("Unexpected file content")
         return {"content": text, "isError": False}
 
-    catalog = build_catalog(child.definitions, plan=True)
+    catalog = build_catalog(
+        child.definitions, plan=True, allowed_paths=brief.allowed_followup
+    )
     if not catalog.tools:
         raise McpRefused("No native read tool available")
     binding = McpBinding(
@@ -113,8 +120,15 @@ async def _bind_tools(
         catalog=catalog,
         plan=True,
     )
-    async with serve_tools(McpEndpoint(binding, read)) as server:
-        yield replace(launch, mcp_servers=(server,))
+    active = asyncio.Event()
+
+    def can_call() -> bool:
+        return (
+            active.is_set() and not stopped.is_set() and (current is None or current())
+        )
+
+    async with serve_tools(McpEndpoint(binding, read, can_call)) as server:
+        yield replace(launch, mcp_servers=(server,), prompt_active=active)
 
 
 @asynccontextmanager
@@ -200,21 +214,37 @@ async def delegate(
             SessionApiChildTurn(target.request, admitted.child_session_id),
             admitted.native_tools,
         )
-        async with _watch_child(
-            target, child.session_id, admitted.turn_id, cancel
-        ) as stopped:
-            result = await run_acp_child(
-                child.api,
-                launch,
-                admitted_turn_id=admitted.turn_id,
-                message=message,
-                plan_mode=plan_mode,
-                on_permission=on_permission,
-                cancel=stopped,
-                bind_tools=lambda turn_id: _bind_tools(
-                    launch, workspace, child, brief, turn_id
-                ),
-            )
+        progress = (
+            TurnProgress(child.session_id, admitted.turn_id, target.publish_progress)
+            if target.publish_progress
+            else None
+        )
+        try:
+            async with _watch_child(
+                target, child.session_id, admitted.turn_id, cancel
+            ) as stopped:
+                result = await run_acp_child(
+                    child.api,
+                    launch,
+                    on_activity=progress.update if progress else None,
+                    admitted_turn_id=admitted.turn_id,
+                    message=message,
+                    plan_mode=plan_mode,
+                    on_permission=on_permission,
+                    cancel=stopped,
+                    bind_tools=lambda turn_id: _bind_tools(
+                        launch,
+                        workspace,
+                        child,
+                        brief,
+                        turn_id,
+                        target.current,
+                        stopped,
+                    ),
+                )
+        finally:
+            if progress:
+                await progress.clear()
         return child.session_id
 
     dispatch = AcpDispatch(workspace=workspace, start_child=start, ask_user=ask_user)

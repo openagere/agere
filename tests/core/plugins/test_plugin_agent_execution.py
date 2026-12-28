@@ -88,6 +88,25 @@ def test_an_agent_declares_an_execution_binding(tmp_path: Path) -> None:
     assert [issue.code for issue in resolution.issues if "agent" in issue.code] == []
 
 
+@pytest.mark.parametrize(
+    "document",
+    [
+        _AGENT_DOCUMENT.replace('plan_mode = "plan"', 'plan_mode = "auto"'),
+        _AGENT_DOCUMENT.replace('plan_mode = "plan"', ""),
+        _AGENT_DOCUMENT.replace('["plan", "review"]', '["review"]'),
+    ],
+)
+def test_plugin_cannot_choose_a_more_permissive_mode(
+    tmp_path: Path, document: str
+) -> None:
+    _plugin(tmp_path, "agy", {"agy": document})
+    resolution = _resolve(tmp_path)
+    assert not resolution.agents
+    assert "plugin.agent.invalid_plan_mode" in {
+        issue.code for issue in resolution.issues
+    }
+
+
 def test_an_agent_without_a_binding_keeps_its_model(tmp_path: Path) -> None:
     """*Prepare*: A plugin whose agent names no adapter.
     *Do*: Resolve the plugin.

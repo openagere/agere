@@ -18,6 +18,7 @@ from agere.app_server._acp_children._acp_client import (
     AcpLaunch,
     AcpUpdate,
     OnPermission,
+    OnUpdate,
     run_prompt,
 )
 
@@ -69,6 +70,7 @@ async def run_acp_child(
     cancel: asyncio.Event | None = None,
     bind_tools: BindTools | None = None,
     admitted_turn_id: str | None = None,
+    on_activity: OnUpdate | None = None,
 ) -> ChildTurnResult:
     """Ask the adapter the brief, and put what it says into the child's Turn."""
     turn_id = admitted_turn_id or await api.start_external_turn(message)
@@ -78,6 +80,8 @@ async def run_acp_child(
         if update.kind == "text" and update.text:
             texts.append(update.text)
             await api.output(turn_id, update.text)
+        elif on_activity is not None:
+            await on_activity(update)
 
     finished = False
     reason = "External prompt interrupted"

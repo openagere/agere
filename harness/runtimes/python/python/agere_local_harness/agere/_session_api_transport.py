@@ -24,7 +24,7 @@ any Session it stores, open or not: ``app_server/catalog/delete``.
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 import hashlib
 import json
@@ -617,6 +617,7 @@ class LocalSessionApiTransport:
             "app_server/session/compact": self._compact,
             "app_server/session/plugin/info": self._plugin_info,
             "app_server/session/external/lead": self._lead_turn,
+            "app_server/session/external/handoff": self._external_handoff,
             "app_server/session/external/create": self._external_child_create,
             _EXTERNAL_TURN_START_PROCEDURE: self._external_turn_start,
             _EXTERNAL_TURN_OUTPUT_PROCEDURE: self._external_turn_output,
@@ -924,6 +925,8 @@ class LocalSessionApiTransport:
             if external and self._parent is None:
                 raise ExternalTurnError("Host turn has already been admitted")
             return TurnStartResponse.model_validate(cached)
+        if external:
+            message = replace(message, externally_driven=True)
         result = cast(Any, await self._session.start_turn(message))
         turn = result.response.turn
         if external:
@@ -1213,6 +1216,22 @@ class LocalSessionApiTransport:
         return ExternalTurnToolResponse(
             content=result.content, is_error=result.is_error
         )
+
+    async def _external_handoff(
+        self, params: ExternalTurnResultParams
+    ) -> ExternalTurnEndResponse:
+        """Consume a lead turn's last tool boundary once before releasing its model."""
+        key = f"external/handoff:{params.turn_id}"
+        if self._parent is not None or _lookup_receipt(self.view, key) is not None:
+            raise ExternalTurnError("External handoff refused or already consumed")
+        driver = self._driver_for(params.turn_id)
+        call_id = driver.reserve_handoff()
+        response = ExternalTurnEndResponse()
+        await self._record_receipt(key, call_id, response)
+        if self._session.active_turn_id != params.turn_id:
+            raise ExternalTurnError("External turn ended during handoff")
+        driver.resume_model()
+        return response
 
     async def _external_turn_end(
         self, params: ExternalTurnEndParams
@@ -1829,6 +1848,7 @@ class _RuntimeMessage:
     idempotency_key: str | None
     client_user_message_id: str | None
     expected_turn_id: str | None = None
+    externally_driven: bool = False
     user_display_content: None = None
     injected: bool = False
     # The context sent with the message, each context message's blocks as sent.

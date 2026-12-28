@@ -49,6 +49,7 @@ class McpEndpoint:
 
     binding: McpBinding
     call: NativeCall
+    can_call: Callable[[], bool] | None = None
     _requests: dict[str, tuple[str, asyncio.Task[dict[str, Any]]]] = field(
         default_factory=dict, repr=False
     )
@@ -70,7 +71,7 @@ class McpEndpoint:
         self, *, token: str, request_id: str, name: str, arguments: Any
     ) -> dict[str, Any]:
         """Run one published tool once under this Turn's credential."""
-        self._require(token)
+        self._require_call(token)
         if not request_id or not isinstance(arguments, dict):
             raise McpRefused("Expected a request identity and a tool argument object")
         digest = _digest(name, arguments)
@@ -93,11 +94,11 @@ class McpEndpoint:
         except asyncio.CancelledError:
             self._require(token)
             raise
-        self._require(token)
+        self._require_call(token)
         return dict(result)
 
     async def _invoke(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        self._require(self.binding.token)
+        self._require_call(self.binding.token)
         result = await self.call(name, arguments)
         if len(json.dumps(result, ensure_ascii=False).encode()) > MAX_RESULT_BYTES:
             raise McpRefused("Tool output exceeds the transfer limit")
@@ -115,6 +116,11 @@ class McpEndpoint:
             *(task for _, task in self._requests.values()), return_exceptions=True
         )
         self._requests.clear()
+
+    def _require_call(self, token: str) -> None:
+        self._require(token)
+        if self.can_call is not None and not self.can_call():
+            raise McpRefused("The approved prompt is inactive")
 
     def _require(self, token: str) -> None:
         if self._revoked:

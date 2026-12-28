@@ -1417,6 +1417,13 @@ class PublicChildModel(ProtocolModel):
     thinking: ThinkingLevel
 
 
+class ChildProgress(ProtocolModel):
+    completed_steps: int = Field(ge=0)
+    total_steps: int = Field(ge=0)
+    running_tools: int = Field(ge=0)
+    failed_tools: int = Field(ge=0)
+
+
 class PublicChildSession(ProtocolModel):
     id: str
     name: str
@@ -1436,6 +1443,7 @@ class PublicChildSession(ProtocolModel):
     execution_kind: str | None = None
     provider_label: str | None = None
     purpose: str | None = None
+    progress: ChildProgress | None = None
 
 
 class PublicQueuedTurn(ProtocolModel):

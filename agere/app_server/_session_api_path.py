@@ -106,12 +106,15 @@ from agere.app_server.events import HistoryEntryAdded, unchanged_prefix
 from agere.app_server.models import (
     AnsweredCallbackState,
     ApprovalCallbackOutput,
+    BlockedSessionStatus,
+    ChildProgress,
     PublicCallbackEntry,
     PublicEntryGenerationStatus,
     PublicHistoryEntry,
     PublicMessageEntry,
     PublicSessionState,
     PublicTurn,
+    RunningSessionStatus,
     UserInputCallbackDetail,
     UserInputCallbackOutput,
 )
@@ -515,6 +518,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         self._child_recovery_needed = False
         self._start_lock = asyncio.Lock()
         self._batch_lock = asyncio.Lock()
+        self._child_progress: dict[tuple[str, str], ChildProgress] = {}
         self._published_runtime_notices: set[str] = set()
         self._subscriber_lock = asyncio.Lock()
         self._subscribers: list[_SubscriberQueue] = []
@@ -2988,6 +2992,39 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         return (
             self._has_client_consumers() and self._adapter._translated_state is not None
         )
+
+    def child_progress(self, child_id: str, turn_id: str) -> ChildProgress | None:
+        return self._child_progress.get((child_id, turn_id))
+
+    async def publish_child_progress(
+        self, child_id: str, turn_id: str, progress: ChildProgress | None
+    ) -> None:
+        # One entry per live external turn, including the registration-to-attach gap.
+        async with self._batch_lock:
+            key = (child_id, turn_id)
+            if progress is None:
+                self._child_progress.pop(key, None)
+            elif not self._closed:
+                self._child_progress[key] = progress
+            adapter = self._adapter
+            previous = adapter._translated_state
+            if self._closed or previous is None or not self._has_client_consumers():
+                return
+            children = list(previous.child_sessions)
+            for index, child in enumerate(children):
+                if child.id != child_id or not isinstance(
+                    child.status, RunningSessionStatus | BlockedSessionStatus
+                ):
+                    continue
+                if child.status.active_turn_id != turn_id or child.progress == progress:
+                    return
+                children[index] = child.model_copy(update={"progress": progress})
+                current = previous.model_copy(update={"child_sessions": children})
+                events, adapter._translated_state = adapter._child_summary_events(
+                    previous, current
+                )
+                self._fan_out(events)
+                return
 
     def _publish_announced(self, event: SessionBackendEvent) -> None:
         """Put a session event the Host announced, already numbered, behind

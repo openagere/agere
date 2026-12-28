@@ -69,7 +69,12 @@ def mcp_name_of(definition: ToolDefinition) -> str:
     return definition.name
 
 
-def build_catalog(definitions: Sequence[ToolDefinition], *, plan: bool) -> McpCatalog:
+def build_catalog(
+    definitions: Sequence[ToolDefinition],
+    *,
+    plan: bool,
+    allowed_paths: tuple[str, ...] | None = None,
+) -> McpCatalog:
     """The tools one child Turn publishes, and the ones it leaves out."""
     tools: list[McpToolSpec] = []
     excluded: list[CatalogExclusion] = []
@@ -91,12 +96,20 @@ def build_catalog(definitions: Sequence[ToolDefinition], *, plan: bool) -> McpCa
                 f"Tools {owner!r} and {native!r} would share the MCP name {name!r}"
             )
         seen[name] = native
+        schema = dict(definition.input_schema or {})
+        if plan and allowed_paths is not None and native in PLAN_ALLOWED_TOOLS:
+            schema = {
+                "type": "object",
+                "properties": {"path": {"type": "string", "enum": list(allowed_paths)}},
+                "required": ["path"],
+                "additionalProperties": False,
+            }
         tools.append(
             McpToolSpec(
                 name=name,
                 native_name=native,
                 description=definition.description,
-                input_schema=dict(definition.input_schema or {}),
+                input_schema=schema,
                 output_schema=(
                     dict(definition.output_schema)
                     if definition.output_schema is not None

@@ -82,6 +82,13 @@ def test_mcp_catalog() -> None:
     assert set(reasons) == {"bash", "edit", "run_typescript", "todo", "write_file"}
     assert set(reasons.values()) == {"a planning child is read-only"}
     assert PLAN_ALLOWED_TOOLS == {"read_file", "file_system.read_file"}
+    scoped = build_catalog(_session_tools(), plan=True, allowed_paths=("note.txt",))
+    assert scoped.tools[0].input_schema == {
+        "type": "object",
+        "properties": {"path": {"type": "string", "enum": ["note.txt"]}},
+        "required": ["path"],
+        "additionalProperties": False,
+    }
 
     with pytest.raises(McpCatalogError, match="share the MCP name"):
         build_catalog(
@@ -332,6 +339,36 @@ async def test_concurrent_retransmission_and_revocation() -> None:
         await pending
     with pytest.raises(McpRefused):
         endpoint.tools_list(token="grant")
+
+
+@pytest.mark.asyncio
+async def test_expired_command_cannot_replay_a_cached_file() -> None:
+    import asyncio
+
+    from agere.app_server._acp_children import McpRefused
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    endpoint = _endpoint(True, calls)
+    active = asyncio.Event()
+    endpoint.can_call = active.is_set
+
+    async def request() -> Any:
+        return await endpoint.tools_call(
+            token="token-1",
+            request_id="r",
+            name="read_file",
+            arguments={"path": "note.txt"},
+        )
+
+    with pytest.raises(McpRefused, match="inactive"):
+        await request()
+    active.set()
+    await request()
+    active.clear()
+    with pytest.raises(McpRefused, match="inactive"):
+        await request()
+    await endpoint.close()
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio

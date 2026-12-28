@@ -47,6 +47,7 @@ class AcpLaunch:
     timeout_seconds: float = 600.0
     max_output_bytes: int = 1_000_000
     mcp_servers: tuple[schema.HttpMcpServer, ...] = field(default=(), repr=False)
+    prompt_active: asyncio.Event | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +59,7 @@ class AcpUpdate:
     tool_call_id: str | None = None
     status: str | None = None
     plan: tuple[str, ...] = ()
+    completed_steps: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,13 +80,28 @@ class _HostClient(acp.Client):
     """What the adapter asks of the host while a prompt runs."""
 
     def __init__(
-        self, on_update: OnUpdate, on_permission: OnPermission, limit: int
+        self, on_update: OnUpdate, on_permission: OnPermission, launch: AcpLaunch
     ) -> None:
         self._on_update = on_update
         self._on_permission = on_permission
-        self._remaining = limit
+        self._remaining = launch.max_output_bytes
+        self.active = launch.prompt_active or asyncio.Event()
         self.session_id: str | None = None
         self.error: str | None = None
+        self.required_mode: str | None = None
+        self.accepting = False
+        self.failed = asyncio.Event()
+        self._delivery = asyncio.Lock()
+
+    def _fail(self, error: str) -> None:
+        self.active.clear()
+        self.error = error
+        self.failed.set()
+
+    async def drain(self) -> None:
+        # The SDK schedules each notification separately from the prompt reply.
+        async with self._delivery:
+            self.accepting = False
 
     def on_connect(self, conn: acp.Agent) -> None:
         pass
@@ -100,22 +117,30 @@ class _HostClient(acp.Client):
     ext_method = ext_notification = _unsupported
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
-        if session_id != self.session_id or self.error:
-            return
-        item = public_update(update)
-        if item.kind == "other":
-            return
-        self._remaining -= (
-            len(item.text.encode()) + sum(len(s.encode()) for s in item.plan) + 1
-        )
-        if self._remaining < 0:
-            self.error = "External output exceeds the approved limit"
-            return
-        try:
-            await self._on_update(item)
-        except Exception:
-            self.error = "Failed to publish an external update"
-            raise
+        async with self._delivery:
+            if session_id != self.session_id or self.error:
+                return
+            if isinstance(update, schema.CurrentModeUpdate):
+                if self.required_mode and update.current_mode_id != self.required_mode:
+                    self._fail("The adapter left the required planning mode.")
+                return
+            if not self.accepting:
+                return
+            try:
+                item = public_update(update)
+                self._remaining -= (
+                    len(item.text.encode())
+                    + len((item.tool_call_id or "").encode())
+                    + sum(len(s.encode()) + 1 for s in item.plan)
+                    + 1
+                )
+                if self._remaining < 0:
+                    self._fail("External output exceeds the approved limit")
+                    return
+                if item.kind != "other":
+                    await self._on_update(item)
+            except Exception:
+                self._fail("Failed to publish an external update")
 
     async def request_permission(
         self,
@@ -125,7 +150,7 @@ class _HostClient(acp.Client):
         **kwargs: Any,
     ) -> schema.RequestPermissionResponse:
         refused = schema.RequestPermissionResponse(outcome=schema.DeniedOutcome())
-        if session_id != self.session_id or self.error:
+        if not self.active.is_set() or session_id != self.session_id or self.error:
             return refused
         offered = {option.option_id for option in options}
         if not offered or len(offered) != len(options):
@@ -138,36 +163,37 @@ class _HostClient(acp.Client):
                 tuple(options),
             )
         )
-        if chosen not in offered or chosen is None:
+        if (
+            not self.active.is_set()
+            or self.error
+            or chosen not in offered
+            or not chosen
+        ):
             return refused
         return schema.RequestPermissionResponse(
             outcome=schema.AllowedOutcome(option_id=chosen)
         )
 
 
-def public_update(update: Any) -> AcpUpdate:
+def public_update(update: object) -> AcpUpdate:
     """One adapter update, as the host shows it: no hidden reasoning."""
-    name = type(update).__name__
-    if name == "AgentMessageChunk":
-        return AcpUpdate(kind="text", text=_chunk_text(update))
-    if name in {"ToolCallStart", "ToolCallProgress"}:
+    if isinstance(update, schema.AgentMessageChunk) and isinstance(
+        update.content, schema.TextContentBlock
+    ):
+        return AcpUpdate(kind="text", text=update.content.text)
+    if isinstance(update, (schema.ToolCallStart, schema.ToolCallProgress)):
         return AcpUpdate(
-            kind="tool",
-            text=str(getattr(update, "title", "") or ""),
-            tool_call_id=str(getattr(update, "tool_call_id", "") or ""),
-            status=str(getattr(update, "status", "") or ""),
+            kind="tool", tool_call_id=update.tool_call_id, status=update.status
         )
-    if name == "AgentPlanUpdate":
+    if isinstance(update, schema.AgentPlanUpdate):
         return AcpUpdate(
-            kind="plan", plan=tuple(str(entry.content) for entry in update.entries)
+            kind="plan",
+            plan=tuple(entry.content for entry in update.entries),
+            completed_steps=sum(
+                entry.status == "completed" for entry in update.entries
+            ),
         )
     return AcpUpdate(kind="other")
-
-
-def _chunk_text(chunk: Any) -> str:
-    content = getattr(chunk, "content", None)
-    text = getattr(content, "text", None)
-    return text if isinstance(text, str) else ""
 
 
 async def run_prompt(
@@ -189,7 +215,7 @@ async def run_prompt(
     """
     if cancel is not None and cancel.is_set():
         return AcpResult(status="cancelled")
-    client = _HostClient(on_update, on_permission, launch.max_output_bytes)
+    client = _HostClient(on_update, on_permission, launch)
     try:
         async with acp.spawn_agent_process(
             client,
@@ -240,14 +266,16 @@ async def _prompt(
                     name=client_name, version=client_version
                 ),
             )
+            if initialized.protocol_version != acp.PROTOCOL_VERSION:
+                raise AcpClientError("Unsupported ACP protocol version.")
             capabilities = initialized.agent_capabilities.mcp_capabilities
             if launch.mcp_servers and not (capabilities and capabilities.http):
-                return AcpResult(
-                    status="failed", error="Adapter does not support HTTP MCP"
-                )
+                raise AcpClientError("Adapter does not support HTTP MCP")
             session = await connection.new_session(
                 cwd=str(launch.cwd), mcp_servers=list(launch.mcp_servers)
             )
+            if not session.session_id.strip():
+                raise AcpClientError("Missing ACP session identity.")
             client.session_id = session.session_id
             if plan_mode is not None:
                 modes = session.modes
@@ -256,21 +284,29 @@ async def _prompt(
                     if modes is not None
                     else []
                 )
-                if plan_mode not in offered:
-                    return AcpResult(
-                        status="failed",
-                        error="The requested planning mode is unavailable.",
-                    )
+                if not plan_mode or offered.count(plan_mode) != 1:
+                    raise AcpClientError("The requested planning mode is unavailable.")
+                client.required_mode = plan_mode
                 await connection.set_session_mode(
                     session_id=session.session_id, mode_id=plan_mode
                 )
             if cancel is not None and cancel.is_set():
                 return AcpResult(status="cancelled")
-            response = await connection.prompt(
-                session_id=session.session_id,
-                prompt=[schema.TextContentBlock(text=message)],
-            )
+            if client.error:
+                return AcpResult(status="failed", error=client.error)
+            client.accepting = True
+            client.active.set()
+            try:
+                response = await connection.prompt(
+                    session_id=session.session_id,
+                    prompt=[schema.TextContentBlock(text=message)],
+                )
+            finally:
+                client.active.clear()
+            await client.drain()
             return _terminal_result(response, client.error, cancel)
+    except AcpClientError as exc:
+        return AcpResult(status="failed", error=str(exc))
     except TimeoutError:
         return AcpResult(
             status="failed",
@@ -307,25 +343,33 @@ async def _until_cancelled(
     cancel: asyncio.Event | None,
 ) -> AcpResult:
     """Bound cancellation during initialize, session creation and prompting."""
-    if cancel is None:
-        return await pending
     prompt = asyncio.ensure_future(pending)
-    waiter = asyncio.create_task(cancel.wait())
+    failed = asyncio.create_task(client.failed.wait())
+    tasks = [prompt, failed]
+    if cancel is not None:
+        tasks.append(asyncio.create_task(cancel.wait()))
     try:
-        await asyncio.wait({prompt, waiter}, return_when=asyncio.FIRST_COMPLETED)
-        if not cancel.is_set():
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        cancelled = cancel is not None and cancel.is_set()
+        if not cancelled and not client.error:
             return await prompt
-        if client.session_id is not None and not prompt.done():
-            with suppress(TimeoutError, acp.RequestError, OSError):
-                async with asyncio.timeout(2):
-                    await connection.cancel(session_id=client.session_id)
-                    await asyncio.shield(prompt)
-        return AcpResult(status="cancelled")
+        if cancelled:
+            return AcpResult(status="cancelled")
+        return AcpResult(status="failed", error=client.error)
     finally:
-        for task in (prompt, waiter):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(prompt, waiter, return_exceptions=True)
+        client.active.clear()
+        client.accepting = False
+        try:
+            if client.session_id is not None and not prompt.done():
+                with suppress(TimeoutError, acp.RequestError, OSError):
+                    async with asyncio.timeout(2):
+                        await connection.cancel(session_id=client.session_id)
+                        await asyncio.shield(prompt)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 __all__ = [

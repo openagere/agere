@@ -10,10 +10,13 @@ A review that still blocks after its rounds is reported, never looped.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 import json
-from typing import Any, Literal
+from typing import Literal
+
+from agere.app_server._acp_children._evidence import content_digest
+from agere.app_server._acp_children._share import BriefFingerprint
 
 REVIEW_ROUNDS = 2
 """How many fix-and-review rounds run before what still blocks is reported."""
@@ -125,35 +128,38 @@ def take_result(
     )
 
 
-@dataclass
-class ResultLedger:
-    """The results a Session has consumed, kept across restarts.
+@dataclass(frozen=True, slots=True)
+class PlanHandoff:
+    """The exact grant the native confirmation and the runtime receipt bind."""
 
-    A committed result the ledger has not consumed may still be taken once; one
-    it consumed never is again, so a restart cannot replay the same answer.
-    """
+    session_id: str
+    turn_id: str
+    child_id: str
+    child_turn: str
+    command_id: str
+    revision: str
+    fingerprint: BriefFingerprint
+    plan: str
 
-    consumed: set[str] = field(default_factory=set)
-
-    def take(self, result: ChildResult) -> ChildResult:
-        """Consume ``result`` once, or refuse a second time."""
-        if (
-            result.key in self.consumed
-            or f"{result.child_session_id}:{result.turn_id}" in self.consumed
-        ):
-            raise HandoffRefused(
-                f"Result {result.key} was already consumed; it is not replayed"
-            )
-        self.consumed.add(result.key)
-        return result
-
-    def to_json(self) -> str:
-        return json.dumps({"consumed": sorted(self.consumed)})
-
-    @classmethod
-    def from_json(cls, payload: str) -> ResultLedger:
-        data: dict[str, Any] = json.loads(payload)
-        return cls(consumed=set(data.get("consumed", [])))
+    @property
+    def call_id(self) -> str:
+        identity = json.dumps(
+            [
+                self.session_id,
+                self.turn_id,
+                self.child_id,
+                self.child_turn,
+                self.command_id,
+                self.revision,
+                self.fingerprint.workspace,
+                self.fingerprint.text_digest,
+                self.fingerprint.versions,
+                self.plan,
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return f"implement-{content_digest(identity.encode()).removeprefix('sha256:')}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,7 +193,7 @@ __all__ = [
     "HandoffDecision",
     "HandoffRefused",
     "ParentIntent",
-    "ResultLedger",
+    "PlanHandoff",
     "ReviewRound",
     "review_decision",
     "take_result",

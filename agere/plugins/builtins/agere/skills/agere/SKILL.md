@@ -1477,15 +1477,18 @@ purposes = ["plan", "review"]
   host excludes execution-bound agents from the model's delegation list.
 - Configure AGERE_ACP_AGY_RUNNER before starting the server. It names the
   absolute path to an isolated launcher outside the workspace. The host
-  passes the fixed acp argument and uses a temporary working directory.
+  passes the fixed `acp --sandbox --disable-telemetry` arguments and uses a temporary working directory.
   The launcher is responsible for process isolation.
-- Both /agy and /agy plan currently return a read-only plan. The host checks
+- Both /agy and /agy plan start with a read-only plan. The host checks
   up to four project files, displays the brief and asks once before sharing.
   The grant includes full reads of the listed file versions. A changed file
   requires fresh investigation. The adapter needs plan mode and HTTP MCP.
-- The user can cancel the ACP child. Starting implementation or reviewing
-  changes needs a separate request. There is no automatic restart of a
-  planning process. Disable the plugin and reload to remove its entry.
+- The user can cancel the ACP child. `/agy plan` ends after showing the plan.
+  For `/agy`, the host asks **Implement once** separately for plans up to 16 KiB.
+  After confirmation it rechecks the inputs and returns the same turn to the
+  native model under existing tool permissions. A decline leaves the plan
+  for inspection. Interrupted delegations do not restart automatically.
+  Disable the plugin and reload to remove its entry.
 
 ### Foreign Plugin Formats
 

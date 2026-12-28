@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import Enum, auto
 import json
 
 from pydantic import JsonValue
@@ -27,6 +28,7 @@ from agere_local_harness.protocol import (
     RustCompletionResultToolCallPart,
     RustCompletionSucceededEvent,
     RustContentBlock,
+    RustInterruptEvent,
     RustLLMCallAction,
     RustTextContentBlock,
     RustTokenUsage,
@@ -68,6 +70,17 @@ class _Step:
     tool_call: ExternalToolCall | None
 
 
+EXTERNAL_TURN_PREFIX = "turn-external-"
+
+
+class _Phase(Enum):
+    DRIVING = auto()
+    ENDING = auto()
+    SAVING_HANDOFF = auto()
+    NATIVE = auto()
+    CLOSED = auto()
+
+
 class ExternalTurnDriver:
     """Answers a Session's model steps from the host, one Turn at a time.
 
@@ -79,16 +92,17 @@ class ExternalTurnDriver:
 
     def __init__(self, turn_id: str) -> None:
         self.turn_id = turn_id
-        self._closed = False
-        self._ending = False
+        self._phase = _Phase.DRIVING
         self._steps: asyncio.Queue[str | _Step | None] = asyncio.Queue(maxsize=4096)
         self._waiting: dict[str, asyncio.Future[ExternalToolResult]] = {}
         self._submitted: set[str] = set()
+        self._last_result: str | None = None
+        self._pending_output = False
 
     def finish(self) -> None:
-        if self._closed:
+        if self._phase is _Phase.CLOSED:
             return
-        self._closed = True
+        self._phase = _Phase.CLOSED
         while not self._steps.empty():
             self._steps.get_nowait()
         self._steps.put_nowait(None)
@@ -100,7 +114,7 @@ class ExternalTurnDriver:
         self._waiting.clear()
 
     def _enqueue(self, value: str | _Step) -> None:
-        if self._closed or self._ending:
+        if self._phase is not _Phase.DRIVING:
             raise ExternalTurnError("Turn no longer accepts input")
         if self._steps.full():
             raise ExternalTurnError("External turn input limit reached")
@@ -109,11 +123,14 @@ class ExternalTurnDriver:
     def output(self, text: str) -> None:
         if text:
             self._enqueue(text)
+            self._pending_output = True
 
     def submit_tool(self, call: ExternalToolCall) -> asyncio.Future[ExternalToolResult]:
         if call.call_id in self._submitted:
             raise ExternalTurnError("Tool call already submitted")
         self._enqueue(_Step(text="", tool_call=call))
+        self._pending_output = False
+        self._last_result = None
         self._submitted.add(call.call_id)
         waiting: asyncio.Future[ExternalToolResult] = (
             asyncio.get_running_loop().create_future()
@@ -123,18 +140,46 @@ class ExternalTurnDriver:
 
     def end(self, text: str) -> None:
         self._enqueue(_Step(text=text, tool_call=None))
-        self._ending = True
+        self._phase = _Phase.ENDING
+
+    def reserve_handoff(self) -> str:
+        """Freeze input at a completed tool boundary before saving the receipt."""
+        if (
+            self._phase is not _Phase.DRIVING
+            or self._waiting
+            or self._pending_output
+            or not self._last_result
+        ):
+            raise ExternalTurnError("Handoff requires a settled successful tool call")
+        self._phase = _Phase.SAVING_HANDOFF
+        return self._last_result
+
+    def resume_model(self) -> None:
+        if self._phase is not _Phase.SAVING_HANDOFF:
+            raise ExternalTurnError("External turn no longer accepts a handoff")
+        self._phase = _Phase.NATIVE
+        self._steps.put_nowait(None)
 
     async def complete(
         self, action: RustLLMCallAction, delta_sink: CompletionDeltaSink | None
-    ) -> RustCompletionSucceededEvent:
+    ) -> RustCompletionSucceededEvent | RustInterruptEvent | None:
         if action.turn_id != self.turn_id:
             raise ExternalTurnError("Model step belongs to a different turn")
+        if self._phase is _Phase.CLOSED:
+            return RustInterruptEvent(
+                expected_turn_id=self.turn_id, reason="External driver disconnected"
+            )
+        if self._phase is _Phase.NATIVE:
+            return None
         chunks: list[str] = []
         while True:
             step = await self._steps.get()
             if step is None:
-                raise ExternalTurnError("External turn was closed")
+                if self._phase is _Phase.NATIVE:
+                    return None
+                return RustInterruptEvent(
+                    expected_turn_id=self.turn_id, reason="External driver disconnected"
+                )
             if isinstance(step, _Step):
                 break
             chunks.append(step)
@@ -190,6 +235,7 @@ class ExternalTurnDriver:
             return
         waiting = self._waiting.pop(result.call_id, None)
         if waiting is not None and not waiting.done():
+            self._last_result = result.call_id if not result.is_error else None
             waiting.set_result(result)
 
 
@@ -208,6 +254,7 @@ def _tool_content(blocks: Sequence[RustContentBlock], structured: JsonValue) -> 
 
 
 __all__ = [
+    "EXTERNAL_TURN_PREFIX",
     "EXTERNAL_USAGE",
     "ExternalToolCall",
     "ExternalToolResult",
