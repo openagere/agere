@@ -35,7 +35,7 @@ def _updates(session_id: str, updates: list[dict[str, Any]]) -> None:
         _notify("session/update", {"sessionId": session_id, "update": update})
 
 
-def _read(server: dict[str, Any], path: str) -> str:
+def _read(server: dict[str, Any], path: str, query: str | None = None) -> str:
     import httpx
 
     assert server["url"].startswith("http://127.0.0.1:")
@@ -50,7 +50,9 @@ def _read(server: dict[str, Any], path: str) -> str:
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {"name": "read_file", "arguments": {"path": path}},
+            "params": {"name": "read_file", "arguments": {"path": path}}
+            if query is None
+            else {"name": "search_file", "arguments": {"path": path, "query": query}},
         },
     )
     return str(response.json()["result"]["content"][0]["text"])
@@ -122,7 +124,7 @@ def main() -> int:
                             "sessionUpdate": "agent_message_chunk",
                             "content": {
                                 "type": "text",
-                                "text": _read(servers[0], path),
+                                "text": _read(servers[0], path, scenario.get("query")),
                             },
                         }
                     ],

@@ -215,6 +215,7 @@ from agere.app_server._plugin_commands import (
     PluginCommand,
     TypedCommand,
     check_command_binding,
+    command_views,
     legacy_command_hint,
     plugin_commands,
     typed_command,
@@ -770,6 +771,7 @@ from agere.app_server.protocol import (
     CallbackResultResponse,
     ChildSessionUpdatedParams,
     CommandRef,
+    CommandView,
     ConfigEffectiveReadParams,
     ConfigFieldsReadParams,
     ConfigFieldsReadResponse,
@@ -1133,6 +1135,8 @@ from agere_local_harness.session_protocol import (
 if TYPE_CHECKING:
     # The Session API path imports these where it uses them, so a Session on
     # the direct path does not pay for them at startup.
+    from agere.app_server._acp_children._review import ReviewRequest
+    from agere.app_server._acp_children._workflow import PlanningTurn
     from agere.app_server._process_services import StartupTiming
     from agere.app_server._sandbox_skills import SandboxSessionSkills
     from agere.app_server._session_api_commands import SessionApiCommands
@@ -10584,6 +10588,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         self._plugins = context.plugins
         self._plugin_provider = context.plugin_provider
         self._rewrite_plugins = rewrite_plugins
+        self._runtime = self._runtime.model_copy(
+            update={"plugin_commands": self._command_menu()}
+        )
         self._mcp_apps = SessionMcpApps(record=self._record_mcp_app)
         self._mcp_app_sources = McpAppSources(
             # As the Runtime runs it: a stdio server's fingerprint reads the
@@ -10851,7 +10858,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 http_transport_pool=getattr(self._context, "http_transport_pool", None),
             )
         )
-        self._side_question_answerer = SideQuestionAnswerer(self._side_question_context)
+        self._side_question_answerer = SideQuestionAnswerer(self._utility_call_context)
         self._image_describer = SessionImageDescriber(
             lambda: self._context.config_orchestrator.config,
             notice=lambda message: self._publish_notice(message),
@@ -12501,7 +12508,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             read_scratchpad, scratchpad_dir(self._storage_root, params.session_id)
         )
 
-    def _side_question_context(self) -> UtilityCallContext:
+    def _utility_call_context(self) -> UtilityCallContext:
         return UtilityCallContext(
             config=self._context.config_orchestrator.config,
             session_id=self.session_id,
@@ -14148,6 +14155,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         return derivation.runtime.model_copy(
             update={
                 "mcp": self._runtime.mcp,
+                "plugin_commands": self._command_menu(),
                 "stats": _repriced_stats(self._runtime.stats, derivation.runtime.stats),
             }
         )
@@ -16302,6 +16310,11 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 ]:
                     del self._questions_on_start[key]
 
+    def _command_menu(self) -> list[CommandView]:
+        if self._api_path is None or self.runtime_host.runtime_type != "local":
+            return []
+        return command_views(self.session_plugin_commands())
+
     def session_plugin_commands(self) -> tuple[PluginCommand, ...]:
         """The commands this Session's enabled plugin agents declare."""
         resolution = self._plugins.materialized.resolution
@@ -16790,8 +16803,46 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 plan.cancel()
             await asyncio.gather(*pending_plans, return_exceptions=True)
 
+    async def _supervise_plan(self, plan: PlanningTurn, turn_id: str) -> None:
+        review = await plan.run(turn_id)
+        if review is None or self._closed:
+            return
+        try:
+            await self._await_turn_settled()
+            if self._closed:
+                return
+            if self._working() or not plan.current():
+                self._publish_notice(
+                    "Review skipped because the session changed or has pending work."
+                )
+                return
+            # The deferred input is exactly the user's selected option. Neither
+            # the adapter's output nor the model can enqueue a review.
+            params = TurnStartParams(
+                session_id=self.session_id,
+                idempotency_key=f"acp-review-{turn_id}",
+                message=[TextContentBlock(text=review.selection)],
+            )
+            result = await self._start_turn(
+                params, prepared=True, plugin_command=plan.typed, review=review
+            )
+            if result.after_response:
+                result.after_response()
+            if result.runtime_updated:
+                self._runtime_unannounced = True
+                await self._announce_unannounced_runtime()
+        except Exception as exc:
+            logger.warning("ACP review unavailable (%s)", type(exc).__name__)
+            if not self._closed:
+                self._publish_notice(
+                    "Review could not start. The implementation result is unchanged."
+                )
+
     async def _start_plan(
-        self, params: TurnStartParams, plugin_command: TypedCommand
+        self,
+        params: TurnStartParams,
+        plugin_command: TypedCommand,
+        review: ReviewRequest | None = None,
     ) -> CommandResult[StartedTurn]:
         from agere.app_server._acp_children._workflow import PlanningTurn, runner_for
         from agere.app_server._session_api_commands import SessionApiCommands
@@ -16811,6 +16862,31 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             runner = await asyncio.to_thread(runner_for, plugin_command, workspace)
         except (OSError, ValueError) as exc:
             raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
+        if review:
+            # Revalidate inside turn-start admission, after all yielding preparation.
+            state = await harness_call(
+                self._session.read(
+                    HarnessSessionReadParams(
+                        session_id=self.session_id, history_limit=0
+                    )
+                )
+            )
+            latest = state.snapshot.state.latest_turn
+            if (
+                latest is None
+                or latest.id != review.source_turn
+                or public_turn(latest).status is not PublicTurnStatus.COMPLETED
+                or self._closed
+                or self._working()
+            ):
+                raise TurnStartRefused
+            if (
+                review.workspace != self._cwd_path()
+                or review.runner != runner
+                or "review" not in plugin_command.command.purposes
+                or plugin_command.command not in self.session_plugin_commands()
+            ):
+                raise TurnStartRefused
         plan = PlanningTurn(
             plugin_command,
             workspace,
@@ -16823,9 +16899,11 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 and plugin_command.command in self.session_plugin_commands()
             ),
             publish_progress=self._api_path.publish_child_progress,
+            context=self._utility_call_context(),
+            review=review,
         )
         result = await harness_call(self._commands.start_turn(params, external=True))
-        task = asyncio.create_task(plan.run(result.response.id))
+        task = asyncio.create_task(self._supervise_plan(plan, result.response.id))
         self._planning_tasks.add(task)
         task.add_done_callback(self._planning_tasks.discard)
         return result
@@ -16838,6 +16916,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         source: TurnStartSource = "client",
         content_meta: JsonObject | None = None,
         plugin_command: TypedCommand | None = None,
+        review: ReviewRequest | None = None,
     ) -> SessionBackendResult[TurnStartResponse]:
         """``content_meta`` lands on the turn's first content block: which
         session handed it over, for one whose display content is its own.
@@ -16913,7 +16992,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             self._admitted_turn_start(source, injected=params.injected) as ahead,
         ):
             if plugin_command is not None:
-                result = await self._start_plan(params, plugin_command)
+                result = await self._start_plan(params, plugin_command, review)
             elif source == "queue":
                 if self._closed:
                     raise TurnStartRefused

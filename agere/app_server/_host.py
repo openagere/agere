@@ -39,7 +39,7 @@ from agere.app_server._local_skills_controller import (
 from agere.app_server._log_level import log_level_response
 from agere.app_server._model import ProtocolModel, validate_wire
 from agere.app_server._open_sessions import OpenSessions
-from agere.app_server._plugin_commands import PluginCommand
+from agere.app_server._plugin_commands import PluginCommand, command_views
 from agere.app_server._project_links import PROJECT_LINK_METHODS, ProjectLinksController
 from agere.app_server._projection import (
     project_config_view,
@@ -910,20 +910,7 @@ class HostRequestHandler:
             raise RequestFailure(
                 ProtocolErrorCode.NOT_FOUND, f"Session not found: {params.session_id}"
             )
-        commands.extend(
-            CommandView(
-                name=command.command,
-                description=command.description,
-                input_hint=(
-                    f"{command.plan_subword} <task> | <task>"
-                    if command.plan_subword is not None
-                    else "<task>"
-                ),
-                command_id=command.command_id,
-                revision=command.revision,
-            )
-            for command in plugin_commands
-        )
+        commands.extend(command_views(plugin_commands))
         return CommandsListResponse(commands=commands)
 
     async def _plugin_hooks(

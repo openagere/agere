@@ -1417,7 +1417,31 @@ class PublicChildModel(ProtocolModel):
     thinking: ThinkingLevel
 
 
+type ChildToolKind = Literal[
+    "read",
+    "edit",
+    "delete",
+    "move",
+    "search",
+    "execute",
+    "think",
+    "fetch",
+    "switch_mode",
+    "other",
+]
+type ChildToolStatus = Literal["pending", "in_progress", "completed", "failed"]
+
+
+class ChildToolActivity(ProtocolModel):
+    number: int = Field(ge=1)
+    kind: ChildToolKind
+    status: ChildToolStatus
+
+
 class ChildProgress(ProtocolModel):
+    tools: list[ChildToolActivity] = Field(
+        default_factory=list, max_length=3, exclude_if=lambda tools: not tools
+    )
     completed_steps: int = Field(ge=0)
     total_steps: int = Field(ge=0)
     running_tools: int = Field(ge=0)

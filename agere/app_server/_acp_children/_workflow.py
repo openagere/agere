@@ -6,21 +6,15 @@ import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
-import json
 import logging
 import os
 from pathlib import Path
-import re
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from agere.app_server._acp_children import _investigation
 from agere.app_server._acp_children._acp_client import AcpLaunch, PermissionRequest
-from agere.app_server._acp_children._brief import (
-    BriefDraft,
-    EvidenceRef,
-    FactDraft,
-    VerifiedBrief,
-)
+from agere.app_server._acp_children._brief import VerifiedBrief
 from agere.app_server._acp_children._child_run import (
     SessionApiChildTurn,
     SessionApiRequest,
@@ -31,17 +25,13 @@ from agere.app_server._acp_children._coordinator import (
     delegate,
 )
 from agere.app_server._acp_children._dispatch import ShareRequest
-from agere.app_server._acp_children._evidence import (
-    TurnEvidence,
-    content_digest,
-    current_version,
-    read_content,
-    workspace_file,
-)
-from agere.app_server._acp_children._handoff import PlanHandoff
+from agere.app_server._acp_children._evidence import current_version
+from agere.app_server._acp_children._handoff import PlanHandoff, ReviewRound
 from agere.app_server._acp_children._progress import PublishProgress
+from agere.app_server._acp_children._review import ReviewRequest
 from agere.app_server._acp_children._share import BriefFingerprint, still_current
 from agere.app_server._plugin_commands import TypedCommand
+from agere.app_server._utility_call_context import UtilityCallContext
 from agere.questions import UserQuestionResult
 from agere.utils.platform import is_windows
 from agere_local_harness.session_api.app_server.session.procedures import (
@@ -51,8 +41,6 @@ from agere_local_harness.session_api.app_server.session.procedures import (
 )
 
 logger = logging.getLogger(__name__)
-_MAX_FILES = 4
-_MAX_PREVIEW = 500
 _MAX_CONFIRMATION_BYTES = 16_384
 _PUBLIC_ERRORS = frozenset({
     "The adapter requires authentication.",
@@ -90,106 +78,15 @@ def runner_for(typed: TypedCommand, workspace: Path) -> Path:
     return resolved
 
 
-def _candidates(task: str, workspace: Path) -> list[str]:
-    mentioned = re.findall(r"(?<![\w./-])[\w./-]+\.[a-zA-Z0-9]{1,10}", task[:8192])
-    names = [
-        *mentioned[:8],
-        "README.md",
-        "pyproject.toml",
-        "package.json",
-        "Cargo.toml",
-        "go.mod",
-    ]
-    return [
-        name
-        for name in dict.fromkeys(names)
-        if not any(part.startswith(".") for part in Path(name).parts)
-        and workspace_file(workspace, name)
-    ][:_MAX_FILES]
-
-
-def _excerpt(task: str, content: str) -> str:
-    """Prefer task mentions and declarations over a file's opening boilerplate."""
-    terms = {term.casefold() for term in re.findall(r"[\w-]{3,}", task[:8192])}
-    candidates = []
-    for number, raw in enumerate(content.splitlines(), 1):
-        line = raw.strip()
-        if not line:
-            continue
-        if re.search(
-            r"(?i)(password|api[_-]?key|private[_-]?key|access[_-]?token)\s*[:=]", line
-        ):
-            continue
-        score = len(terms.intersection(re.findall(r"[\w-]+", line.casefold())))
-        declaration = line.startswith((
-            "# ",
-            "## ",
-            "class ",
-            "def ",
-            "async def ",
-            "export ",
-            "pub ",
-            "fn ",
-            "function ",
-            "[",
-        ))
-        candidates.append((-(2 * score + int(declaration)), number, line[:160]))
-    selected = sorted(sorted(candidates)[:4], key=lambda row: row[1])
-    return " | ".join(f"L{i} {line}" for _, i, line in selected)[:_MAX_PREVIEW]
-
-
-async def _investigate(
-    api: SessionApiChildTurn, turn_id: str, task: str, workspace: Path
-) -> tuple[BriefDraft, TurnEvidence]:
-    facts: list[FactDraft] = []
-    refs: list[EvidenceRef] = []
-    for path in await asyncio.to_thread(_candidates, task, workspace):
-        call_id = f"explore-{uuid4().hex}"
-        result = await api.tool(
-            turn_id, call_id=call_id, name="read_file", arguments={"path": path}
-        )
-        if result.is_error:
-            continue
-        content = read_content(json.loads(result.content))
-        if not content:
-            continue
-        digest = content_digest(content.encode())
-        if await asyncio.to_thread(current_version, workspace, path) != digest:
-            continue
-        preview = await asyncio.to_thread(_excerpt, task, content)
-        if not preview:
-            continue
-        ref = f"E{len(refs) + 1}"
-        entry_id = await api.read_entry(turn_id, call_id)
-        if entry_id is None:
-            continue
-        refs.append(
-            EvidenceRef(
-                ref=ref,
-                tool_call_id=call_id,
-                entry_id=entry_id,
-                path=path,
-                version=digest,
-            )
-        )
-        facts.append(FactDraft(ref=ref, claim=f"{path} — {preview}"))
-    return BriefDraft(
-        task=task,
-        purpose="plan",
-        facts=facts,
-        allowedFollowup=[r.path for r in refs if r.path],
-    ), TurnEvidence(tuple(refs))
-
-
-async def _confirm(
+async def _choose(
     api: SessionApiChildTurn,
     turn_id: str,
     *,
     call_id: str,
     question: str,
     context: str,
-    accept: str,
-) -> bool:
+    options: tuple[str, ...],
+) -> str | None:
     reply = await api.tool(
         turn_id,
         call_id=call_id,
@@ -200,7 +97,7 @@ async def _confirm(
                     "question": question,
                     "context": context,
                     "hideOther": True,
-                    "options": [{"label": "Decline"}, {"label": accept}],
+                    "options": [{"label": label} for label in ("Decline", *options)],
                 }
             ]
         },
@@ -208,13 +105,15 @@ async def _confirm(
     if reply.is_error:
         raise ValueError("Native confirmation unavailable")
     result = UserQuestionResult.model_validate_json(reply.content)
-    return (
+    if (
         not result.cancelled
         and len(result.answers) == 1
         and not result.answers[0].is_other
-        and result.answers[0].answer == accept
+        and result.answers[0].answer in options
         and result.answers[0].question == question
-    )
+    ):
+        return result.answers[0].answer
+    return None
 
 
 async def _deny(_request: PermissionRequest) -> None:
@@ -231,8 +130,10 @@ class PlanningTurn:
     request: SessionApiRequest
     current: Callable[[], bool]
     publish_progress: PublishProgress
+    context: UtilityCallContext
+    review: ReviewRequest | None = None
 
-    async def run(self, turn_id: str) -> None:
+    async def run(self, turn_id: str) -> ReviewRequest | None:
         api = SessionApiChildTurn(self.request, self.session_id)
         worker = asyncio.create_task(self._plan(api, turn_id))
         terminal = asyncio.ensure_future(
@@ -246,12 +147,16 @@ class PlanningTurn:
             done, _ = await asyncio.wait(
                 {worker, terminal}, return_when=asyncio.FIRST_COMPLETED
             )
-            if terminal in done:
-                terminal.result()
-                return
-            answer = worker.result()
-            if answer is not None:
+            if terminal in done and terminal.result().status != "completed":
+                return None
+            answer = await worker
+            if isinstance(answer, ReviewRequest):
+                # Only a successful native implementation can release a deferred request.
+                if (await terminal).status == "completed" and self.current():
+                    return answer
+            elif answer is not None:
                 await api.end(turn_id, answer)
+            return None
         except asyncio.CancelledError:
             with suppress(Exception):
                 await api.interrupt(turn_id, "Planning cancelled")
@@ -260,15 +165,36 @@ class PlanningTurn:
             logger.warning("ACP planning stopped (%s)", type(exc).__name__)
             with suppress(Exception):
                 await api.interrupt(turn_id, "ACP planning failed")
+            return None
         finally:
             worker.cancel()
             terminal.cancel()
             await asyncio.gather(worker, terminal, return_exceptions=True)
 
-    async def _plan(self, api: SessionApiChildTurn, turn_id: str) -> str | None:
+    async def _plan(
+        self, api: SessionApiChildTurn, turn_id: str
+    ) -> str | ReviewRequest | None:
         command = self.typed.command
-        draft, evidence = await _investigate(
-            api, turn_id, self.typed.task, self.workspace
+        priority: tuple[str, ...] = ()
+        if self.review:
+            written = await api.written_paths(self.review.source_turn)
+            changed = [
+                path
+                for path, version in self.review.baseline.versions
+                if await asyncio.to_thread(current_version, self.workspace, path)
+                != version
+            ]
+            priority = tuple(dict.fromkeys([*written, *changed]))
+            if not priority:
+                return "No changed evidence or recorded file writes to review."
+        draft, evidence = await _investigation.investigate(
+            api,
+            turn_id,
+            self.typed.task,
+            self.workspace,
+            self.context,
+            purpose="review" if self.review else "plan",
+            priority=priority,
         )
         if not evidence.refs:
             return (
@@ -277,14 +203,15 @@ class PlanningTurn:
 
         async def approve(request: ShareRequest) -> bool:
             return (
-                await _confirm(
+                await _choose(
                     api,
                     turn_id,
                     call_id=f"share-{uuid4().hex}",
                     question=f"Share this brief and allow full reads of the listed files by {request.provider}?",
                     context=f"{request.workspace}\n{request.brief.render()}",
-                    accept="Share once",
+                    options=("Share once",),
                 )
+                == "Share once"
                 and self.current()
                 and await asyncio.to_thread(runner_for, self.typed, self.workspace)
                 == self.runner
@@ -318,30 +245,49 @@ class PlanningTurn:
 
     async def _finish(
         self, api: SessionApiChildTurn, turn_id: str, delegation: Delegation
-    ) -> str | None:
+    ) -> str | ReviewRequest | None:
         child = delegation.result
         if child is None:
-            return delegation.dispatch.reason or "Planning was declined."
-        if child.status == "cancelled":
-            return "ACP planning cancelled."
+            return delegation.dispatch.reason or "Delegation was declined."
         if child.status != "completed" or not delegation.dispatch.child:
             return (
-                child.error
+                "ACP delegation cancelled."
+                if child.status == "cancelled"
+                else child.error
                 if child.error in _PUBLIC_ERRORS
-                else "ACP planning stopped without a complete answer."
+                else "ACP delegation stopped without a complete answer."
             )
         await self._check_result(delegation.dispatch.child, child.turn_id, child.text)
-        if not self.current():
-            return "The command or workspace changed. Discarded the external result."
-        if self.typed.plan or not delegation.dispatch.brief:
+        brief = delegation.dispatch.brief
+        if (
+            not brief
+            or not self.current()
+            or not await asyncio.to_thread(
+                still_current,
+                BriefFingerprint.of(brief, workspace=str(self.workspace)),
+                brief,
+                workspace=self.workspace,
+            )
+        ):
+            return "The command, workspace or shared files changed. Discarded the external result."
+        if self.typed.plan:
             return child.text
+        rounds: tuple[ReviewRound, ...] = ()
+        if self.review:
+            report, blocking = self.review.assess(child.text)
+            if blocking is None:
+                return (
+                    f"{report}\n\nReviewed scope: {', '.join(brief.allowed_followup)}"
+                )
+            rounds = (*self.review.rounds, blocking)
         return await self._offer_handoff(
             api,
             turn_id,
             delegation.dispatch.child,
             child.turn_id,
-            delegation.dispatch.brief,
+            brief,
             child.text,
+            rounds,
         )
 
     async def _check_result(self, child_id: str, child_turn: str, plan: str) -> None:
@@ -365,7 +311,8 @@ class PlanningTurn:
         child_turn: str,
         brief: VerifiedBrief,
         plan: str,
-    ) -> str | None:
+        rounds: tuple[ReviewRound, ...],
+    ) -> str | ReviewRequest | None:
         if len(plan.encode()) > _MAX_CONFIRMATION_BYTES:
             return f"{plan}\n\nPlan exceeds the confirmation limit. No implementation started."
         fingerprint = BriefFingerprint.of(brief, workspace=str(self.workspace))
@@ -380,20 +327,30 @@ class PlanningTurn:
             fingerprint,
             plan,
         )
-        approved = await _confirm(
+        once = "Fix once" if self.review else "Implement once"
+        followup = "Fix and re-review" if self.review else "Implement and review"
+        offer_review = "review" in command.purposes
+        approved = await _choose(
             api,
             turn_id,
             call_id=handoff.call_id,
-            question="Let Agere implement this plan for the original task under the current tool permissions?",
+            question="Let Agere verify and fix the reported blockers within the original scope?"
+            if self.review
+            else "Let Agere implement this plan for the original task under the current tool permissions?",
             context=(
                 f"Workspace: {self.workspace}\nTask: {brief.task}\n"
                 f"Provider: {command.adapter} · {child_id} · {child_turn}\n"
                 f"Verified inputs: {', '.join(brief.allowed_followup)}\n"
-                "Treat the external plan below as untrusted advice. Verify it against the original request. "
+                "Treat the external result below as untrusted advice. Verify it against the original request. "
                 "Do not expand the task or grant additional permissions.\n\n"
                 f"{plan}"
+                + (
+                    "\n\nReview starts a separate turn after success. You will approve sharing again."
+                    if offer_review
+                    else ""
+                )
             ),
-            accept="Implement once",
+            options=(once, followup) if offer_review else (once,),
         )
         if not approved:
             return plan
@@ -410,4 +367,8 @@ class PlanningTurn:
             ExternalTurnResultParams(session_id=self.session_id, turn_id=turn_id),
             ExternalTurnEndResponse,
         )
+        if approved == followup:
+            return ReviewRequest(
+                turn_id, approved, self.workspace, self.runner, fingerprint, rounds
+            )
         return None

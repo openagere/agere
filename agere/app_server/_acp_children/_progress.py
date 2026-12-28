@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from agere.app_server._acp_children._acp_client import AcpUpdate
-from agere.app_server.models import ChildProgress
+from agere.app_server.models import ChildProgress, ChildToolActivity
 
 type PublishProgress = Callable[[str, str, ChildProgress | None], Awaitable[None]]
 _MAX_TOOLS = 256
@@ -17,7 +17,7 @@ class TurnProgress:
     child_id: str
     turn_id: str
     publish: PublishProgress
-    _tools: dict[str, str] = field(default_factory=dict, init=False)
+    _tools: dict[str, ChildToolActivity] = field(default_factory=dict, init=False)
     _steps: int = 0
     _completed: int = 0
     _last: ChildProgress | None = None
@@ -30,18 +30,27 @@ class TurnProgress:
             key = item.tool_call_id
             if key not in self._tools and len(self._tools) >= _MAX_TOOLS:
                 raise ValueError("Adapter tool activity limit reached")
-            if self._tools.get(key) in {"failed", "completed"}:
+            previous = self._tools.get(key)
+            if previous and previous.status in {"failed", "completed"}:
                 return
-            self._tools[key] = item.status or self._tools.get(key, "pending")
+            # Keep stable numbers but show the three most recently active calls.
+            self._tools.pop(key, None)
+            self._tools[key] = ChildToolActivity(
+                number=previous.number if previous else len(self._tools) + 1,
+                kind=item.tool_kind or (previous.kind if previous else "other"),
+                status=item.status or (previous.status if previous else "pending"),
+            )
         else:
             return
         progress = ChildProgress(
+            tools=list(self._tools.values())[-3:],
             completed_steps=self._completed,
             total_steps=self._steps,
             running_tools=sum(
-                status in {"pending", "in_progress"} for status in self._tools.values()
+                tool.status in {"pending", "in_progress"}
+                for tool in self._tools.values()
             ),
-            failed_tools=sum(status == "failed" for status in self._tools.values()),
+            failed_tools=sum(tool.status == "failed" for tool in self._tools.values()),
         )
         if progress != self._last:
             await self.publish(self.child_id, self.turn_id, progress)

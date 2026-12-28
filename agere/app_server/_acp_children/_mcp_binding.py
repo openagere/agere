@@ -19,7 +19,12 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from agere.app_server._acp_children._child_run import ChildToolResult
-from agere.app_server._acp_children._mcp_catalog import McpCatalog
+from agere.app_server._acp_children._mcp_catalog import (
+    MAX_MATCHES,
+    MAX_QUERY,
+    McpCatalog,
+    McpToolSpec,
+)
 
 MAX_CALLS = 256
 MAX_RESULT_BYTES = 256 * 1024
@@ -87,7 +92,7 @@ class McpEndpoint:
                 raise McpRefused("Tool budget exhausted")
             # The reservation precedes the first await. A disconnected waiter
             # cannot cancel shared work or cause a second invocation.
-            task = asyncio.create_task(self._invoke(spec.native_name, arguments))
+            task = asyncio.create_task(self._invoke(spec, dict(arguments)))
             self._requests[request_id] = (digest, task)
         try:
             result = await asyncio.shield(task)
@@ -97,9 +102,34 @@ class McpEndpoint:
         self._require_call(token)
         return dict(result)
 
-    async def _invoke(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    async def _invoke(
+        self, spec: McpToolSpec, arguments: dict[str, Any]
+    ) -> dict[str, Any]:
         self._require_call(self.binding.token)
-        result = await self.call(name, arguments)
+        query = None
+        if spec.literal_search:
+            query = arguments.pop("query", None)
+            if (
+                not isinstance(query, str)
+                or not 1 <= len(query) <= MAX_QUERY
+                or set(arguments) != {"path"}
+                or query.splitlines() != [query]
+            ):
+                raise McpRefused("Expected one literal query and an approved path")
+        result = await self.call(spec.native_name, arguments)
+        if query is not None:
+            text = result.get("content")
+            if result.get("isError") or not isinstance(text, str):
+                raise McpRefused("Read failed")
+            matches: list[str] = []
+            for number, line in enumerate(text.splitlines(), 1):
+                offset = line.find(query)
+                if offset >= 0:
+                    start = max(0, offset - 96)
+                    matches.append(f"L{number}: {line[start : start + 320]}")
+                    if len(matches) == MAX_MATCHES:
+                        break
+            result = {"content": "\n".join(matches) or "No matches", "isError": False}
         if len(json.dumps(result, ensure_ascii=False).encode()) > MAX_RESULT_BYTES:
             raise McpRefused("Tool output exceeds the transfer limit")
         return result

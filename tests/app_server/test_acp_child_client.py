@@ -417,6 +417,27 @@ async def test_cancelling_the_parent_task_notifies_the_adapter(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+async def test_prompt_timeout_sends_one_session_cancel(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    log = tmp_path / "timeout.log"
+    launch = _launch(tmp_path, {"waitForCancel": True}, log=log)
+
+    async def observe(_item: AcpUpdate) -> None:
+        raise AssertionError("Unexpected public output")
+
+    result = await run_prompt(
+        replace(launch, timeout_seconds=3),
+        message="wait",
+        plan_mode="plan",
+        on_update=observe,
+        on_permission=_deny,
+    )
+    assert result.status == "failed" and "did not answer" in (result.error or "")
+    assert _methods(log).count("session/cancel") == 1
+
+
+@pytest.mark.asyncio
 async def test_cancel_silent_initialization(tmp_path: Path) -> None:
     log = tmp_path / "init.log"
     cancel = asyncio.Event()

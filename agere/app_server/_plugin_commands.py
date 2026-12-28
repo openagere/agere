@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from agere.app_server.protocol import CommandView
 from agere.core.plugins._native import PluginAgentDefinition, PluginDescriptor
 
 PLAN_SUBWORD = "plan"
@@ -91,6 +92,22 @@ def plugin_commands(
             )
         )
     return tuple(commands), tuple(issues)
+
+
+def command_views(commands: Sequence[PluginCommand]) -> list[CommandView]:
+    return [
+        CommandView(
+            name=command.command,
+            description=command.description,
+            input_hint=f"{command.plan_subword} <task> | <task>"
+            if command.plan_subword
+            else "<task>",
+            command_id=command.command_id,
+            revision=command.revision,
+        )
+        for command in commands
+        if command.revision
+    ]
 
 
 def typed_command(
@@ -188,6 +205,7 @@ __all__ = [
     "TypedCommand",
     "binding_matches",
     "check_command_binding",
+    "command_views",
     "legacy_command_hint",
     "plugin_commands",
     "typed_command",

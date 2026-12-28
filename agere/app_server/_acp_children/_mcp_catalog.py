@@ -15,6 +15,8 @@ from typing import Any
 
 from agere_local_harness.session_api.app_server.session.models import ToolDefinition
 
+MAX_QUERY = 128
+MAX_MATCHES = 20
 PLAN_ALLOWED_TOOLS = frozenset({"read_file", "file_system.read_file"})
 """The native tools a planning child may reach: reading, nothing else."""
 
@@ -34,6 +36,7 @@ class McpToolSpec:
     description: str
     input_schema: dict[str, Any]
     output_schema: dict[str, Any] | None
+    literal_search: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +118,32 @@ def build_catalog(
                     if definition.output_schema is not None
                     else None
                 ),
+            )
+        )
+    if plan and allowed_paths and tools:
+        # A projection of the same scoped native read, never a shell or a
+        # workspace-wide grep. Only the adapter-facing schema adds a query.
+        read = tools[0]
+        tools.append(
+            McpToolSpec(
+                name="search_file",
+                native_name=read.native_name,
+                description=f"Find a literal, case-sensitive string in one approved file. Returns up to {MAX_MATCHES} numbered lines.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": read.input_schema["properties"]["path"],
+                        "query": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_QUERY,
+                        },
+                    },
+                    "required": ["path", "query"],
+                    "additionalProperties": False,
+                },
+                output_schema=None,
+                literal_search=True,
             )
         )
     return McpCatalog(tools=tuple(tools), excluded=tuple(excluded))

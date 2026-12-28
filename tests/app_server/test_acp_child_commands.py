@@ -16,11 +16,11 @@ from agere.app_server._plugin_commands import (
     PluginCommand,
     binding_matches,
     check_command_binding,
+    command_views,
     legacy_command_hint,
     plugin_commands,
     typed_command,
 )
-from agere.app_server.protocol import CommandView
 from agere.core.agents.models import AgentProfile, AgentSafety, AgentType
 from agere.core.plugins._compatibility import DetectedPluginFormat
 from agere.core.plugins._execution import PluginAgentExecution
@@ -109,15 +109,9 @@ def test_registered_provider() -> None:
     assert all(command.revision == "rev-1" for command in commands)
     assert all(command.program == "agy" for command in commands)
     assert all(command.arguments == ("acp",) for command in commands)
-    views = [
-        CommandView(
-            name=command.command,
-            description=command.description,
-            command_id=command.command_id,
-            revision=command.revision,
-        )
-        for command in commands
-    ]
+    views = command_views(commands)
+    assert views[0].model_dump(by_alias=True)["commandId"] == "alpha:first"
+    assert views[0].input_hint == "plan <task> | <task>"
     assert [(view.name, view.command_id, view.revision) for view in views] == [
         ("alpha", "alpha:first", "rev-1"),
         ("beta", "beta:second", "rev-1"),

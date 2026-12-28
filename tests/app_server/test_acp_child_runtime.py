@@ -673,9 +673,88 @@ async def test_acp_stream_commits_the_answer_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(150)
+async def test_live_agy_approved_read(root: _Harness, tmp_path: Path) -> None:
+    """Opt in to sending a synthetic prompt through an isolated AGY launcher."""
+    import os
+    from tempfile import TemporaryDirectory
+    from uuid import uuid4
+
+    if os.environ.get("AGERE_TEST_LIVE_AGY") != "1":
+        pytest.skip("Set AGERE_TEST_LIVE_AGY=1 to exercise the trusted AGY launcher")
+    from agere.app_server._acp_children._acp_client import AcpLaunch
+    from agere.app_server._acp_children._brief import BriefDraft, FactDraft
+    from agere.app_server._acp_children._coordinator import ChildTarget, delegate
+    from agere.app_server._acp_children._dispatch import ShareRequest
+    from agere.app_server._acp_children._workflow import runner_for
+    from agere.app_server._plugin_commands import PluginCommand, TypedCommand
+    from agere.core.plugins._execution import APPROVED_EXECUTION_ADAPTERS
+    from tests.app_server.test_acp_child_brief import _explored
+    from tests.app_server.test_acp_child_client import _deny
+
+    adapter = APPROVED_EXECUTION_ADAPTERS["agy"]
+    command = PluginCommand(
+        "agy:agy",
+        "agy",
+        "test",
+        "smoke",
+        adapter.plan_mode,
+        "plan",
+        ("plan",),
+        adapter.name,
+        adapter.program,
+        adapter.arguments,
+    )
+    task = "Use the approved MCP read_file tool to read note.txt. Reply with its exact marker. No other actions."
+    runner = runner_for(TypedCommand(command, True, task), tmp_path)
+    marker = f"fixture-{uuid4().hex}"
+    _, evidence = await _explored(tmp_path, marker)
+    draft = BriefDraft(
+        task=task,
+        purpose="plan",
+        facts=[FactDraft(ref="E1", claim="note.txt contains a marker")],
+        allowedFollowup=["note.txt"],
+    )
+
+    async def allow(request: ShareRequest) -> bool:
+        return (
+            request.provider == adapter.name
+            and request.brief.allowed_followup == ("note.txt",)
+            and marker not in request.brief.render()
+        )
+
+    with TemporaryDirectory(prefix="agy-test-") as cwd:
+        result = await delegate(
+            launch=AcpLaunch(
+                adapter.name,
+                str(runner),
+                adapter.arguments,
+                Path(cwd),
+                {},
+                timeout_seconds=120,
+            ),
+            workspace=tmp_path,
+            draft=draft,
+            evidence=evidence,
+            target=ChildTarget(
+                api_transport(root.api.adapter).request,
+                root.api.adapter.session_id,
+                "agy-live",
+            ),
+            ask_user=allow,
+            on_permission=_deny,
+            plan_mode=adapter.plan_mode,
+        )
+    assert result.result and result.result.status == "completed"
+    assert marker in result.result.text
+    assert root.model.root_completions == root.model.child_completions == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["note.txt", "private.txt"])
+@pytest.mark.parametrize("query", [None, "ell", ".*", ""])
 async def test_acp_reads_only_approved_native_result(
-    root: _Harness, tmp_path: Path, path: str
+    root: _Harness, tmp_path: Path, path: str, query: str | None
 ) -> None:
     from agere.app_server._acp_children._coordinator import ChildTarget, delegate
     from agere.app_server._acp_children._dispatch import ShareRequest
@@ -692,7 +771,9 @@ async def test_acp_reads_only_approved_native_result(
         )
 
     result = await delegate(
-        launch=_launch(tmp_path, {"readBeforeMode": "note.txt", "read": path}),
+        launch=_launch(
+            tmp_path, {"readBeforeMode": "note.txt", "read": path, "query": query}
+        ),
         workspace=tmp_path,
         draft=_one_fact_draft(),
         evidence=evidence,
@@ -713,7 +794,11 @@ async def test_acp_reads_only_approved_native_result(
     assert (
         final.text
         == result.result.text
-        == ("hello" if path == "note.txt" else "Tool unavailable for this request")
+        == (
+            {None: "hello", "ell": "L1: hello", ".*": "No matches"}[query]
+            if path == "note.txt" and query != ""
+            else "Tool unavailable for this request"
+        )
     )
 
 
@@ -725,6 +810,9 @@ async def test_acp_reads_only_approved_native_result(
         (True, True, "plan"),
         (True, False, "plan"),
         (False, True, "implement"),
+        (False, True, "review"),
+        (True, True, "review_declined"),
+        (False, True, "review_fix"),
         (True, True, "decline"),
         (False, True, "stale"),
     ],
@@ -750,7 +838,7 @@ async def test_plugin_command_starts_native_plan(
         "version",
         "planning",
         "plan",
-        ("plan",),
+        ("plan", "review") if handoff.startswith("review") else ("plan",),
         "alternate",
         "other",
         (),
@@ -758,11 +846,32 @@ async def test_plugin_command_starts_native_plan(
     adapter = root.api.adapter
     monkeypatch.setattr(adapter, "session_plugin_commands", lambda: (command,))
     monkeypatch.setattr(_workflow, "runner_for", lambda *_: Path("fake"))
+    from agere.app_server._acp_children import _investigation
 
-    monkeypatch.setattr(
-        _workflow,
-        "AcpLaunch",
-        lambda **_: _launch(
+    async def investigate(**kwargs: Any) -> str:
+        assert "README.md" in kwargs["user_content"]
+        return '{"summary":"E1 project summary"}'
+
+    monkeypatch.setattr(_investigation, "run_utility_completion", investigate)
+
+    reviewing = handoff.startswith("review")
+    launches = 0
+
+    def launch(**_: Any) -> Any:
+        nonlocal launches
+        launches += 1
+        if launches > 1:
+            report = (
+                '{"verdict":"fail","blocking":["README.md:1 missing change"],"advisory":[]}'
+                if handoff == "review_fix"
+                else '{"verdict":"pass","blocking":[],"advisory":[]}'
+            )
+            return _launch(
+                tmp_path,
+                {"modes": ["chat", "planning"], "updates": [_message(report)]},
+                log=log,
+            )
+        return _launch(
             tmp_path,
             {
                 "modes": ["chat", "planning"],
@@ -771,8 +880,9 @@ async def test_plugin_command_starts_native_plan(
                 "updates": [_message("step "), _message("one")],
             },
             log=log,
-        ),
-    )
+        )
+
+    monkeypatch.setattr(_workflow, "AcpLaunch", launch)
     from agere.app_server.protocol import TurnEnqueueParams
 
     model_calls: list[tuple[str, str]] = []
@@ -781,13 +891,13 @@ async def test_plugin_command_starts_native_plan(
         action: Any, messages: Any, *_args: Any, **_kwargs: Any
     ) -> RustCompletionSucceededEvent:
         model_calls.append((action.turn_id, str(messages)))
-        if len(model_calls) == 1:
+        if len(model_calls) in {1, 3}:
             write = RustCompletionResultToolCallPart(
-                id="native-implementation",
+                id=f"native-implementation-{len(model_calls)}",
                 name="write_file",
                 arguments_json=json.dumps({
                     "path": "README.md",
-                    "content": "implemented",
+                    "content": "implemented" if len(model_calls) == 1 else "fixed",
                 }),
             )
             return model_answer(action, [write], finish_reason="tool_call")
@@ -820,48 +930,70 @@ async def test_plugin_command_starts_native_plan(
         )
     transport = api_transport(adapter)
     shared = False
-    async with asyncio.timeout(18):
+    review_choices = {
+        "review": ["Share once"],
+        "review_declined": ["Decline"],
+        "review_fix": ["Share once", "Fix and re-review", "Share once"],
+    }.get(handoff, [])
+    implementing = False
+    from agere.app_server import protocol
+
+    async with asyncio.timeout(30):
         while True:
-            tree = await transport.request(
-                "app_server/session/callbacks/tree",
-                CallbacksTreeParams(session_id=adapter.session_id),
-                CallbacksTreeResponse,
-            )
-            if tree.callbacks:
-                callback = tree.callbacks[0].callback
-                assert (
-                    callback.kind == "client_tool"
-                    and callback.name == "ui.ask_user_question"
-                ), callback
+            callbacks = await adapter.read_open_callbacks()
+            if callbacks:
+                callback = callbacks[0]
+                assert callback.detail.kind == "user_input"
                 assert log.exists() == shared
                 turn_id = callback.turn_id
                 assert turn_id is not None
-                question = callback.model_dump()["input"]["questions"][0]
+                question = callback.detail.request.questions[0].model_dump()
                 assert "README.md" in question["context"]
-                if shared:
+                if implementing:
+                    assert model_calls
+                    choice = review_choices.pop(0)
+                    if choice == "Fix and re-review":
+                        assert "missing change" in question["context"]
+                    else:
+                        assert "只读审查" in question["context"]
+                        assert (
+                            "fixed" if len(model_calls) > 2 else "implemented"
+                        ) in question["context"]
+                elif shared:
                     assert "reading samplestep one" in question["context"]
                     assert not model_calls
                     if handoff == "stale":
                         (tmp_path / "README.md").write_text("changed", encoding="utf-8")
                     choice = "Decline" if handoff == "decline" else "Implement once"
+                    if reviewing:
+                        choice = "Implement and review"
+                        implementing = True
                 else:
+                    assert "E1 project summary" in question["context"]
                     choice = "Share once" if allowed else "Decline"
-                await transport.request(
-                    "app_server/session/callback/result",
-                    CallbackResultParams(
+                assert choice in [opt["label"] for opt in question["options"]]
+                reply = await adapter.respond_to_callback(
+                    protocol.CallbackResultParams(
                         session_id=adapter.session_id,
-                        result=CallbackResult(
-                            callback_id=callback.id,
+                        result=protocol.CallbackResult(
+                            callback_id=callback.callback_id,
                             output={
-                                "answers": [
-                                    {"question": question["question"], "answer": choice}
-                                ]
+                                "type": "user_input",
+                                "result": {
+                                    "answers": [
+                                        {
+                                            "question": question["question"],
+                                            "answer": choice,
+                                        }
+                                    ]
+                                },
                             },
                         ),
-                    ),
-                    CallbackResultResponse,
+                    )
                 )
-                if shared or handoff == "plan" or not allowed:
+                if reply.after_response:
+                    reply.after_response()
+                if (shared and not review_choices) or handoff == "plan" or not allowed:
                     break
                 shared = True
             await asyncio.sleep(0.02)
@@ -875,7 +1007,17 @@ async def test_plugin_command_starts_native_plan(
         assert "declined" in final.text
         return
     assert turn_id.startswith("turn-external-")
-    if handoff == "implement":
+    if reviewing:
+        assert final.status == "completed"
+        if handoff == "review_fix":
+            assert "Review 2/2" in final.text and "Unresolved blockers" in final.text
+            assert len(model_calls) == 4
+        else:
+            assert (
+                "declined" if handoff == "review_declined" else "Review 1/2 · pass"
+            ) in final.text
+            assert len(model_calls) == 2
+    elif handoff == "implement":
         assert final.text == "Implemented", final
         [(model_turn, model_input), (after_tool, _)] = model_calls
         assert turn_id == model_turn == after_tool
@@ -906,7 +1048,8 @@ async def test_plugin_command_starts_native_plan(
             assert final.text == "reading samplestep one", final
     assert root.model.root_completions == root.model.child_completions == 0
     sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-    assert sum(msg.get("method") == "session/prompt" for msg in sent) == 1
+    expected = {"review": 2, "review_fix": 3}.get(handoff, 1)
+    assert sum(msg.get("method") == "session/prompt" for msg in sent) == expected
 
 
 @pytest.mark.asyncio
@@ -959,6 +1102,7 @@ async def test_native_interrupt_cancels_waiting_adapter(
                                 "sessionUpdate": "tool_call",
                                 "toolCallId": "t1",
                                 "title": "sensitive",
+                                "kind": "search",
                                 "status": "in_progress",
                             },
                             {
@@ -1022,6 +1166,10 @@ async def test_native_interrupt_cancels_waiting_adapter(
                         continue
                     assert progress.completed_steps == 1 and progress.total_steps == 2
                     assert progress.running_tools == 0
+                    assert [
+                        (row.number, row.kind, row.status) for row in progress.tools
+                    ] == [(1, "search", "failed")]
+                    assert "sensitive" not in progress.model_dump_json()
                     assert "sensitive" not in projected.model_dump_json()
                     assert (
                         api_path.child_progress(

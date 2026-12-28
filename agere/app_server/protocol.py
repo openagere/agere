@@ -2371,6 +2371,9 @@ class SessionSettingsUpdateParams(ProtocolModel):
 
 
 class RuntimeSnapshot(ProtocolModel):
+    plugin_commands: list[CommandView] = Field(
+        default_factory=list, exclude_if=lambda items: not items
+    )
     config: ConfigView
     active_agent: AgentSummary
     agents: list[AgentSummary]

@@ -134,6 +134,54 @@ class SessionApiChildTurn:
         )
         return snapshot.state.active_turn_id != turn_id
 
+    async def written_paths(self, turn_id: str) -> tuple[str, ...]:
+        """Only completed native writes in the requested turn, never model prose."""
+        from agere_local_harness.session_api.app_server.session.models import (
+            PageRequest,
+            ToolCallHistoryEntry,
+            ToolResultHistoryEntry,
+        )
+        from agere_local_harness.session_api.app_server.session.procedures import (
+            SessionHistoryListParams,
+            SessionHistoryListResponse,
+        )
+
+        history = await self._request(
+            "app_server/session/history/list",
+            SessionHistoryListParams(
+                session_id=self._session_id,
+                turn_id=turn_id,
+                page=PageRequest(direction="forward", limit=500),
+            ),
+            SessionHistoryListResponse,
+        )
+        paths: dict[str, str] = {}
+        written: dict[str, None] = {}
+        for entry in history.page.items:
+            if (
+                isinstance(entry, ToolCallHistoryEntry)
+                and entry.turn_id == turn_id
+                and entry.generation_status == "complete"
+                and entry.tool_kind == "local"
+                and entry.name.removeprefix("file_system.") in {"write_file", "edit"}
+            ):
+                path = (
+                    entry.arguments.get("path")
+                    if isinstance(entry.arguments, dict)
+                    else None
+                )
+                if isinstance(path, str):
+                    paths[entry.tool_call_id] = path
+            elif (
+                isinstance(entry, ToolResultHistoryEntry)
+                and entry.turn_id == turn_id
+                and entry.generation_status == "complete"
+                and entry.error is None
+                and entry.tool_call_id in paths
+            ):
+                written[paths[entry.tool_call_id]] = None
+        return tuple(written)
+
     async def read_entry(self, turn_id: str, call_id: str) -> str | None:
         """Resolve the original tool call identity from this turn's public history."""
         from agere_local_harness.session_api.app_server.session.models import (

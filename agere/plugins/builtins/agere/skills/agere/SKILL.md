@@ -1469,7 +1469,8 @@ purposes = ["plan", "review"]
   the host resolves it to the program and fixed arguments it may start (today
   `agy` → `agy acp`). `command` is the entry word, without its slash; the host
   registers `/<command>` and `/<command> plan` for the session and lists
-  them in `commands/list` with a `commandId` and a `revision` (the plugin's
+  them in `commands/list` and the local runtime's `pluginCommands` menu
+  with a `commandId` and a `revision` (the plugin's
   content digest). A command is only started from the user's own typed text or
   a matching client reference, never from injected messages, quotes or code blocks.
 - The local Session API handles explicit text commands and preserves the plugin
@@ -1480,14 +1481,19 @@ purposes = ["plan", "review"]
   passes the fixed `acp --sandbox --disable-telemetry` arguments and uses a temporary working directory.
   The launcher is responsible for process isolation.
 - Both /agy and /agy plan start with a read-only plan. The host checks
-  up to four project files, displays the brief and asks once before sharing.
-  The grant includes full reads of the listed file versions. A changed file
+  up to six project files. The active model can select follow-up reads
+  and suggest a summary before the host asks about sharing with ACP.
+  The grant includes full reads and literal searches of listed file versions. A changed file
   requires fresh investigation. The adapter needs plan mode and HTTP MCP.
 - The user can cancel the ACP child. `/agy plan` ends after showing the plan.
   For `/agy`, the host asks **Implement once** separately for plans up to 16 KiB.
   After confirmation it rechecks the inputs and returns the same turn to the
   native model under existing tool permissions. A decline leaves the plan
-  for inspection. Interrupted delegations do not restart automatically.
+  for inspection. **Implement and review** asks for a separate review
+  turn after success, if still idle. Each review asks again before sharing
+  the selected current files. Blockers require separate approval to fix.
+  **Fix and re-review** requests a second and final review.
+  Interrupted delegations do not restart automatically.
   Disable the plugin and reload to remove its entry.
 
 ### Foreign Plugin Formats

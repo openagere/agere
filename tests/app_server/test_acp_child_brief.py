@@ -268,7 +268,9 @@ def test_a_brief_is_stale_once_a_file_it_cited_changes(tmp_path: Path) -> None:
 from agere.app_server._acp_children._evidence import TurnEvidence
 
 
-async def _explored(tmp_path: Path) -> tuple[object, TurnEvidence]:
+async def _explored(
+    tmp_path: Path, content: str = "hello"
+) -> tuple[object, TurnEvidence]:
     """A Turn that read one file of the workspace, and its evidence."""
     from agere_local_harness.session_api.app_server.session.models import (
         ToolCallHistoryEntry,
@@ -276,7 +278,7 @@ async def _explored(tmp_path: Path) -> tuple[object, TurnEvidence]:
     )
 
     note = tmp_path / "note.txt"
-    note.write_text("hello", encoding="utf-8")
+    note.write_text(content, encoding="utf-8")
     entries = [
         ToolCallHistoryEntry.model_validate({
             "id": "entry-1",
@@ -299,7 +301,7 @@ async def _explored(tmp_path: Path) -> tuple[object, TurnEvidence]:
             "updated_at": 1,
             "tool_call_id": "call-1",
             "name": "read_file",
-            "result": {"content": "hello"},
+            "result": {"content": content},
         }),
     ]
     return entries, collect_evidence(entries, workspace=tmp_path, turn_id="turn-1")
@@ -424,7 +426,7 @@ async def test_stale_brief(tmp_path: Path) -> None:
 
 
 def test_excerpts_prefer_task_evidence(tmp_path: Path) -> None:
-    from agere.app_server._acp_children._workflow import _candidates, _excerpt
+    from agere.app_server._acp_children._investigation import _candidates, _excerpt
 
     content = "boilerplate\n" * 50 + "def refresh():\n    return await lookup()\n"
     assert "L51 def refresh" in _excerpt("review refresh", content)

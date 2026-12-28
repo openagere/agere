@@ -57,7 +57,8 @@ class AcpUpdate:
     kind: Literal["text", "tool", "plan", "other"]
     text: str = ""
     tool_call_id: str | None = None
-    status: str | None = None
+    status: schema.ToolCallStatus | None = None
+    tool_kind: schema.ToolKind | None = None
     plan: tuple[str, ...] = ()
     completed_steps: int = 0
 
@@ -183,7 +184,10 @@ def public_update(update: object) -> AcpUpdate:
         return AcpUpdate(kind="text", text=update.content.text)
     if isinstance(update, (schema.ToolCallStart, schema.ToolCallProgress)):
         return AcpUpdate(
-            kind="tool", tool_call_id=update.tool_call_id, status=update.status
+            kind="tool",
+            tool_call_id=update.tool_call_id,
+            status=update.status,
+            tool_kind=update.kind,
         )
     if isinstance(update, schema.AgentPlanUpdate):
         return AcpUpdate(
@@ -239,7 +243,9 @@ async def run_prompt(
                 client_name=client_name,
                 client_version=client_version,
             )
-            return await _until_cancelled(client, connection, pending, cancel)
+            return await _until_cancelled(
+                client, connection, pending, cancel, launch.timeout_seconds
+            )
     except (OSError, acp.RequestError):
         return AcpResult(
             status="failed",
@@ -259,52 +265,47 @@ async def _prompt(
     client_version: str,
 ) -> AcpResult:
     try:
-        async with asyncio.timeout(launch.timeout_seconds):
-            initialized = await connection.initialize(
-                protocol_version=acp.PROTOCOL_VERSION,
-                client_info=schema.Implementation(
-                    name=client_name, version=client_version
-                ),
+        initialized = await connection.initialize(
+            protocol_version=acp.PROTOCOL_VERSION,
+            client_info=schema.Implementation(name=client_name, version=client_version),
+        )
+        if initialized.protocol_version != acp.PROTOCOL_VERSION:
+            raise AcpClientError("Unsupported ACP protocol version.")
+        capabilities = initialized.agent_capabilities.mcp_capabilities
+        if launch.mcp_servers and not (capabilities and capabilities.http):
+            raise AcpClientError("Adapter does not support HTTP MCP")
+        session = await connection.new_session(
+            cwd=str(launch.cwd), mcp_servers=list(launch.mcp_servers)
+        )
+        if not session.session_id.strip():
+            raise AcpClientError("Missing ACP session identity.")
+        client.session_id = session.session_id
+        if plan_mode is not None:
+            modes = session.modes
+            offered = (
+                [mode.id for mode in modes.available_modes] if modes is not None else []
             )
-            if initialized.protocol_version != acp.PROTOCOL_VERSION:
-                raise AcpClientError("Unsupported ACP protocol version.")
-            capabilities = initialized.agent_capabilities.mcp_capabilities
-            if launch.mcp_servers and not (capabilities and capabilities.http):
-                raise AcpClientError("Adapter does not support HTTP MCP")
-            session = await connection.new_session(
-                cwd=str(launch.cwd), mcp_servers=list(launch.mcp_servers)
+            if not plan_mode or offered.count(plan_mode) != 1:
+                raise AcpClientError("The requested planning mode is unavailable.")
+            client.required_mode = plan_mode
+            await connection.set_session_mode(
+                session_id=session.session_id, mode_id=plan_mode
             )
-            if not session.session_id.strip():
-                raise AcpClientError("Missing ACP session identity.")
-            client.session_id = session.session_id
-            if plan_mode is not None:
-                modes = session.modes
-                offered = (
-                    [mode.id for mode in modes.available_modes]
-                    if modes is not None
-                    else []
-                )
-                if not plan_mode or offered.count(plan_mode) != 1:
-                    raise AcpClientError("The requested planning mode is unavailable.")
-                client.required_mode = plan_mode
-                await connection.set_session_mode(
-                    session_id=session.session_id, mode_id=plan_mode
-                )
-            if cancel is not None and cancel.is_set():
-                return AcpResult(status="cancelled")
-            if client.error:
-                return AcpResult(status="failed", error=client.error)
-            client.accepting = True
-            client.active.set()
-            try:
-                response = await connection.prompt(
-                    session_id=session.session_id,
-                    prompt=[schema.TextContentBlock(text=message)],
-                )
-            finally:
-                client.active.clear()
-            await client.drain()
-            return _terminal_result(response, client.error, cancel)
+        if cancel is not None and cancel.is_set():
+            return AcpResult(status="cancelled")
+        if client.error:
+            return AcpResult(status="failed", error=client.error)
+        client.accepting = True
+        client.active.set()
+        try:
+            response = await connection.prompt(
+                session_id=session.session_id,
+                prompt=[schema.TextContentBlock(text=message)],
+            )
+        finally:
+            client.active.clear()
+        await client.drain()
+        return _terminal_result(response, client.error, cancel)
     except AcpClientError as exc:
         return AcpResult(status="failed", error=str(exc))
     except TimeoutError:
@@ -341,6 +342,7 @@ async def _until_cancelled(
     connection: acp.ClientSideConnection,
     pending: Awaitable[AcpResult],
     cancel: asyncio.Event | None,
+    timeout_seconds: float,
 ) -> AcpResult:
     """Bound cancellation during initialize, session creation and prompting."""
     prompt = asyncio.ensure_future(pending)
@@ -349,7 +351,15 @@ async def _until_cancelled(
     if cancel is not None:
         tasks.append(asyncio.create_task(cancel.wait()))
     try:
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        # Timeout must leave the prompt alive for the session/cancel handshake.
+        done, _ = await asyncio.wait(
+            tasks, timeout=timeout_seconds, return_when=asyncio.FIRST_COMPLETED
+        )
+        if not done:
+            return AcpResult(
+                status="failed",
+                error=f"The adapter did not answer within {timeout_seconds} s",
+            )
         cancelled = cancel is not None and cancel.is_set()
         if not cancelled and not client.error:
             return await prompt
