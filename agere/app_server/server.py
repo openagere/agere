@@ -129,6 +129,7 @@ from agere.app_server._session_backend_port import (
     SessionBackendLoopScheduling,
     SessionBackendNotificationSink,
     SessionBackendOpenCallbacks,
+    SessionBackendPluginCommands,
     SessionBackendQueuedTurnEditing,
     SessionBackendQueuedTurnSteering,
     SessionBackendResult,
@@ -1615,6 +1616,12 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 method,
                 raw_params,
                 session_id=self._root.session_id if self._root is not None else None,
+                plugin_commands=(
+                    self._root.session_plugin_commands()
+                    if method == "commands/list"
+                    and isinstance(self._root, SessionBackendPluginCommands)
+                    else ()
+                ),
                 worktree_trust_store=(
                     self._root.worktree_trust_store
                     if method == "workspace/git/worktrees/remove"

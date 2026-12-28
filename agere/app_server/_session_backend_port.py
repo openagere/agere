@@ -12,6 +12,7 @@ from pydantic import JsonValue
 from agere.app_server._config_errors import UserConfigError
 from agere.app_server._dispatch import DispatchResult
 from agere.app_server._model import ProtocolModel
+from agere.app_server._plugin_commands import PluginCommand
 from agere.app_server.events import AppServerEvent
 from agere.app_server.models import (
     BlockedSessionStatus,
@@ -593,6 +594,11 @@ class SessionBackendQueuedTurnSteering(Protocol):
     async def steer_queued_turn(
         self, params: TurnQueueSteerParams
     ) -> SessionBackendResult[TurnQueueSteerResponse]: ...
+
+
+@runtime_checkable
+class SessionBackendPluginCommands(Protocol):
+    def session_plugin_commands(self) -> tuple[PluginCommand, ...]: ...
 
 
 @runtime_checkable

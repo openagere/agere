@@ -16,15 +16,15 @@ from pydantic import (
     model_validator,
 )
 
-from agere_local_harness.protocol import (
-    RustHarnessNotification,
-    RustModelFacts,
-    RustRuntimeBuiltinToolName,
-)
 from agere_local_harness.agere._mcp_models import _pattern_matches
 from agere_local_harness.agere._runtime_config import (
     LocalModelRoute,
     LocalProviderRoute,
+)
+from agere_local_harness.protocol import (
+    RustHarnessNotification,
+    RustModelFacts,
+    RustRuntimeBuiltinToolName,
 )
 
 _SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -232,6 +232,13 @@ ChildLifecycleState = Annotated[
 
 
 class ChildSessionRecord(SubagentModel):
+    execution_kind: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    provider_label: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    purpose: str | None = Field(default=None, exclude_if=lambda value: value is None)
     admission_sequence: int = Field(default=0, ge=0)
     agent_name: str = Field(min_length=1)
     agent_type: str | None

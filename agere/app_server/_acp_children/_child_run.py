@@ -1,0 +1,254 @@
+"""One ACP prompt as a child Session's externally driven Turn.
+
+The adapter's public text becomes the Turn's ordered public output, one update
+at a time; the Turn ends with the answer the adapter ended with, so the parent
+receives the child's result once. A cancelled or failed prompt interrupts the
+Turn instead of ending it with an answer nobody gave.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+
+from agere.app_server._acp_children._acp_client import (
+    AcpLaunch,
+    AcpUpdate,
+    OnPermission,
+    run_prompt,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ChildToolResult:
+    """One native tool call's result, as the child's own Turn ran it."""
+
+    content: str
+    is_error: bool = False
+
+
+class ChildTurnApi(Protocol):
+    """The Session API a child Session's externally driven Turn is driven with."""
+
+    async def start_external_turn(self, message: str) -> str: ...
+
+    async def output(self, turn_id: str, text: str) -> None: ...
+
+    async def tool(
+        self, turn_id: str, *, call_id: str, name: str, arguments: dict[str, Any]
+    ) -> ChildToolResult: ...
+
+    async def end(self, turn_id: str, text: str) -> None: ...
+
+    async def interrupt(self, turn_id: str, reason: str) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ChildTurnResult:
+    """What the child's Turn came to."""
+
+    turn_id: str
+    status: Literal["completed", "cancelled", "failed"]
+    text: str = ""
+    error: str | None = None
+
+
+type BindTools = Callable[[str], AbstractAsyncContextManager[AcpLaunch]]
+
+
+async def run_acp_child(
+    api: ChildTurnApi,
+    launch: AcpLaunch,
+    *,
+    message: str,
+    plan_mode: str | None,
+    on_permission: OnPermission,
+    cancel: asyncio.Event | None = None,
+    bind_tools: BindTools | None = None,
+    admitted_turn_id: str | None = None,
+) -> ChildTurnResult:
+    """Ask the adapter the brief, and put what it says into the child's Turn."""
+    turn_id = admitted_turn_id or await api.start_external_turn(message)
+    texts: list[str] = []
+
+    async def on_update(update: AcpUpdate) -> None:
+        if update.kind == "text" and update.text:
+            texts.append(update.text)
+            await api.output(turn_id, update.text)
+
+    finished = False
+    reason = "External prompt interrupted"
+    try:
+        async with bind_tools(turn_id) if bind_tools else nullcontext(launch) as bound:
+            result = await run_prompt(
+                bound,
+                message=message,
+                plan_mode=plan_mode,
+                on_update=on_update,
+                on_permission=on_permission,
+                cancel=cancel,
+            )
+        text = "".join(texts)
+        if result.status == "cancelled" or (cancel and cancel.is_set()):
+            reason = "cancelled"
+            return ChildTurnResult(turn_id=turn_id, status="cancelled", error=reason)
+        if result.status != "completed" or not text.strip():
+            reason = result.error or "External prompt returned no answer"
+            return ChildTurnResult(turn_id=turn_id, status="failed", error=reason)
+        await api.end(turn_id, "")
+        finished = True
+        return ChildTurnResult(turn_id=turn_id, status="completed", text=text)
+    finally:
+        if not finished:
+            await api.interrupt(turn_id, reason)
+
+
+type SessionApiRequest = Callable[..., Awaitable[Any]]
+"""One Session API request: the procedure, its params and its response model."""
+
+
+class SessionApiChildTurn:
+    """Drives a child Session's external Turn through the Session API."""
+
+    def __init__(self, request: SessionApiRequest, session_id: str) -> None:
+        self._request = request
+        self._session_id = session_id
+
+    async def ended(self, turn_id: str) -> bool:
+        from agere_local_harness.session_api.app_server.session.procedures import (
+            SessionReadParams,
+            SessionReadResponse,
+        )
+
+        snapshot = await self._request(
+            "app_server/session/read",
+            SessionReadParams(session_id=self._session_id),
+            SessionReadResponse,
+        )
+        return snapshot.state.active_turn_id != turn_id
+
+    async def read_entry(self, turn_id: str, call_id: str) -> str | None:
+        """Resolve the original tool call identity from this turn's public history."""
+        from agere_local_harness.session_api.app_server.session.models import (
+            ToolCallHistoryEntry,
+        )
+        from agere_local_harness.session_api.app_server.session.procedures import (
+            SessionHistoryListParams,
+            SessionHistoryListResponse,
+        )
+
+        result = await self._request(
+            "app_server/session/history/list",
+            SessionHistoryListParams(session_id=self._session_id, turn_id=turn_id),
+            SessionHistoryListResponse,
+        )
+        return next(
+            (
+                entry.id
+                for entry in result.page.items
+                if isinstance(entry, ToolCallHistoryEntry)
+                and entry.tool_call_id == call_id
+                and entry.generation_status == "complete"
+                and entry.turn_id == turn_id
+                and entry.tool_kind == "local"
+            ),
+            None,
+        )
+
+    async def start_external_turn(self, message: str) -> str:
+        from agere_local_harness.session_api.app_server.session.procedures import (
+            ExternalTurnStartParams,
+            ExternalTurnStartResponse,
+        )
+
+        started = await self._request(
+            "app_server/session/external/start",
+            ExternalTurnStartParams(session_id=self._session_id, message=message),
+            ExternalTurnStartResponse,
+        )
+        return str(started.turn_id)
+
+    async def output(self, turn_id: str, text: str) -> None:
+        from agere_local_harness.session_api.app_server.session.procedures import (
+            ExternalTurnOutputParams,
+            ExternalTurnOutputResponse,
+        )
+
+        await self._request(
+            "app_server/session/external/output",
+            ExternalTurnOutputParams(
+                session_id=self._session_id, turn_id=turn_id, text=text
+            ),
+            ExternalTurnOutputResponse,
+        )
+
+    async def tool(
+        self, turn_id: str, *, call_id: str, name: str, arguments: dict[str, Any]
+    ) -> ChildToolResult:
+        from agere_local_harness.session_api.app_server.session.procedures import (
+            ExternalTurnToolParams,
+            ExternalTurnToolResponse,
+        )
+
+        result = await self._request(
+            "app_server/session/external/tool",
+            ExternalTurnToolParams(
+                session_id=self._session_id,
+                turn_id=turn_id,
+                call_id=call_id,
+                name=name,
+                arguments=arguments,
+            ),
+            ExternalTurnToolResponse,
+        )
+        return ChildToolResult(
+            content=str(result.content), is_error=bool(result.is_error)
+        )
+
+    async def end(self, turn_id: str, text: str) -> None:
+        from agere_local_harness.session_api.app_server.session.procedures import (
+            ExternalTurnEndParams,
+            ExternalTurnEndResponse,
+        )
+
+        await self._request(
+            "app_server/session/external/end",
+            ExternalTurnEndParams(
+                session_id=self._session_id, turn_id=turn_id, text=text
+            ),
+            ExternalTurnEndResponse,
+        )
+
+    async def interrupt(self, turn_id: str, reason: str) -> None:
+        try:
+            await self._interrupt(turn_id, reason)
+        except Exception:
+            if not await self.ended(turn_id):
+                raise
+
+    async def _interrupt(self, turn_id: str, reason: str) -> None:
+        from agere_local_harness.session_api.app_server.session.procedures import (
+            TurnInterruptParams,
+            TurnInterruptResponse,
+        )
+
+        await self._request(
+            "app_server/session/turn/interrupt",
+            TurnInterruptParams(
+                session_id=self._session_id, expected_turn_id=turn_id, reason=reason
+            ),
+            TurnInterruptResponse,
+        )
+
+
+__all__ = [
+    "ChildToolResult",
+    "ChildTurnApi",
+    "ChildTurnResult",
+    "SessionApiChildTurn",
+    "SessionApiRequest",
+    "run_acp_child",
+]

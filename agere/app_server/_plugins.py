@@ -1801,6 +1801,8 @@ def plugin_agent_sources(
     # One expression, shared by the advertised type and the profile behind it: if
     # the two drifted, the model would read one file and the child would spawn
     # from another.
+    # An agent bound to an external execution adapter has no model to delegate
+    # to: the host runs it, so the model is not told about it.
     return [
         AgentTypeSource(
             name=definition.name,
@@ -1810,6 +1812,7 @@ def plugin_agent_sources(
             source_name=definition.source_name,
         )
         for definition in definitions
+        if definition.execution is None
     ]
 
 

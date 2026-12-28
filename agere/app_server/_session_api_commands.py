@@ -291,8 +291,18 @@ class SessionApiCommands(SessionCommands):
         )
 
     async def start_turn(
-        self, params: TurnStartParams, *, content_meta: JsonObject | None = None
+        self,
+        params: TurnStartParams,
+        *,
+        content_meta: JsonObject | None = None,
+        external: bool = False,
     ) -> CommandResult[StartedTurn]:
+        if external and (
+            content_meta is not None
+            or params.user_display_content is not None
+            or params.injected
+        ):
+            raise ValueError("An orchestration turn requires direct user input")
         if content_meta is not None:
             return turn_started(
                 await self._session.start_turn(params, content_meta=content_meta)
@@ -305,7 +315,9 @@ class SessionApiCommands(SessionCommands):
         await self.ensure_open()
         async with self.refusals(self._active_turn_id):
             response = await self.transport.request(
-                "app_server/session/turn/start",
+                "app_server/session/external/lead"
+                if external
+                else "app_server/session/turn/start",
                 ApiTurnStartParams(
                     idempotency_key=params.idempotency_key,
                     session_id=params.session_id,

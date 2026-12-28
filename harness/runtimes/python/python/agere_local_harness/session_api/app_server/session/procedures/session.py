@@ -33,6 +33,7 @@ from ..models.configuration import (
     InstructionsKey,
     KeyedInstructions,
     PartialAgentConfig,
+    ToolDefinition,
 )
 from ..models.content import ContentBlock, TextContentBlock, refuse_unsupported_blocks
 from ..models.events import EventBatch
@@ -594,6 +595,9 @@ class SubagentSession(SessionModel):
     name: str
     config_name: str | None = None
     agent_path: str
+    execution_kind: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    provider_label: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    purpose: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SubagentsListResponse(Page[SubagentSession]):
@@ -1056,3 +1060,102 @@ class BackgroundProcessStopResponse(SessionModel):
 
     process: BackgroundProcess
     last_event_id: EventId
+
+
+class ExternalChildCreateParams(SessionModel):
+    """Create a native subagent with a host-driven first turn."""
+
+    session_id: SessionId
+    agent_name: str = Field(min_length=1)
+    execution_kind: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    provider_label: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    purpose: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    agent_type: str | None = None
+    message: str = Field(min_length=1)
+
+
+class ExternalChildCreateResponse(SessionModel):
+    child_session_id: SessionId
+    turn_id: str
+    native_tools: list[ToolDefinition] = Field(default_factory=list)
+
+
+class ExternalTurnStartParams(SessionModel):
+    """Start a Turn the host drives itself, instead of a model.
+
+    The Turn is a Turn of the Session like any other: the same identity,
+    history, tools, permissions, hooks and effects. Its model steps are
+    answered by the host through ``external/output``, ``external/tool`` and
+    ``external/end``; the Session's model is not called.
+    """
+
+    idempotency_key: str | None = None
+    session_id: SessionId
+    message: str = Field(min_length=1)
+
+
+class ExternalTurnStartResponse(SessionModel):
+    """The externally driven Turn, now open."""
+
+    turn_id: str
+    last_event_id: EventId
+
+
+class ExternalTurnOutputParams(SessionModel):
+    """Append ``text`` to the Turn's next model step, in order."""
+
+    session_id: SessionId
+    turn_id: str
+    text: str
+
+
+class ExternalTurnOutputResponse(SessionModel):
+    accepted: Literal[True] = True
+
+
+class ExternalTurnToolParams(SessionModel):
+    """Submit one typed tool call into the Turn and wait for its result."""
+
+    session_id: SessionId
+    turn_id: str
+    call_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    arguments: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class ExternalTurnToolResponse(SessionModel):
+    """The tool call's result, as the Session ran it."""
+
+    content: str
+    is_error: bool = False
+
+
+class ExternalTurnEndParams(SessionModel):
+    """End the Turn with ``text`` as its final answer."""
+
+    session_id: SessionId
+    turn_id: str
+    text: str
+
+
+class ExternalTurnEndResponse(SessionModel):
+    accepted: Literal[True] = True
+
+
+class ExternalTurnResultParams(SessionModel):
+    """Wait for an externally driven Turn to end, and read its outcome."""
+
+    session_id: SessionId
+    turn_id: str
+
+
+class ExternalTurnResultResponse(SessionModel):
+    """How the externally driven Turn ended, with its final answer.
+
+    ``text`` is the Turn's public answer: the text of its assistant messages
+    when it completed, empty otherwise. ``error`` says why a failed Turn failed.
+    """
+
+    status: Literal["completed", "failed", "interrupted"]
+    text: str = ""
+    error: str | None = None

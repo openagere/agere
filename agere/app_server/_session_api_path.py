@@ -3988,6 +3988,12 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             if signal.type == SUBAGENT_REGISTERED:
                 child_id = cast(Mapping[str, object], signal.data).get("sessionId")
                 if isinstance(child_id, str):
+                    if isinstance(
+                        execution := signal.data.get("externalExecution"), dict
+                    ):
+                        self._adapter._observe_external_registration(
+                            child_id, execution, signal.emitted_at
+                        )
                     await self._adopt_registered_subagent(streams, child_id)
 
     async def _apply_unsubscribed_batch(
@@ -4164,6 +4170,10 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         elif signal.type == SUBAGENT_REGISTERED and root:
             child_id = data.get("sessionId")
             if isinstance(child_id, str):
+                if isinstance(execution := signal.data.get("externalExecution"), dict):
+                    adapter._observe_external_registration(
+                        child_id, execution, signal.emitted_at
+                    )
                 events.extend(await self._adopt_registered_subagent(streams, child_id))
         return events
 

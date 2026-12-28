@@ -64,6 +64,7 @@ from agere.app_server.models import (
     AgentSummary,
     ApprovalPolicySummary,
     CallbackOutput,
+    CommandRef,
     ConfigIssue,
     ConnectorCounts,
     ContentBlock,
@@ -1152,6 +1153,10 @@ class SubagentRun(ProtocolModel):
     pricing_model: str | None = None
     pricing_fallback: bool = False
     steps: int | None = None
+    # Set when the child runs in an external adapter (`acp` today).
+    execution_kind: str | None = None
+    provider_label: str | None = None
+    purpose: str | None = None
 
 
 class SessionSubagentsReadResponse(ProtocolModel):
@@ -2283,10 +2288,19 @@ class CommandView(ProtocolModel):
     name: str = Field(min_length=1)
     description: str
     input_hint: str | None = None
+    # Set for a command a Session's enabled plugin declares: the binding a
+    # prompt sends back with its text, and the plugin content it was resolved at.
+    command_id: str | None = None
+    revision: str | None = None
 
 
 class CommandsListParams(ProtocolModel):
-    pass
+    # The Session whose enabled plugins add their commands. Without it only the
+    # built-in commands come back, so a request that names no Session never
+    # learns a project's commands.
+    session_id: str | None = None
+    # Retained for older clients. Only the attached session supplies commands.
+    cwd: str | None = None
 
 
 class CommandsListResponse(ProtocolModel):
@@ -4716,6 +4730,7 @@ class TurnStartParams(ProtocolModel):
     session_id: str
     message: list[ContentBlock]
     injected: bool = False
+    command_ref: CommandRef | None = None
     client_user_message_id: str | None = None
     auto_title: str | None = None
     user_display_content: UserDisplayContent | None = None

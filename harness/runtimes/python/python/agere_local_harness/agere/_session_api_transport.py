@@ -35,7 +35,73 @@ from typing import Any, Protocol, cast
 
 from pydantic import JsonValue
 
+from agere_local_harness.agere._declared_tools import (
+    CLIENT_TOOL_CALLBACK_OPENED,
+    CLIENT_TOOL_CALLBACK_RESOLVED,
+    ClientToolsRejectedError,
+    SessionClientTools,
+    tool_groups_from_definitions,
+)
+from agere_local_harness.agere._errors import (
+    HarnessCallbackClosedError,
+    HarnessCallbackConflictError,
+    HarnessCallbackNotFoundError,
+    HarnessCallbackRejectedError,
+    HarnessChildSessionRequiresParentError,
+    HarnessContextCompactionError,
+    HarnessStaleTurnError,
+    HarnessTurnConflictError,
+)
+from agere_local_harness.agere._external_turn import (
+    ExternalToolCall,
+    ExternalTurnDriver,
+    ExternalTurnError,
+)
+from agere_local_harness.agere._fact_recorder import FactRecorder
+from agere_local_harness.agere._history import (
+    StoredHistoryChunk,
+    chunks_by_digest,
+    rebuilt_history,
+)
+from agere_local_harness.agere._host import HarnessSessionDeleteResult
+from agere_local_harness.agere._runtime_config import (
+    LocalRuntimeAdapterConfig,
+    SessionConfig,
+)
+from agere_local_harness.agere._session_api_config import (
+    agent_config_from_runtime,
+    session_config_from_agent_config,
+)
+from agere_local_harness.agere._session_api_content import split_data_uri
+from agere_local_harness.agere._session_api_events import (
+    SessionApiEventLog,
+    SessionApiEventProducer,
+)
+from agere_local_harness.agere._session_api_extensions import (
+    AGERE_SESSION_READ,
+    AgereExtensionProducer,
+    AgereSessionReadParams,
+    AgereSessionReadResponse,
+    StreamBatch,
+)
+from agere_local_harness.agere._session_api_processes import (
+    OUTPUT_PROCEDURE,
+    STOP_PROCESS_PROCEDURE,
+    output_chunks,
+    stop_process,
+)
+from agere_local_harness.agere._session_api_state import (
+    SessionApiStateError,
+    SessionApiView,
+    active_callbacks,
+    check_page_request,
+    page,
+    session_from_public,
+)
+from agere_local_harness.agere._subagents._models import ChildSessionRecord
+from agere_local_harness.agere._subagents._paths import ROOT_AGENT_PATH, agent_path
 from agere_local_harness.protocol import (
+    RustEnabledFileSystem,
     RustHarnessConfig,
     RustToolGroupDefinition,
 )
@@ -55,11 +121,13 @@ from agere_local_harness.session_api.app_server.session.models import (
     ContentBlock,
     EmbeddedResourceContentBlock,
     ImageContentBlock,
+    MessageHistoryEntry,
     ResourceLinkContentBlock,
     Session,
     SessionCallback,
     SessionModel,
     TextContentBlock,
+    ToolDefinition,
     TransportStreamEnded,
     TransportStreamStarted,
     TreeCallback,
@@ -82,6 +150,18 @@ from agere_local_harness.session_api.app_server.session.procedures import (
     ConfigWriteResponse,
     ContextMessage,
     EventsReadParams,
+    ExternalChildCreateParams,
+    ExternalChildCreateResponse,
+    ExternalTurnEndParams,
+    ExternalTurnEndResponse,
+    ExternalTurnOutputParams,
+    ExternalTurnOutputResponse,
+    ExternalTurnResultParams,
+    ExternalTurnResultResponse,
+    ExternalTurnStartParams,
+    ExternalTurnStartResponse,
+    ExternalTurnToolParams,
+    ExternalTurnToolResponse,
     MessageSendParams,
     MessageSendResponse,
     PluginComponent,
@@ -114,72 +194,12 @@ from agere_local_harness.session_protocol import (
     BackgroundProcessOutputRead,
     BackgroundProcessOutputResult,
     BackgroundProcessStopResult,
+    CompletedPublicTurn,
+    FailedPublicTurn,
+    InProgressPublicTurn,
     JsonObject,
     PublicSessionState,
     SessionReadParams as RuntimeReadParams,
-)
-from agere_local_harness.agere._declared_tools import (
-    CLIENT_TOOL_CALLBACK_OPENED,
-    CLIENT_TOOL_CALLBACK_RESOLVED,
-    ClientToolsRejectedError,
-    SessionClientTools,
-    tool_groups_from_definitions,
-)
-from agere_local_harness.agere._errors import (
-    HarnessCallbackClosedError,
-    HarnessCallbackConflictError,
-    HarnessCallbackNotFoundError,
-    HarnessCallbackRejectedError,
-    HarnessChildSessionRequiresParentError,
-    HarnessContextCompactionError,
-    HarnessStaleTurnError,
-    HarnessTurnConflictError,
-)
-from agere_local_harness.agere._fact_recorder import FactRecorder
-from agere_local_harness.agere._history import (
-    StoredHistoryChunk,
-    chunks_by_digest,
-    rebuilt_history,
-)
-from agere_local_harness.agere._host import HarnessSessionDeleteResult
-from agere_local_harness.agere._runtime_config import (
-    LocalRuntimeAdapterConfig,
-    SessionConfig,
-)
-from agere_local_harness.agere._session_api_config import (
-    agent_config_from_runtime,
-    session_config_from_agent_config,
-)
-from agere_local_harness.agere._session_api_content import split_data_uri
-from agere_local_harness.agere._session_api_events import (
-    SessionApiEventLog,
-    SessionApiEventProducer,
-)
-from agere_local_harness.agere._session_api_extensions import (
-    AGERE_SESSION_READ,
-    StreamBatch,
-    AgereExtensionProducer,
-    AgereSessionReadParams,
-    AgereSessionReadResponse,
-)
-from agere_local_harness.agere._session_api_processes import (
-    OUTPUT_PROCEDURE,
-    STOP_PROCESS_PROCEDURE,
-    output_chunks,
-    stop_process,
-)
-from agere_local_harness.agere._session_api_state import (
-    SessionApiStateError,
-    SessionApiView,
-    active_callbacks,
-    check_page_request,
-    page,
-    session_from_public,
-)
-from agere_local_harness.agere._subagents._models import ChildSessionRecord
-from agere_local_harness.agere._subagents._paths import (
-    ROOT_AGENT_PATH,
-    agent_path,
 )
 
 logger = logging.getLogger(__name__)
@@ -191,6 +211,11 @@ _CONFIG_READ_PROCEDURE = "app_server/session/config/read"
 _CONFIG_WRITE_PROCEDURE = "app_server/session/config/write"
 _EVENTS_READ_PROCEDURE = "app_server/session/events/read"
 _READ_PROCEDURE = "app_server/session/read"
+_EXTERNAL_TURN_START_PROCEDURE = "app_server/session/external/start"
+_EXTERNAL_TURN_OUTPUT_PROCEDURE = "app_server/session/external/output"
+_EXTERNAL_TURN_TOOL_PROCEDURE = "app_server/session/external/tool"
+_EXTERNAL_TURN_END_PROCEDURE = "app_server/session/external/end"
+_EXTERNAL_TURN_RESULT_PROCEDURE = "app_server/session/external/result"
 _FULL_HISTORY = 1_000_000
 """Read the whole public history: Session API positions cover every entry."""
 _PUBLICATION_TIMEOUT_SECONDS = 5.0
@@ -222,6 +247,8 @@ class RuntimeSession(Protocol):
     async def read(self, params: RuntimeReadParams) -> Any: ...
 
     async def subscribe(self, params: RuntimeReadParams) -> Any: ...
+
+    def set_external_driver(self, driver: ExternalTurnDriver | None) -> None: ...
 
     async def start_turn(self, params: object) -> object: ...
 
@@ -278,6 +305,16 @@ class ChildSessions(Protocol):
     the child's open Runtime Session, or None when the child is not loaded.
     """
 
+    async def spawn_external_child(
+        self,
+        root_session_id: str,
+        agent_name: str,
+        agent_type: str | None,
+        message: str,
+        execution: tuple[str, str | None, str | None],
+        prepare: Callable[[str, str], Awaitable[None]],
+    ) -> None: ...
+
     def child_session_records(
         self, root_session_id: str
     ) -> tuple[ChildSessionRecord, ...]: ...
@@ -308,6 +345,11 @@ _CHILD_PROCEDURES = frozenset({
     "app_server/session/config/read",
     "app_server/session/plugin/info",
     STOP_PROCESS_PROCEDURE,
+    _EXTERNAL_TURN_START_PROCEDURE,
+    _EXTERNAL_TURN_OUTPUT_PROCEDURE,
+    _EXTERNAL_TURN_TOOL_PROCEDURE,
+    _EXTERNAL_TURN_END_PROCEDURE,
+    _EXTERNAL_TURN_RESULT_PROCEDURE,
 })
 """What a client may ask of a subagent's Session: read it, interrupt its Turn
 and answer its callbacks. Starting, steering or messaging it belongs to its
@@ -383,6 +425,7 @@ class LocalSessionApiTransport:
         self._session = session
         self._children = children
         self._parent = parent
+        self._child_open_lock = asyncio.Lock()
         self._child_transports: dict[str, LocalSessionApiTransport] = {}
         # The Session owns the view from its creation and its Runtime saves it.
         self._view = view
@@ -399,6 +442,7 @@ class LocalSessionApiTransport:
         self._pump: asyncio.Task[None] | None = None
         self._observed_watermark = -1
         self._observed = asyncio.Condition()
+        self._external: ExternalTurnDriver | None = None
         self._publications = 0
         self._closed = False
 
@@ -440,6 +484,7 @@ class LocalSessionApiTransport:
         if self._closed:
             return
         self._closed = True
+        self._release_driver()
         children, self._child_transports = self._child_transports, {}
         for child in children.values():
             await child.close()
@@ -571,6 +616,13 @@ class LocalSessionApiTransport:
             "app_server/session/callback/result": self._callback_result,
             "app_server/session/compact": self._compact,
             "app_server/session/plugin/info": self._plugin_info,
+            "app_server/session/external/lead": self._lead_turn,
+            "app_server/session/external/create": self._external_child_create,
+            _EXTERNAL_TURN_START_PROCEDURE: self._external_turn_start,
+            _EXTERNAL_TURN_OUTPUT_PROCEDURE: self._external_turn_output,
+            _EXTERNAL_TURN_TOOL_PROCEDURE: self._external_turn_tool,
+            _EXTERNAL_TURN_END_PROCEDURE: self._external_turn_end,
+            _EXTERNAL_TURN_RESULT_PROCEDURE: self._external_turn_result,
             _CONFIG_READ_PROCEDURE: self._read_config,
             _CONFIG_WRITE_PROCEDURE: self._write_config,
             STOP_PROCESS_PROCEDURE: self._stop_process,
@@ -834,7 +886,15 @@ class LocalSessionApiTransport:
             return None
         return running
 
-    async def _start_turn(self, params: TurnStartParams) -> TurnStartResponse:
+    async def _lead_turn(self, params: TurnStartParams) -> TurnStartResponse:
+        """An orchestrated root turn. Only the host can request this procedure."""
+        if self._parent is not None or self._children is None:
+            raise ExternalTurnError("Expected a root with subagent support")
+        return await self._start_turn(params, external=True)
+
+    async def _start_turn(
+        self, params: TurnStartParams, *, external: bool = False
+    ) -> TurnStartResponse:
         return await self._start_runtime_turn(
             params.idempotency_key,
             _fingerprint(params.message, params.message_entry_id),
@@ -845,20 +905,32 @@ class LocalSessionApiTransport:
                 idempotency_key=params.idempotency_key,
                 message_entry_id=params.message_entry_id,
             ),
+            external=external,
         )
 
     async def _start_runtime_turn(
-        self, idempotency_key: str | None, fingerprint: str, message: "_RuntimeMessage"
+        self,
+        idempotency_key: str | None,
+        fingerprint: str,
+        message: "_RuntimeMessage",
+        *,
+        external: bool = False,
     ) -> TurnStartResponse:
         # A retried start returns the first reply. The Runtime's own command
         # receipt would replay it under a new Turn ID that never runs.
         key = _turn_start_key(idempotency_key)
         cached = _lookup_receipt(self.view, key)
         if cached is not None:
+            if external and self._parent is None:
+                raise ExternalTurnError("Host turn has already been admitted")
             return TurnStartResponse.model_validate(cached)
         result = cast(Any, await self._session.start_turn(message))
-        _run_after_response(result)
         turn = result.response.turn
+        if external:
+            driver = ExternalTurnDriver(turn.id)
+            self._session.set_external_driver(driver)
+            self._external = driver
+        _run_after_response(result)
         # A client reads the Turn as running once the start returns.
         await self._session.wait_for_turn_admission(turn.id)
         state, last_event_id = await self._settled_state()
@@ -1017,6 +1089,191 @@ class LocalSessionApiTransport:
             )
         )
 
+    def _driver_for(self, turn_id: str) -> ExternalTurnDriver:
+        driver = self._external
+        if driver is None or driver.turn_id != turn_id:
+            raise ExternalTurnError("No matching externally driven turn")
+        return driver
+
+    def _release_driver(self) -> None:
+        if (driver := self._external) is not None:
+            self._external = None
+            self._session.set_external_driver(None)
+            driver.finish()
+
+    async def _external_child_create(
+        self, params: ExternalChildCreateParams
+    ) -> ExternalChildCreateResponse:
+        if self._children is None or self._parent is not None:
+            raise ExternalTurnError("Expected a root with subagent support")
+        target: LocalSessionApiTransport | None = None
+        response: ExternalChildCreateResponse | None = None
+
+        async def prepare(child_id: str, turn_id: str) -> None:
+            nonlocal target, response
+            child = await self._child_transport(
+                child_id, _EXTERNAL_TURN_START_PROCEDURE
+            )
+            if child._external is not None:
+                raise ExternalTurnError("Child already has an external driver")
+            driver = ExternalTurnDriver(turn_id)
+            child._session.set_external_driver(driver)
+            child._external = driver
+            target = child
+            tools: list[ToolDefinition] = []
+            core = child._session.core_config
+            if core and isinstance(
+                core.settings.tools.file_system, RustEnabledFileSystem
+            ):
+                from agere_local_harness.agere._file_tools import ReadFileArgs
+
+                tools.append(
+                    ToolDefinition(
+                        name="read_file",
+                        description="Read a file in the approved workspace.",
+                        input_schema=ReadFileArgs.model_json_schema(),
+                        model_access="direct",
+                    )
+                )
+            response = ExternalChildCreateResponse(
+                child_session_id=child_id, turn_id=turn_id, native_tools=tools
+            )
+
+        try:
+            await self._children.spawn_external_child(
+                self.session_id,
+                params.agent_name,
+                params.agent_type,
+                params.message,
+                (
+                    params.execution_kind or "external",
+                    params.provider_label,
+                    params.purpose,
+                ),
+                prepare,
+            )
+            if response is None:
+                raise ExternalTurnError("No external child was admitted")
+            return response
+        except BaseException:
+            if target is not None:
+                target._release_driver()
+            raise
+
+    async def _external_turn_start(
+        self, params: ExternalTurnStartParams
+    ) -> ExternalTurnStartResponse:
+        parent = self._parent
+        if (
+            parent is None
+            or parent._children is None
+            or not any(
+                record.child_session_id == self.session_id
+                and record.execution_kind is not None
+                for record in parent._children.child_session_records(parent.session_id)
+            )
+        ):
+            raise ExternalTurnError(
+                "External execution requires a registered external child"
+            )
+        message: list[ContentBlock] = [TextContentBlock(text=params.message)]
+        key = f"external:{params.idempotency_key}" if params.idempotency_key else None
+        started = await self._start_runtime_turn(
+            key,
+            _fingerprint(message, None),
+            _RuntimeMessage.of(
+                params.session_id,
+                message,
+                (),
+                idempotency_key=key,
+                message_entry_id=None,
+            ),
+            external=True,
+        )
+        return ExternalTurnStartResponse(
+            turn_id=started.turn.id, last_event_id=started.last_event_id
+        )
+
+    async def _external_turn_output(
+        self, params: ExternalTurnOutputParams
+    ) -> ExternalTurnOutputResponse:
+        self._driver_for(params.turn_id).output(params.text)
+        return ExternalTurnOutputResponse()
+
+    async def _external_turn_tool(
+        self, params: ExternalTurnToolParams
+    ) -> ExternalTurnToolResponse:
+        """Run one typed tool call in the Turn, through the Session's own policy."""
+        waiting = self._driver_for(params.turn_id).submit_tool(
+            ExternalToolCall(
+                call_id=params.call_id, name=params.name, arguments=params.arguments
+            )
+        )
+        result = await waiting
+        return ExternalTurnToolResponse(
+            content=result.content, is_error=result.is_error
+        )
+
+    async def _external_turn_end(
+        self, params: ExternalTurnEndParams
+    ) -> ExternalTurnEndResponse:
+        """End the Turn with ``text``, and wait for it to settle."""
+        self._driver_for(params.turn_id).end(params.text)
+        await self._wait_for_turn_end(params.turn_id)
+        state, _ = await self._settled_state()
+        if (
+            not isinstance(state.latest_turn, CompletedPublicTurn)
+            or state.latest_turn.id != params.turn_id
+        ):
+            raise ExternalTurnError("External turn did not complete")
+        return ExternalTurnEndResponse()
+
+    async def _external_turn_result(
+        self, params: ExternalTurnResultParams
+    ) -> ExternalTurnResultResponse:
+        """Wait for the Turn to end, and answer with its outcome, once."""
+        await self._wait_for_turn_end(params.turn_id)
+        state, _last_event_id = await self._settled_state()
+        latest = state.latest_turn
+        if latest is None or latest.id != params.turn_id:
+            raise ExternalTurnError(
+                f"Turn {params.turn_id} is not this Session's latest Turn"
+            )
+        if isinstance(latest, CompletedPublicTurn):
+            return ExternalTurnResultResponse(
+                status="completed", text=await self._final_answer(params.turn_id)
+            )
+        if isinstance(latest, FailedPublicTurn):
+            return ExternalTurnResultResponse(
+                status="failed", error=latest.error.message
+            )
+        return ExternalTurnResultResponse(status="interrupted")
+
+    async def _final_answer(self, turn_id: str) -> str:
+        """The public text the Turn answered with: its assistant messages."""
+        state, _ = await self._settled_state()
+        rows, _ = self.view.history_rows(state)
+        return "".join(
+            block.text
+            for entry in self.view.resolved(
+                row for row in rows if row.turn_id == turn_id
+            )
+            if isinstance(entry, MessageHistoryEntry) and entry.role == "assistant"
+            for block in entry.content
+            if isinstance(block, TextContentBlock)
+        )
+
+    async def _wait_for_turn_end(self, turn_id: str) -> None:
+        """Wait until ``turn_id`` is no longer the Session's running Turn."""
+        while True:
+            state, _last_event_id = await self._settled_state()
+            latest = state.latest_turn
+            if not isinstance(latest, InProgressPublicTurn) or latest.id != turn_id:
+                return
+            seen = self._publications
+            if not await self._wait_for_publication(seen):
+                return
+
     async def _consume(self, events: AsyncIterator[JsonObject]) -> None:
         try:
             async for raw in events:
@@ -1024,6 +1281,7 @@ class LocalSessionApiTransport:
         except Exception:
             logger.exception("Session API event production stopped")
         finally:
+            self._release_driver()
             await self._log.close()
             # The stream ended or ``close`` stopped it, so no event will wake
             # the requests still waiting for one.
@@ -1038,6 +1296,14 @@ class LocalSessionApiTransport:
                     raw.get("storedHistory"),
                 )
                 self._state = state
+                latest = state.latest_turn
+                if (
+                    self._external is not None
+                    and latest is not None
+                    and latest.id == self._external.turn_id
+                    and not isinstance(latest, InProgressPublicTurn)
+                ):
+                    self._release_driver()
                 payloads = self._producer.state_updated(state)
                 items = self._extensions.state_updated(state, payloads)
             case "callback_requested":
@@ -1056,6 +1322,28 @@ class LocalSessionApiTransport:
                 ]
             case _ if raw.get("type") == CLIENT_TOOL_CALLBACK_RESOLVED:
                 items = [CallbackResolvedEvent.model_validate(_without_type(raw))]
+            case "child_session_registered" if self._children is not None:
+                record = next(
+                    (
+                        entry
+                        for entry in self._children.child_session_records(
+                            self.session_id
+                        )
+                        if entry.child_session_id == raw.get("sessionId")
+                    ),
+                    None,
+                )
+                if record is not None and record.execution_kind:
+                    raw = {
+                        **raw,
+                        "externalExecution": {
+                            "kind": record.execution_kind,
+                            "name": record.agent_name,
+                            "provider": record.provider_label,
+                            "purpose": record.purpose,
+                        },
+                    }
+                items = self._extensions.runtime_event(raw)
             case _:
                 items = self._extensions.runtime_event(raw)
         await self._log.append(items)
@@ -1188,6 +1476,12 @@ class LocalSessionApiTransport:
 
         ``method`` is the procedure the caller is serving, which a refusal names.
         """
+        async with self._child_open_lock:
+            return await self._open_child_transport(session_id, method)
+
+    async def _open_child_transport(
+        self, session_id: str, method: str
+    ) -> "LocalSessionApiTransport":
         children = self._subagents_serving(session_id, method)
         existing = self._child_transports.get(session_id)
         if existing is not None:
@@ -1331,6 +1625,9 @@ class LocalSessionApiTransport:
                     session=session,
                     name=record.agent_name,
                     config_name=record.agent_type,
+                    execution_kind=record.execution_kind,
+                    provider_label=record.provider_label,
+                    purpose=record.purpose,
                     agent_path=agent_path(record.agent_name),
                 )
             )

@@ -298,7 +298,21 @@ class TurnContextInputEntry(ProtocolModel):
         return self.content
 
 
+class CommandRef(ProtocolModel):
+    """The command a prompt's text starts, as the client resolved it.
+
+    Only a claim: the server resolves the text itself against the Session's
+    enabled plugins and refuses a claim that does not match.
+    """
+
+    command_id: str = Field(min_length=1)
+    revision: str = Field(min_length=1)
+
+
 class TurnUserInputEntry(ProtocolModel):
+    command_ref: CommandRef | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     role: Literal["user"] = "user"
     entry_id: str | None = None
     content: list[SessionContentBlock] = Field(min_length=1)
@@ -1417,6 +1431,11 @@ class PublicChildSession(ProtocolModel):
     context_usage: TokenUsage | None = None
     created_at: int
     updated_at: int
+    # Set when the child runs in an external adapter (`acp` today). Absent for a
+    # model subagent, and an older client reads it as one.
+    execution_kind: str | None = None
+    provider_label: str | None = None
+    purpose: str | None = None
 
 
 class PublicQueuedTurn(ProtocolModel):

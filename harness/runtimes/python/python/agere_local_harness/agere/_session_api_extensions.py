@@ -215,7 +215,10 @@ class AgereExtensionProducer:
             session_id = raw.get("sessionId")
             if not isinstance(session_id, str):
                 return []
-            return [AgereExtension(SUBAGENT_REGISTERED, {"sessionId": session_id})]
+            registration: JsonObject = {"sessionId": session_id}
+            if isinstance(execution := raw.get("externalExecution"), dict):
+                registration["externalExecution"] = execution
+            return [AgereExtension(SUBAGENT_REGISTERED, registration)]
         if runtime_type == "notice":
             return [AgereExtension(NOTICE, _without(raw, "type", "eventId"))]
         extension_type = (
@@ -322,6 +325,7 @@ def _without(raw: JsonObject, *keys: str) -> dict[str, JsonValue]:
 
 
 __all__ = [
+    "AGERE_SESSION_READ",
     "AUTHORIZATION_REQUIRED",
     "CALLBACK_DETAILS",
     "NOTICE",
@@ -330,13 +334,12 @@ __all__ = [
     "TOOL_GATE",
     "TURN_DETAILS",
     "TURN_QUEUE_UPDATED",
-    "AGERE_SESSION_READ",
-    "StreamBatch",
-    "StreamEvent",
-    "StreamItem",
     "AgereExtension",
     "AgereExtensionEvent",
     "AgereExtensionProducer",
     "AgereSessionReadParams",
     "AgereSessionReadResponse",
+    "StreamBatch",
+    "StreamEvent",
+    "StreamItem",
 ]

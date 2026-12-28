@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import difflib
@@ -12,25 +12,13 @@ import logging
 from pathlib import Path
 import time
 from typing import Literal, Protocol, cast
+from uuid import uuid4
 
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 from pydantic import JsonValue, ValidationError
 
 from agere_local_harness._deprecated_tools import deprecated_tool_failure
-from agere_local_harness.protocol import (
-    DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES,
-    JsonObject,
-    RustEvent,
-    RustFailTurnEvent,
-    RustHarnessConfig,
-    RustHarnessNotification,
-    RustProtocolError,
-    RustRuntimeBuiltinToolCallAction,
-    RustSubagentNotificationSource,
-    RustToolSucceededEvent,
-    RustToolSuccessResult,
-)
 from agere_local_harness.agere._errors import HarnessStaleTurnError
 from agere_local_harness.agere._observability import (
     add_subagent_active_turns,
@@ -38,11 +26,7 @@ from agere_local_harness.agere._observability import (
     record_subagent_notification_lag,
     record_subagent_operation,
 )
-from agere_local_harness.agere._storage import (
-    ChildStopV1,
-    RuntimeStateV3,
-    sha256_json,
-)
+from agere_local_harness.agere._storage import ChildStopV1, RuntimeStateV3, sha256_json
 from agere_local_harness.agere._subagents._closed_log import (
     ClosedSubagentLog,
     known_child_records,
@@ -127,6 +111,19 @@ from agere_local_harness.agere._subagents._operations import (
     request_digest,
     running_child_count,
     success_output,
+)
+from agere_local_harness.protocol import (
+    DEPRECATED_RUNTIME_BUILTIN_TOOL_NAMES,
+    JsonObject,
+    RustEvent,
+    RustFailTurnEvent,
+    RustHarnessConfig,
+    RustHarnessNotification,
+    RustProtocolError,
+    RustRuntimeBuiltinToolCallAction,
+    RustSubagentNotificationSource,
+    RustToolSucceededEvent,
+    RustToolSuccessResult,
 )
 
 logger = logging.getLogger(__name__)
@@ -1120,7 +1117,13 @@ class SubagentController:
                 return await self._list(), {}
             case "agents.spawn":
                 request = SpawnInput.model_validate(action.call.arguments)
-                return await self._spawn(action, request, receipt)
+                return await self._spawn(
+                    action.action_id,
+                    request,
+                    receipt,
+                    digest=request_digest(action),
+                    call_id=action.call_id,
+                )
             # Deprecated: `subagent.wait` and `subagent.stop` are replay-only;
             # use standalone `wait`. `stop` has no replacement.
             case "subagent.wait":
@@ -1169,11 +1172,45 @@ class SubagentController:
                         )
             return {"agents": agents}
 
+    async def spawn_external_child(
+        self,
+        agent_name: str,
+        agent_type: str | None,
+        message: str,
+        execution: tuple[str, str | None, str | None],
+        prepare: Callable[[str, str], Awaitable[None]],
+    ) -> None:
+        """Admit a host-driven first turn under the normal child limits and receipt."""
+        request = SpawnInput(
+            agentName=agent_name, agentType=agent_type, message=message
+        )
+        operation_key = f"host-spawn:{uuid4().hex}"
+        self._running_operations.add(operation_key)
+        try:
+            output, _ = await self._spawn(
+                operation_key,
+                request,
+                None,
+                digest=sha256_json(request.model_dump(mode="json", by_alias=True)),
+                prepare=prepare,
+                execution=execution,
+            )
+        finally:
+            self._running_operations.discard(operation_key)
+        await self._remove_receipt(operation_key)
+        if output["type"] != "success":
+            raise RuntimeError(f"External child admission failed: {output}")
+
     async def _spawn(
         self,
-        action: RustRuntimeBuiltinToolCallAction,
+        operation_key: str,
         request: SpawnInput,
         receipt: SubagentOperationReceipt | None,
+        *,
+        digest: str,
+        call_id: str | None = None,
+        execution: tuple[str, str | None, str | None] | None = None,
+        prepare: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> tuple[dict[str, JsonValue], dict[str, JsonValue]]:
         async with self._name_locks[request.agent_name], self._turn_admission_lock:
             evicted: ChildSessionRecord | None = None
@@ -1214,7 +1251,7 @@ class SubagentController:
                         ), {}
                     child_id = child_session_id(
                         self._runtime.session_id,
-                        action.action_id,
+                        operation_key,
                         state.next_operation_sequence,
                     )
                     command = ChildGenerationRef(
@@ -1223,7 +1260,7 @@ class SubagentController:
                     target = SpawnTarget(
                         child_session_id=child_id,
                         command=command,
-                        child_command_id=f"{action.action_id}:start",
+                        child_command_id=f"{operation_key}:start",
                     )
                     state.children[request.agent_name] = ChildSessionRecord(
                         agent_name=request.agent_name,
@@ -1233,13 +1270,18 @@ class SubagentController:
                             request.instructions if request.agent_type is None else None
                         ),
                         child_session_id=child_id,
-                        spawn_action_id=action.action_id,
-                        spawn_request_digest=request_digest(action),
+                        execution_kind=execution[0] if execution else None,
+                        provider_label=execution[1] if execution else None,
+                        purpose=execution[2] if execution else None,
+                        spawn_action_id=operation_key,
+                        spawn_request_digest=digest,
                         template_digest=binding.template_digest,
                         policy_ceiling_digest=binding.policy_ceiling_digest,
                         state=ReservedChild(),
                     )
-                    _add_receipt(state, action, request.agent_name, target)
+                    _add_operation_receipt(
+                        state, operation_key, digest, request.agent_name, target
+                    )
                     if evicted is not None:
                         # Closed in the spawn's own commit; its store stays for
                         # usage and transcripts until the Session tree is deleted.
@@ -1252,10 +1294,12 @@ class SubagentController:
                 receipt_state = _active_receipt(receipt)
             if evicted is not None:
                 await self._unload_evicted_child(evicted)
-            output = await self._resume_spawn(action, request, receipt_state)
+            output = await self._resume_spawn(
+                operation_key, request, receipt_state, prepare
+            )
             annotations = (
-                self._spawn_annotations(request.agent_name, action.call_id)
-                if output["type"] == "success"
+                self._spawn_annotations(request.agent_name, call_id)
+                if call_id is not None and output["type"] == "success"
                 else {}
             )
             return output, annotations
@@ -1273,9 +1317,10 @@ class SubagentController:
 
     async def _resume_spawn(
         self,
-        action: RustRuntimeBuiltinToolCallAction,
+        operation_key: str,
         request: SpawnInput,
         receipt_state: ActiveSubagentReceiptState,
+        prepare: Callable[[str, str], Awaitable[None]] | None,
     ) -> dict[str, JsonValue]:
         replay = _terminal_receipt_output(receipt_state)
         if replay is not None:
@@ -1292,22 +1337,24 @@ class SubagentController:
         child = await self._open_current_child(request.agent_name)
         if isinstance(receipt_state, PreparedReceipt):
             try:
+                if prepare is not None:
+                    await prepare(target.child_session_id, target.command.turn_id)
                 admission = await self._child_host.start_child_turn(
                     child,
                     message=request.message,
                     target=target,
-                    operation_key=action.action_id,
+                    operation_key=operation_key,
                 )
             except Exception as exc:
                 return await self._fail_spawn(
-                    action.action_id, request.agent_name, target, exc
+                    operation_key, request.agent_name, target, exc
                 )
             if (
                 admission.target != target
                 or admission.turn_id != target.command.turn_id
             ):
                 return await self._fail_spawn(
-                    action.action_id,
+                    operation_key,
                     request.agent_name,
                     target,
                     RuntimeError("child rejected its initial Turn identity"),
@@ -1318,15 +1365,15 @@ class SubagentController:
                     active=target.command
                 )
                 _set_receipt_state(
-                    state, action.action_id, ChildCommandAcceptedReceipt(target=target)
+                    state, operation_key, ChildCommandAcceptedReceipt(target=target)
                 )
                 await self._commit(state)
         await self._child_host.acknowledge_child_command(
-            child, operation_key=action.action_id
+            child, operation_key=operation_key
         )
         result = success_output()
         await self._finish_receipt(
-            action.action_id, SucceededReceipt(target=target, result=result)
+            operation_key, SucceededReceipt(target=target, result=result)
         )
         self._ensure_watcher(request.agent_name, target.command)
         return result
@@ -1444,6 +1491,14 @@ class SubagentController:
                     child = self._require_child(request.agent_name)
                     if not child_is_sendable(child):
                         return error_output(child_unavailable_failure(child))
+                    if child.execution_kind is not None:
+                        return error_output(
+                            failure(
+                                "external_child",
+                                "Only the host can drive this child",
+                                retryable=False,
+                            )
+                        )
                     if not allow_steer and isinstance(child.state, RunningChild):
                         return error_output(
                             failure(
@@ -2774,6 +2829,10 @@ def _target_generation(target: CloseIdleTarget | CloseRunningTarget) -> int | No
 def _queue_outcome_notification(
     state: SubagentRuntimeState, child: ChildSessionRecord, outcome: ChildTurnOutcome
 ) -> None:
+    # The external host owns the handoff. Enqueuing another model message
+    # would trigger an extra completion after the orchestrator's final step.
+    if child.execution_kind is not None:
+        return
     if child.last_notified_generation >= outcome.generation:
         return
     if any(

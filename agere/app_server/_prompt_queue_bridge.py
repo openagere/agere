@@ -89,6 +89,7 @@ class QueueBridge:
     async def start_queued_turn(self, item: QueuedItem, key: str) -> StartedTurn:
         entry = _user_entry(item)
         params = TurnStartParams(
+            command_ref=entry.command_ref,
             idempotency_key=key,
             session_id=self.adapter.session_id,
             message=agere_content_blocks(entry.content),
@@ -127,6 +128,11 @@ class QueueBridge:
         self, item: QueuedItem, *, expected_turn_id: str, key: str
     ) -> None:
         entry = _user_entry(item)
+        if entry.command_ref is not None:
+            raise SessionBackendError(
+                ProtocolErrorCode.INVALID_PARAMS,
+                "A plugin command requires its own turn",
+            )
         params = TurnSteerParams(
             idempotency_key=key,
             session_id=self.adapter.session_id,

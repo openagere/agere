@@ -1445,6 +1445,48 @@ elsewhere starts afresh), one per account for a library plugin. It is kept
 between sessions, restarts and updates, and when the plugin is turned off or
 removed or the user signs out. Sessions running at the same time share it.
 
+### Plugin Agent Execution Bindings (ACP children)
+
+An agent TOML may declare an optional `[execution]` table, which turns that
+subagent into a command the host runs in an external adapter instead of a
+model:
+
+```toml
+schema_version = 1
+agent_type = "subagent"
+display_name = "AGY"
+description = "Plans from Agere's verified context, and reviews read-only"
+
+[execution]
+kind = "acp"
+adapter = "agy"
+command = "agy"
+plan_mode = "plan"
+purposes = ["plan", "review"]
+```
+
+- `adapter` names an approved adapter of the host, never a program of its own:
+  the host resolves it to the program and fixed arguments it may start (today
+  `agy` → `agy acp`). `command` is the entry word, without its slash; the host
+  registers `/<command>` and `/<command> plan` for the session and lists
+  them in `commands/list` with a `commandId` and a `revision` (the plugin's
+  content digest). A command is only started from the user's own typed text or
+  a matching client reference, never from injected messages, quotes or code blocks.
+- The local Session API handles explicit text commands and preserves the plugin
+  ID and revision on queued prompts. Only an approved adapter can run. The
+  host excludes execution-bound agents from the model's delegation list.
+- Configure AGERE_ACP_AGY_RUNNER before starting the server. It names the
+  absolute path to an isolated launcher outside the workspace. The host
+  passes the fixed acp argument and uses a temporary working directory.
+  The launcher is responsible for process isolation.
+- Both /agy and /agy plan currently return a read-only plan. The host checks
+  up to four project files, displays the brief and asks once before sharing.
+  The grant includes full reads of the listed file versions. A changed file
+  requires fresh investigation. The adapter needs plan mode and HTTP MCP.
+- The user can cancel the ACP child. Starting implementation or reviewing
+  changes needs a separate request. There is no automatic restart of a
+  planning process. Disable the plugin and reload to remove its entry.
+
 ### Foreign Plugin Formats
 
 Agere also adapts non-native plugin formats:

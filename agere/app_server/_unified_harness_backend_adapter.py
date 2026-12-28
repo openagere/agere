@@ -210,6 +210,15 @@ from agere.app_server._open_options import (
 )
 from agere.app_server._open_sessions import OpenSessions
 from agere.app_server._patch import apply_json_patch, make_json_patch
+from agere.app_server._plugin_commands import (
+    CommandBindingRefused,
+    PluginCommand,
+    TypedCommand,
+    check_command_binding,
+    legacy_command_hint,
+    plugin_commands,
+    typed_command,
+)
 from agere.app_server._plugin_mcp import PluginMCPCatalog
 from agere.app_server._plugin_mention import (
     MentionedPlugin,
@@ -760,6 +769,7 @@ from agere.app_server.protocol import (
     CallbackResultParams,
     CallbackResultResponse,
     ChildSessionUpdatedParams,
+    CommandRef,
     ConfigEffectiveReadParams,
     ConfigFieldsReadParams,
     ConfigFieldsReadResponse,
@@ -10049,6 +10059,9 @@ class _ChildIdentity:
     # The name the spawn gave the child, which its agent path ends with; None
     # until the spawn's arguments have streamed.
     agent_name: str | None
+    execution_kind: str | None = None
+    provider_label: str | None = None
+    purpose: str | None = None
 
 
 def _check_saved_models(before: AgereConfigSchema, after: AgereConfigSchema) -> None:
@@ -10708,6 +10721,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         self._parked_compactions: dict[str, str] = {}
         # Requests parked again behind a turn other than the one that made them.
         self._inherited_compactions: set[str] = set()
+        self._planning_tasks: set[asyncio.Task[None]] = set()
         self._compaction_tasks: set[asyncio.Task[None]] = set()
         self._owed_since: float | None = None
         self._observing_turn_ends_for_actions = False
@@ -16288,10 +16302,66 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 ]:
                     del self._questions_on_start[key]
 
+    def session_plugin_commands(self) -> tuple[PluginCommand, ...]:
+        """The commands this Session's enabled plugin agents declare."""
+        resolution = self._plugins.materialized.resolution
+        commands, issues = plugin_commands(resolution.agents, resolution.plugins)
+        for issue in issues:
+            logger.warning("Plugin command refused: %s", issue)
+        return commands
+
+    def _reject_busy_plugin_command(self, text: str) -> None:
+        if text.lstrip().startswith("/") and typed_command(
+            text, self.session_plugin_commands()
+        ):
+            raise RequestFailure(
+                ProtocolErrorCode.INVALID_PARAMS,
+                "Start a plugin command as a new turn when idle.",
+            )
+
+    def _check_command_binding(self, params: TurnStartParams) -> TypedCommand | None:
+        """Refuse a command binding this Session's own resolution does not back.
+
+        The client's ``commandRef`` is only a claim: the text is resolved here
+        against the Session's enabled plugins, so a menu entry and a typed text
+        start the same command, and a claim that drifted is refused before any
+        work is queued or sent.
+        """
+        text = "\n".join(
+            block.text
+            for block in params.message
+            if isinstance(block, TextContentBlock)
+        )
+        ref = params.command_ref
+        if ref is None and not text.lstrip().startswith("/"):
+            return None
+        commands = self.session_plugin_commands()
+        if not params.injected and (hint := legacy_command_hint(text, commands)):
+            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, hint)
+        try:
+            return check_command_binding(
+                text,
+                (ref.command_id, ref.revision) if ref is not None else None,
+                commands,
+                injected=params.injected,
+            )
+        except CommandBindingRefused as exc:
+            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
+
     async def start_turn(
         self, params: TurnStartParams
     ) -> SessionBackendResult[TurnStartResponse]:
         params = await self._with_the_input_the_runtime_removed(params)
+        command = self._check_command_binding(params)
+        if command is not None and (
+            self._handed_task_pending
+            or params.user_display_content is not None
+            or any(not isinstance(block, TextContentBlock) for block in params.message)
+        ):
+            raise RequestFailure(
+                ProtocolErrorCode.INVALID_PARAMS,
+                "Planning requires a direct text command",
+            )
         handed_task = self._handed_task_pending
         hops_before = self._message_hops
         if handed_task:
@@ -16313,7 +16383,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 params = self._with_starting_title(params, starting_title)
             with self._owing_reply_on_start(started_by):
                 try:
-                    result = await self._start_turn(params, content_meta=content_meta)
+                    result = await self._start_turn(
+                        params, content_meta=content_meta, plugin_command=command
+                    )
                 except BaseException:
                     # A refused start leaves the running turn its hops.
                     self._message_hops = hops_before
@@ -16702,6 +16774,60 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             }
         )
 
+    def _can_defer_first_turn(self) -> bool:
+        return (
+            self._turns_deferred is not None
+            and not self._deferred_turn_claimed
+            and not self._setup_abandoned
+            and self._deferred_turns is not None
+            and self._session.ephemeral
+        )
+
+    async def _stop_plans(self) -> None:
+        if self._planning_tasks:
+            pending_plans = tuple(self._planning_tasks)
+            for plan in pending_plans:
+                plan.cancel()
+            await asyncio.gather(*pending_plans, return_exceptions=True)
+
+    async def _start_plan(
+        self, params: TurnStartParams, plugin_command: TypedCommand
+    ) -> CommandResult[StartedTurn]:
+        from agere.app_server._acp_children._workflow import PlanningTurn, runner_for
+        from agere.app_server._session_api_commands import SessionApiCommands
+
+        if (
+            not isinstance(self._commands, SessionApiCommands)
+            or self.runtime_host.runtime_type == "target"
+            or plugin_command.command not in self.session_plugin_commands()
+        ):
+            raise RequestFailure(
+                ProtocolErrorCode.INVALID_PARAMS,
+                "Planning requires a current local Session API binding",
+            )
+        workspace = self._cwd_path()
+        try:
+            runner = await asyncio.to_thread(runner_for, plugin_command, workspace)
+        except (OSError, ValueError) as exc:
+            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
+        plan = PlanningTurn(
+            plugin_command,
+            workspace,
+            runner,
+            self.session_id,
+            self._commands.transport.request,
+            lambda: (
+                not self._closed
+                and workspace == self._cwd_path()
+                and plugin_command.command in self.session_plugin_commands()
+            ),
+        )
+        result = await harness_call(self._commands.start_turn(params, external=True))
+        task = asyncio.create_task(plan.run(result.response.id))
+        self._planning_tasks.add(task)
+        task.add_done_callback(self._planning_tasks.discard)
+        return result
+
     async def _start_turn(
         self,
         params: TurnStartParams,
@@ -16709,6 +16835,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         prepared: bool = False,
         source: TurnStartSource = "client",
         content_meta: JsonObject | None = None,
+        plugin_command: TypedCommand | None = None,
     ) -> SessionBackendResult[TurnStartResponse]:
         """``content_meta`` lands on the turn's first content block: which
         session handed it over, for one whose display content is its own.
@@ -16729,13 +16856,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         # A failed preparation publishes its own worktree entry. Taking the
         # deferred path afterwards would publish that failure a second time,
         # including when turn/start runs during the failure notify.
-        if (
-            self._turns_deferred is not None
-            and not self._deferred_turn_claimed
-            and not self._setup_abandoned
-            and self._deferred_turns is not None
-            and self._session.ephemeral
-        ):
+        if plugin_command is None and self._can_defer_first_turn():
             self._deferred_turn_claimed = True
             try:
                 return await self._start_deferred_turn(
@@ -16789,7 +16910,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             self._turn_starts.admit(),
             self._admitted_turn_start(source, injected=params.injected) as ahead,
         ):
-            if source == "queue":
+            if plugin_command is not None:
+                result = await self._start_plan(params, plugin_command)
+            elif source == "queue":
                 if self._closed:
                     raise TurnStartRefused
                 result = await self._start_runtime_turn_uninterruptible(params)
@@ -16850,6 +16973,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         prepared: bool,
         source: TurnStartSource = "client",
         content_meta: JsonObject | None = None,
+        plugin_command: TypedCommand | None = None,
     ) -> SessionBackendResult[TurnStartResponse]:
         deferred_turns = self._deferred_turns
         if deferred_turns is None:
@@ -17801,10 +17925,19 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
     async def start_queued_turn_params(self, params: TurnStartParams) -> str:
         if self._closed:
             raise TurnStartRefused
+        command = (
+            self._check_command_binding(params)
+            if params.command_ref is not None
+            else None
+        )
+        if command is None:
+            self._reject_busy_plugin_command(_text_from_blocks(params.message))
         with self._claim_starting_title() as starting_title:
             if starting_title is not None:
                 params = self._with_starting_title(params, starting_title)
-            result = await self._start_turn(params, prepared=True, source="queue")
+            result = await self._start_turn(
+                params, prepared=True, source="queue", plugin_command=command
+            )
             if starting_title is not None:
                 self._starting_title_pending = None
         if result.after_response is not None:
@@ -18541,6 +18674,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
     async def steer_turn(
         self, params: TurnSteerParams
     ) -> SessionBackendResult[TurnSteerResponse]:
+        self._reject_busy_plugin_command(_text_from_blocks(params.message))
         self._message_hops = 0
         self._require_model_owned_root(params.session_id)
         params, report = await self._prepared_turn_params(
@@ -20450,9 +20584,8 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         # Not awaited: the client may close this session while archiving it.
         if self._self_archive_task is not None:
             self._self_archive_task.cancel()
-        for task in tuple(self._compaction_tasks):
-            task.cancel()
-        for task in tuple(self._callback_releases):
+        await self._stop_plans()
+        for task in (*self._compaction_tasks, *self._callback_releases):
             task.cancel()
         if self._closed:
             return
@@ -21217,10 +21350,60 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             )
         ), InputReport(plugin_mention=mention, skill_calls=calls)
 
+    def _pin_plugin_command[
+        ParamsT: TurnEnqueueParams | TurnQueueEditSaveParams | TurnQueueReplaceParams
+    ](self, params: ParamsT) -> ParamsT | None:
+        entry = params.entries[-1]
+        if not isinstance(entry, TurnUserInputEntry):
+            return None
+        ref = entry.command_ref
+        text = _text_from_session_blocks(entry.content)
+        if ref is None and not text.lstrip().startswith("/"):
+            return None
+        injected = isinstance(params, TurnEnqueueParams) and params.from_session
+        commands = self.session_plugin_commands()
+        if not injected and (hint := legacy_command_hint(text, commands)):
+            raise SessionBackendError(ProtocolErrorCode.INVALID_PARAMS, hint)
+        try:
+            typed = check_command_binding(
+                text,
+                (ref.command_id, ref.revision) if ref else None,
+                commands,
+                injected=injected,
+            )
+        except CommandBindingRefused as exc:
+            raise SessionBackendError(
+                ProtocolErrorCode.INVALID_PARAMS, str(exc)
+            ) from exc
+        if typed is None:
+            return None
+        if (
+            self._prompt_queue is None
+            or self.runtime_host.runtime_type == "target"
+            or len(params.entries) != 1
+            or entry.annotations.agere_user_display_content is not None
+            or any(
+                not isinstance(block, SessionTextContentBlock)
+                for block in entry.content
+            )
+        ):
+            raise SessionBackendError(
+                ProtocolErrorCode.INVALID_PARAMS,
+                "Planning requires direct text and the local Session API",
+            )
+        binding = CommandRef(
+            command_id=typed.command.command_id, revision=typed.command.revision
+        )
+        return params.model_copy(
+            update={"entries": [entry.model_copy(update={"command_ref": binding})]}
+        )
+
     async def _prepared_queue_params[
         ParamsT: TurnEnqueueParams | TurnQueueEditSaveParams | TurnQueueReplaceParams
     ](self, params: ParamsT) -> tuple[ParamsT, InputReport]:
-        """As ``_prepared_turn_params``, for a queue entry."""
+        """Prepare a queue entry, preserving its original command identity."""
+        if (bound := self._pin_plugin_command(params)) is not None:
+            return bound, InputReport()
         try:
             params = await self._with_described_image_entries(params)
         except ValueError as exc:
@@ -21590,6 +21773,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 agent_type=record.agent_type or "subagent",
                 spawned_at=session.created_at,
                 agent_name=record.agent_name,
+                execution_kind=record.execution_kind,
+                provider_label=record.provider_label,
+                purpose=record.purpose,
             )
         # The child's spawn entry, when the history holds it, names it again.
         self._child_metadata_history = ()
@@ -21609,6 +21795,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             agent_type=record.agent_type or "subagent",
             spawned_at=state.session.created_at,
             agent_name=record.agent_name,
+            execution_kind=record.execution_kind,
+            provider_label=record.provider_label,
+            purpose=record.purpose,
         )
 
     async def _read_child_page(self, child_id: str) -> PublicSessionState:
@@ -22401,6 +22590,25 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             self._child_history_projections.pop(child_id, None)
             self._entry_dumps.pop(child_id, None)
 
+    def _observe_external_registration(
+        self, child_id: str, execution: Mapping[str, object], created_at: int
+    ) -> None:
+        name = execution.get("name")
+        kind = execution.get("kind")
+        if not isinstance(name, str) or not isinstance(kind, str):
+            return
+        provider = execution.get("provider")
+        purpose = execution.get("purpose")
+        self._child_identities[child_id] = _ChildIdentity(
+            name=name,
+            agent_type="generic",
+            agent_name=name,
+            spawned_at=created_at,
+            execution_kind=kind,
+            provider_label=provider if isinstance(provider, str) else None,
+            purpose=purpose if isinstance(purpose, str) else None,
+        )
+
     def _observe_listed_children(self, items: Sequence[SubagentSession]) -> None:
         """Name each subagent of a Session without a Host from its listing.
 
@@ -22408,9 +22616,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         spawn entry names a subagent: its ``subagents/list`` item does. The
         Session API stream calls this after each listing.
         """
-        if self._host is not None:
-            return
         for item in items:
+            if self._host is not None and item.execution_kind is None:
+                continue
             child_id = item.session.id
             if child_id in self._child_identities:
                 continue
@@ -22420,6 +22628,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 agent_type=item.config_name or "generic",
                 spawned_at=item.session.created_at,
                 agent_name=item.name,
+                execution_kind=item.execution_kind,
+                provider_label=item.provider_label,
+                purpose=item.purpose,
             )
 
     def _gone_child_ids(self) -> frozenset[str]:
@@ -22469,6 +22680,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             context_usage=session.context_usage,
             created_at=session.created_at,
             updated_at=max(session.updated_at, stopped_at or 0),
+            execution_kind=identity.execution_kind if identity else None,
+            provider_label=identity.provider_label if identity else None,
+            purpose=identity.purpose if identity else None,
         )
 
     def _gone_from_memory(self, child_ids: set[str]) -> frozenset[str] | None:
@@ -24780,7 +24994,7 @@ def _harness_replace_params(
     )
 
 
-def _text_from_blocks(blocks: list[ContentBlock]) -> str:
+def _text_from_blocks(blocks: Sequence[ContentBlock]) -> str:
     return "\n\n".join(
         block.text for block in blocks if isinstance(block, TextContentBlock)
     )

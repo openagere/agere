@@ -13,6 +13,79 @@ import time
 from typing import Literal, Protocol
 
 from agere_local_harness._native import process_tools_timeout_advice
+from agere_local_harness.agere._completion import execute_completion, request_route
+from agere_local_harness.agere._external_turn import ExternalTurnDriver
+from agere_local_harness.agere._file_tools import execute_file_tool
+from agere_local_harness.agere._hook_matcher import qualified_tool_name
+from agere_local_harness.agere._mcp_apps import MCPAppToolDenied
+from agere_local_harness.agere._paths import PRIVATE_DIRECTORY_MODE, is_windows
+from agere_local_harness.agere._permissions import (
+    ALWAYS_ASK,
+    PermissionOutcome,
+    approval_mode,
+)
+from agere_local_harness.agere._projection import (
+    APPROVAL_META_KEY,
+    APPROVAL_NOTE_META_KEY,
+    SMART_APPROVE_META_KEY,
+    public_notice_entry,
+)
+from agere_local_harness.agere._protected_paths import (
+    _WRITE_TOOLS,
+    protected_target,
+    protected_write_reason,
+)
+from agere_local_harness.agere._request_origin import (
+    JudgedRequest,
+    RequestInForce,
+    conversation_facts,
+    judged_request,
+)
+from agere_local_harness.agere._request_size import ToolCatalogue
+from agere_local_harness.agere._runtime import (
+    USER_QUESTION_GROUP,
+    USER_QUESTION_TOOL,
+    ActionExecutor,
+)
+from agere_local_harness.agere._runtime_config import (
+    CompletionDeltaSink,
+    LocalRuntimeAdapterConfig,
+    ProviderRetrySink,
+    ToolApprovalMode,
+    ToolOutputSink,
+)
+from agere_local_harness.agere._sandbox import (
+    SANDBOX_UNAVAILABLE_CODE,
+    SandboxUnavailableError,
+)
+from agere_local_harness.agere._saved_outputs import SavedOutputs, build_saved_outputs
+from agere_local_harness.agere._session_metadata import SessionMetadata
+from agere_local_harness.agere._shell_tools import ShellSession, execute_shell_tool
+from agere_local_harness.agere._shown_context import show_context
+from agere_local_harness.agere._skill_tools import execute_skill_tool
+from agere_local_harness.agere._smart_approve import (
+    CLASSIFIER_PROMPT_VERSION,
+    DEFAULT_SMART_APPROVE_MODEL,
+    ClassificationTier,
+    ClassificationVerdict,
+    ClassifierFactory,
+    RiskClassificationResult,
+    build_classification_request,
+    classified_arguments,
+    classify_tool_call,
+    project_checkouts,
+)
+from agere_local_harness.agere._tool_policy import (
+    ToolPolicy,
+    ToolPolicyAllow,
+    ToolPolicyAskUser,
+    ToolPolicyCall,
+    ToolPolicyDecision,
+    ToolPolicyDeny,
+    ToolPolicyRules,
+    ToolPolicySettlement,
+    call_key,
+)
 from agere_local_harness.protocol import (
     RustAcceptCandidate,
     RustAction,
@@ -73,87 +146,6 @@ from agere_local_harness.protocol import (
     RustToolSucceededEvent,
 )
 from agere_local_harness.session_protocol import JsonObject
-from agere_local_harness.agere._completion import (
-    execute_completion,
-    request_route,
-)
-from agere_local_harness.agere._file_tools import execute_file_tool
-from agere_local_harness.agere._hook_matcher import qualified_tool_name
-from agere_local_harness.agere._mcp_apps import MCPAppToolDenied
-from agere_local_harness.agere._paths import PRIVATE_DIRECTORY_MODE, is_windows
-from agere_local_harness.agere._permissions import (
-    ALWAYS_ASK,
-    PermissionOutcome,
-    approval_mode,
-)
-from agere_local_harness.agere._projection import (
-    APPROVAL_META_KEY,
-    APPROVAL_NOTE_META_KEY,
-    SMART_APPROVE_META_KEY,
-    public_notice_entry,
-)
-from agere_local_harness.agere._protected_paths import (
-    _WRITE_TOOLS,
-    protected_target,
-    protected_write_reason,
-)
-from agere_local_harness.agere._request_origin import (
-    JudgedRequest,
-    RequestInForce,
-    conversation_facts,
-    judged_request,
-)
-from agere_local_harness.agere._request_size import ToolCatalogue
-from agere_local_harness.agere._runtime import (
-    USER_QUESTION_GROUP,
-    USER_QUESTION_TOOL,
-    ActionExecutor,
-)
-from agere_local_harness.agere._runtime_config import (
-    CompletionDeltaSink,
-    LocalRuntimeAdapterConfig,
-    ProviderRetrySink,
-    ToolApprovalMode,
-    ToolOutputSink,
-)
-from agere_local_harness.agere._sandbox import (
-    SANDBOX_UNAVAILABLE_CODE,
-    SandboxUnavailableError,
-)
-from agere_local_harness.agere._saved_outputs import (
-    SavedOutputs,
-    build_saved_outputs,
-)
-from agere_local_harness.agere._session_metadata import SessionMetadata
-from agere_local_harness.agere._shell_tools import (
-    ShellSession,
-    execute_shell_tool,
-)
-from agere_local_harness.agere._shown_context import show_context
-from agere_local_harness.agere._skill_tools import execute_skill_tool
-from agere_local_harness.agere._smart_approve import (
-    CLASSIFIER_PROMPT_VERSION,
-    DEFAULT_SMART_APPROVE_MODEL,
-    ClassificationTier,
-    ClassificationVerdict,
-    ClassifierFactory,
-    RiskClassificationResult,
-    build_classification_request,
-    classified_arguments,
-    classify_tool_call,
-    project_checkouts,
-)
-from agere_local_harness.agere._tool_policy import (
-    ToolPolicy,
-    ToolPolicyAllow,
-    ToolPolicyAskUser,
-    ToolPolicyCall,
-    ToolPolicyDecision,
-    ToolPolicyDeny,
-    ToolPolicyRules,
-    ToolPolicySettlement,
-    call_key,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -876,6 +868,14 @@ class _LocalActionState:
         self._project_roots: list[str] = []
         self._refresh_project_roots()
         self._before_model_step: Callable[[], Awaitable[None]] | None = None
+        # The host's driver of this Session's externally driven Turns, when a
+        # host drives one: its model steps are answered by the host, not a
+        # model.
+        self._external_driver: ExternalTurnDriver | None = None
+
+    def set_external_driver(self, driver: ExternalTurnDriver | None) -> None:
+        """Drive this Session's model steps from ``driver``, or from its model."""
+        self._external_driver = driver
 
     def bind_pending_model_input(
         self, pending: Callable[[], Sequence[RustMessage]]
@@ -1171,12 +1171,12 @@ class _LocalActionState:
 
     async def execute(self, action: RustAction) -> RustEvent:
         try:
-            return await self._execute(action)
+            event = await self._execute(action)
         except SandboxUnavailableError as error:
             # Reported to the model, a lost sandbox would only be retried.
             if isinstance(action, RustLLMCallAction):
                 raise
-            return RustFailTurnEvent(
+            event = RustFailTurnEvent(
                 action_id=action.action_id,
                 expected_turn_id=action.turn_id,
                 error=RustProtocolError(
@@ -1186,6 +1186,9 @@ class _LocalActionState:
                     details=None,
                 ),
             )
+        if self._external_driver is not None:
+            self._external_driver.record_result(event)
+        return event
 
     async def _execute(self, action: RustAction) -> RustEvent:  # noqa: PLR0911, PLR0912 - one branch and return per action kind
         if isinstance(action, RustLLMCallAction):
@@ -1193,6 +1196,12 @@ class _LocalActionState:
             if self._before_model_step is not None and action.purpose == "agent":
                 await self._before_model_step()
             self._apply_model_input(action)
+            if (
+                (driver := self._external_driver) is not None
+                and action.purpose == "agent"
+                and driver.turn_id == action.turn_id
+            ):
+                return await driver.complete(action, self._delta_sink)
             config = self._config
             if self._model_execution_sink is not None:
                 try:

@@ -60,6 +60,10 @@ from agere.core.plugins._compatibility import (
 from agere.core.plugins._content import digest_plugin_tree
 from agere.core.plugins._diagnostics import PluginDiagnosticCode
 from agere.core.plugins._enablement import is_plugin_enabled
+from agere.core.plugins._execution import (
+    APPROVED_EXECUTION_ADAPTERS,
+    PluginAgentExecution,
+)
 from agere.core.plugins._foreign import OpenCodePluginAdapter
 from agere.core.plugins._kimi import KimiPluginAdapter
 from agere.core.skills.models import (
@@ -366,6 +370,32 @@ class _PluginAgentToolConfig(BaseModel):
         return value
 
 
+class _PluginAgentExecutionDocument(BaseModel):
+    """How an agent is executed by an external adapter instead of a model.
+
+    ``adapter`` names an approved adapter, not a program: the host resolves it
+    to what it may start. ``command`` is the user's entry word, without its
+    slash.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["acp"]
+    adapter: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9-]*$")
+    command: str = Field(min_length=1, max_length=32, pattern=r"^[a-z][a-z0-9-]*$")
+    plan_mode: str | None = Field(default=None, min_length=1, max_length=64)
+    purposes: list[Literal["plan", "review"]] = Field(
+        default_factory=list, max_length=8
+    )
+
+    @field_validator("purposes")
+    @classmethod
+    def reject_duplicate_purposes(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("execution purposes cannot contain duplicates")
+        return value
+
+
 class _PluginAgentDocument(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -381,6 +411,15 @@ class _PluginAgentDocument(BaseModel):
     tools: dict[str, _PluginAgentToolConfig] = Field(
         default_factory=dict, max_length=128
     )
+    execution: _PluginAgentExecutionDocument | None = None
+
+    @model_validator(mode="after")
+    def reject_model_with_execution(self) -> _PluginAgentDocument:
+        if self.execution is not None and self.active_model is not None:
+            raise ValueError(
+                "an agent with an execution binding cannot also set active_model"
+            )
+        return self
 
     @field_validator("enabled_tools", "disabled_tools")
     @classmethod
@@ -659,6 +698,8 @@ class PluginAgentDefinition:
     source_name: str
     source_file: Path
     profile: AgentProfile
+    # Set when the agent runs in an external adapter instead of a model.
+    execution: PluginAgentExecution | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1895,7 +1936,7 @@ class PluginResolver:
             )
         return tuple(definitions)
 
-    def _load_agents(
+    def _load_agents(  # noqa: PLR0912 - one branch per agent file the plugin declares
         self, plugin: PluginDescriptor, extension: _AgerePluginExtension | None
     ) -> tuple[PluginAgentDefinition, ...]:
         if extension is None:
@@ -1919,6 +1960,7 @@ class PluginResolver:
             return ()
 
         definitions: list[PluginAgentDefinition] = []
+        commands: set[str] = set()
         for child in children:
             if len(definitions) >= _MAX_PLUGIN_AGENTS:
                 self._issues.append(
@@ -1963,6 +2005,11 @@ class PluginResolver:
                 )
                 continue
             name = f"{plugin.component_prefix}:{child.stem}"
+            execution, disabled = self._resolve_agent_execution(
+                plugin, source_file, document, commands
+            )
+            if disabled:
+                continue
             overrides: dict[str, object] = {}
             if document.active_model is not None:
                 overrides["active_model"] = document.active_model
@@ -2012,9 +2059,69 @@ class PluginResolver:
                     source_name=child.stem,
                     source_file=source_file,
                     profile=profile,
+                    execution=execution,
                 )
             )
         return tuple(definitions)
+
+    def _resolve_agent_execution(
+        self,
+        plugin: PluginDescriptor,
+        source_file: Path,
+        document: _PluginAgentDocument,
+        commands: set[str],
+    ) -> tuple[PluginAgentExecution | None, bool]:
+        """The agent's execution binding, and whether the agent is disabled.
+
+        An agent without a binding answers ``(None, False)``; an unusable one
+        records its diagnostic and answers ``(None, True)``, so the agent is
+        dropped instead of falling back to a model.
+        """
+        binding = document.execution
+        if binding is None:
+            return None, False
+        adapter = APPROVED_EXECUTION_ADAPTERS.get(binding.adapter)
+        if adapter is None:
+            self._issues.append(
+                PluginConfigIssue(
+                    file=source_file,
+                    message=(
+                        f"Unknown execution adapter {binding.adapter!r}; the agent"
+                        " is disabled"
+                    ),
+                    code="plugin.agent.unknown_adapter",
+                    source_format=plugin.source_format,
+                    component="agent",
+                )
+            )
+            return None, True
+        if binding.command in commands:
+            self._issues.append(
+                PluginConfigIssue(
+                    file=source_file,
+                    message=(
+                        f"Command {binding.command!r} is already declared by"
+                        " another agent of this plugin"
+                    ),
+                    code="plugin.agent.duplicate_command",
+                    source_format=plugin.source_format,
+                    component="agent",
+                )
+            )
+            return None, True
+        commands.add(binding.command)
+        return (
+            PluginAgentExecution(
+                kind=binding.kind,
+                adapter=adapter.name,
+                command=binding.command,
+                program=adapter.program,
+                arguments=adapter.arguments,
+                plan_mode=binding.plan_mode,
+                purposes=tuple(binding.purposes),
+            ),
+            False,
+        )
 
     def _load_libraries(
         self, plugin: PluginDescriptor, extension: _AgerePluginExtension | None

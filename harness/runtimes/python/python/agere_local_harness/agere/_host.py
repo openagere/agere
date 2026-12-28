@@ -32,62 +32,6 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from agere_local_harness import HarnessSession
-from agere_local_harness.protocol import (
-    RustBackgroundProcessNotificationSource,
-    RustBlobResourceContents,
-    RustContextSettings,
-    RustDisabledCompactionPolicy,
-    RustDisabledLargeOutputPolicy,
-    RustDisabledRuntimeToolFeature,
-    RustEmbeddedResourceContentBlock,
-    RustEnabledRuntimeToolFeature,
-    RustEvent,
-    RustHarnessCapabilitySet,
-    RustHarnessConfig,
-    RustHarnessHookBinding,
-    RustHarnessNotification,
-    RustHarnessSettings,
-    RustImageContentBlock,
-    RustModelFacts,
-    RustProgrammaticToolSettings,
-    RustPromptSettings,
-    RustProvidedToolCallAction,
-    RustProvidedToolDefinition,
-    RustReasoningPart,
-    RustSessionTransition,
-    RustToolGroupDefinition,
-    RustToolSettings,
-    RustTurnSettings,
-    RustUnixCommandEnvironment,
-)
-from agere_local_harness.session_protocol import (
-    APP_SERVER_SESSION_IMPLEMENTED_PROCEDURES,
-    APP_SERVER_SESSION_PLUGIN_PROCEDURES,
-    TURN_QUEUE_MAX_ITEMS,
-    BackgroundProcessOutputRead,
-    BackgroundProcessOutputResult,
-    BackgroundProcessStopResult,
-    BlockedSessionStatus,
-    CompletedPublicTurn,
-    FailedPublicTurn,
-    HistoryCursor,
-    IdleSessionStatus,
-    InterruptedPublicTurn,
-    JsonObject,
-    LatestPublicHistoryPage,
-    PluginInfo,
-    Procedure,
-    PublicSession,
-    PublicSessionState,
-    ResolvedPluginDefinition,
-    RunningSessionStatus,
-    SessionReadParams,
-    SessionSnapshot,
-    SessionStartParams,
-    TitleSource,
-    TurnQueue,
-)
-
 from agere_local_harness.agere._declared_tools import (
     DECLARED_TOOLS_LEFT_OUT,
     SessionClientTools,
@@ -132,10 +76,7 @@ from agere_local_harness.agere._fork import (
     skipped_user_anchor,
     turn_public_start,
 )
-from agere_local_harness.agere._history import (
-    history_window,
-    materialized_history,
-)
+from agere_local_harness.agere._history import history_window, materialized_history
 from agere_local_harness.agere._http_pool import HttpTransportPool
 from agere_local_harness.agere._local_actions import (
     HookHandlers,
@@ -164,10 +105,7 @@ from agere_local_harness.agere._mcp_models import (
     ResolvedMCPCatalog,
 )
 from agere_local_harness.agere._mcp_pool import MCPStdioPool
-from agere_local_harness.agere._mcp_runtime import (
-    MCPDiscoveryFlights,
-    MCPRuntime,
-)
+from agere_local_harness.agere._mcp_runtime import MCPDiscoveryFlights, MCPRuntime
 from agere_local_harness.agere._observability import (
     add_recovery_failure,
     add_subagent_orphan_detected,
@@ -330,6 +268,61 @@ from agere_local_harness.agere.plugins import (
     SessionPluginBinding,
     SessionPluginProvider,
     empty_plugin_binding,
+)
+from agere_local_harness.protocol import (
+    RustBackgroundProcessNotificationSource,
+    RustBlobResourceContents,
+    RustContextSettings,
+    RustDisabledCompactionPolicy,
+    RustDisabledLargeOutputPolicy,
+    RustDisabledRuntimeToolFeature,
+    RustEmbeddedResourceContentBlock,
+    RustEnabledRuntimeToolFeature,
+    RustEvent,
+    RustHarnessCapabilitySet,
+    RustHarnessConfig,
+    RustHarnessHookBinding,
+    RustHarnessNotification,
+    RustHarnessSettings,
+    RustImageContentBlock,
+    RustModelFacts,
+    RustProgrammaticToolSettings,
+    RustPromptSettings,
+    RustProvidedToolCallAction,
+    RustProvidedToolDefinition,
+    RustReasoningPart,
+    RustSessionTransition,
+    RustToolGroupDefinition,
+    RustToolSettings,
+    RustTurnSettings,
+    RustUnixCommandEnvironment,
+)
+from agere_local_harness.session_protocol import (
+    APP_SERVER_SESSION_IMPLEMENTED_PROCEDURES,
+    APP_SERVER_SESSION_PLUGIN_PROCEDURES,
+    TURN_QUEUE_MAX_ITEMS,
+    BackgroundProcessOutputRead,
+    BackgroundProcessOutputResult,
+    BackgroundProcessStopResult,
+    BlockedSessionStatus,
+    CompletedPublicTurn,
+    FailedPublicTurn,
+    HistoryCursor,
+    IdleSessionStatus,
+    InterruptedPublicTurn,
+    JsonObject,
+    LatestPublicHistoryPage,
+    PluginInfo,
+    Procedure,
+    PublicSession,
+    PublicSessionState,
+    ResolvedPluginDefinition,
+    RunningSessionStatus,
+    SessionReadParams,
+    SessionSnapshot,
+    SessionStartParams,
+    TitleSource,
+    TurnQueue,
 )
 
 
@@ -1186,7 +1179,6 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         with self._subagent_configuration_lock:
             self._mcp_catalog = catalog
             self._subagent_configuration_stale = True
-
 
     def _resolve_subagents(
         self,
@@ -3294,6 +3286,26 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         session = self._live_session(session_id)
         return None if session is None else session.request_in_force()
 
+    async def spawn_external_child(
+        self,
+        root_session_id: str,
+        agent_name: str,
+        agent_type: str | None,
+        message: str,
+        execution: tuple[str, str | None, str | None],
+        prepare: Callable[[str, str], Awaitable[None]],
+    ) -> None:
+        root = self._live_session(root_session_id)
+        if root is None:
+            raise HarnessSessionNotFoundError(root_session_id)
+        await root.promote()
+        controller = self._subagent_controller(root_session_id)
+        if controller is None:
+            raise RuntimeError("The session does not support subagents")
+        await controller.spawn_external_child(
+            agent_name, agent_type, message, execution, prepare
+        )
+
     async def message_idle_child(
         self,
         root_session_id: str,
@@ -3739,9 +3751,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         Returns ``True`` if the child was updated, ``False`` if it could not
         be found (neither live nor in storage).
         """
-        from agere_local_harness.agere._subagents._configuration import (
-            child_config,
-        )
+        from agere_local_harness.agere._subagents._configuration import child_config
 
         session = self._live_session(child.session_id)
         if session is not None:
@@ -4493,9 +4503,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             client_tools.own_tool_groups = _own_tool_groups(
                 base_capabilities, mcp_runtime
             )
-            client_tools.integration_group_names = _integration_group_names(
-                mcp_runtime
-            )
+            client_tools.integration_group_names = _integration_group_names(mcp_runtime)
             if mcp_runtime is not None:
 
                 async def accept_mcp_snapshot(snapshot: MCPRouteSnapshot) -> None:
@@ -4896,12 +4904,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             )
         )
         runtime.configure_asked_again_provided_tools(client_tools.serves)
-        client_tools.own_tool_groups = _own_tool_groups(
-            base_capabilities, mcp_runtime
-        )
-        client_tools.integration_group_names = _integration_group_names(
-            mcp_runtime
-        )
+        client_tools.own_tool_groups = _own_tool_groups(base_capabilities, mcp_runtime)
+        client_tools.integration_group_names = _integration_group_names(mcp_runtime)
         if mcp_runtime is not None:
 
             async def accept_mcp_snapshot(snapshot: MCPRouteSnapshot) -> None:
@@ -5197,7 +5201,6 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             return
         self._retired_mcp_stdio_pools.append(pool)
         self._mcp_stdio_pool = None
-
 
     def _resolved_plugin_store(self) -> PluginPackageStore:
         expected_root = (self._storage_root.expanduser() / "plugins").resolve(
@@ -5587,9 +5590,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 adapter_config.sandbox, session_id=store.session_id, loop=self._loop
             )
         elif adapter_config.command_environment == "unix":
-            from agere_local_harness.agere._processes._posix import (
-                PosixTerminalBackend,
-            )
+            from agere_local_harness.agere._processes._posix import PosixTerminalBackend
 
             backend = PosixTerminalBackend()
         elif adapter_config.command_environment in {"git_bash", "powershell"}:
@@ -6485,9 +6486,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                             store.reconcile_orphaned_processes
                         )
                         for _process in reconciled:
-                            logging.getLogger("agere.unified_harness.processes").warning(
-                                "background_process.orphaned"
-                            )
+                            logging.getLogger(
+                                "agere.unified_harness.processes"
+                            ).warning("background_process.orphaned")
                         stored = await _maintenance_io(store.load)
                     except Exception:
                         continue
@@ -7621,9 +7622,7 @@ def _without_interop_metadata(value: JsonValue) -> JsonValue:
 
 
 def _integration_tool_groups(
-    base: RustHarnessCapabilitySet,
-    *,
-    mcp_snapshot: MCPRouteSnapshot | None,
+    base: RustHarnessCapabilitySet, *, mcp_snapshot: MCPRouteSnapshot | None
 ) -> list[RustToolGroupDefinition]:
     mcp_groups = (
         [
@@ -7650,9 +7649,7 @@ def _integration_tool_groups(
 
 
 def _merge_integration_capabilities(
-    base: RustHarnessCapabilitySet,
-    *,
-    mcp_snapshot: MCPRouteSnapshot | None,
+    base: RustHarnessCapabilitySet, *, mcp_snapshot: MCPRouteSnapshot | None
 ) -> RustHarnessCapabilitySet:
     return base.model_copy(
         update={
@@ -7663,13 +7660,11 @@ def _merge_integration_capabilities(
 
 
 def _own_tool_groups(
-    base: RustHarnessCapabilitySet,
-    mcp_runtime: MCPRuntime | None,
+    base: RustHarnessCapabilitySet, mcp_runtime: MCPRuntime | None
 ) -> Callable[[], list[RustToolGroupDefinition]]:
     """A Session's tool groups as its integrations offer them now, none declared."""
     return lambda: _integration_tool_groups(
-        base,
-        mcp_snapshot=mcp_runtime.snapshot if mcp_runtime is not None else None,
+        base, mcp_snapshot=mcp_runtime.snapshot if mcp_runtime is not None else None
     )
 
 
@@ -7680,7 +7675,11 @@ def _integration_group_names(
 
     def names() -> frozenset[str]:
         mcp = mcp_runtime.snapshot if mcp_runtime is not None else None
-        return frozenset(group.name for group in mcp.groups) if mcp is not None else frozenset()
+        return (
+            frozenset(group.name for group in mcp.groups)
+            if mcp is not None
+            else frozenset()
+        )
 
     return names
 
@@ -8092,9 +8091,7 @@ def _saved_client_tool_groups(
     if facts is None or not facts.agent_config:
         return ()
     # Imported here: a process the Session API does not serve never loads it.
-    from agere_local_harness.session_api.app_server.session.models import (
-        AgentConfig,
-    )
+    from agere_local_harness.session_api.app_server.session.models import AgentConfig
 
     try:
         tools = AgentConfig.model_validate(facts.agent_config).tools

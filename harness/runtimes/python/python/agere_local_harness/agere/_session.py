@@ -18,6 +18,148 @@ from urllib.parse import urlparse
 from pydantic import JsonValue, ValidationError
 
 from agere_local_harness import HarnessSession
+from agere_local_harness.agere import _sandbox_helper
+from agere_local_harness.agere._declared_tools import (
+    DECLARED_TOOLS_LEFT_OUT,
+    ClientToolsRejectedError,
+    SessionClientTools,
+    _no_names,
+    plugin_clash_message,
+    plugin_clashes,
+)
+from agere_local_harness.agere._deferred_turn import (
+    DeferredTurnPreparation,
+    DeferredTurnPreparationContext,
+    DeferredTurnPreparationError,
+    DeferredTurnStartParams,
+    DeferredTurnStartResult,
+    PublicHistoryEntry,
+    TurnStartRequest,
+)
+from agere_local_harness.agere._errors import (
+    HarnessCallbackClosedError,
+    HarnessCallbackConflictError,
+    HarnessCallbackNotFoundError,
+    HarnessCallbackRejectedError,
+    HarnessCommandConflictError,
+    HarnessConfigurationRejectedError,
+    HarnessContextCompactionError,
+    HarnessNotImplementedError,
+    HarnessSessionBusyError,
+    HarnessStaleTurnError,
+    HarnessTurnConflictError,
+    HarnessTurnQueueEditConflictError,
+    HarnessTurnQueueIdempotencyConflictError,
+    HarnessTurnQueueItemNotFoundError,
+    HarnessTurnQueuePendingError,
+)
+from agere_local_harness.agere._external_turn import ExternalTurnDriver
+from agere_local_harness.agere._fact_recorder import (
+    NO_FACTS,
+    FactRecorder,
+    fact_recorder,
+)
+from agere_local_harness.agere._file_images import file_image_content_block
+from agere_local_harness.agere._history import (
+    Scope,
+    appended_history,
+    history_copy,
+    history_window,
+    map_entries,
+)
+from agere_local_harness.agere._local_actions import (
+    ApprovalAnswer,
+    ApprovalDenial,
+    ApprovalGate,
+    ApprovalGrant,
+    HookConfiguration,
+    HookHandlers,
+    _LocalActionState,
+    foreign_binding_ids,
+    gated_tool_name,
+    streams_provisional_content,
+    streams_tool_output,
+)
+from agere_local_harness.agere._mcp_apps import MCPAppToolDenied
+from agere_local_harness.agere._mcp_models import (
+    MCPCallAdmit,
+    MCPNormalizedResult,
+    MCPReadAdmit,
+    MCPRouteSnapshot,
+    MCPToolDescriptor,
+    ResolvedMCPCatalog,
+)
+from agere_local_harness.agere._mcp_runtime import MCPRuntime
+from agere_local_harness.agere._paths import file_uri_to_path
+from agere_local_harness.agere._projection import (
+    INJECTED_META_KEY,
+    LOOP_INSTRUCTIONS_META_KEY,
+    OMIT_FROM_CUT_META_KEY,
+    content_is_injected,
+    effect_entry_id,
+    first_user_message_preview,
+    is_loop_command,
+    is_loop_instructions,
+    public_context_input_entry,
+    public_message_entry,
+    published_state,
+    renamed_session_state,
+    state_updated_event,
+)
+from agere_local_harness.agere._request_origin import INPUT_ID_META_KEY, RequestInForce
+from agere_local_harness.agere._runtime import (
+    ContextCompactionFailure,
+    DurableSessionRuntime,
+    RecoveredTurn,
+    is_image_block,
+)
+from agere_local_harness.agere._runtime_config import (
+    LocalRuntimeAdapterConfig,
+    ProviderRetry,
+    SessionConfig,
+    SessionWorkspace,
+    with_agent_operations_of,
+    with_idle_start_guidance,
+)
+from agere_local_harness.agere._session_events import (
+    CompactionEvents,
+    SessionEventSubscriptions,
+)
+from agere_local_harness.agere._shown_context import SESSION_API_CONTEXT_META_KEY
+from agere_local_harness.agere._storage import (
+    HeldGeneration,
+    PluginLockV1,
+    RuntimeStateV3,
+    SessionLease,
+    SessionMetadataV1,
+    SessionPin,
+    SubagentSessionIdentity,
+)
+from agere_local_harness.agere._subagents._configuration import (
+    ResolvedSubagentConfiguration,
+)
+from agere_local_harness.agere._subagents._host import ResolvedChildSessionBinding
+from agere_local_harness.agere._subagents._models import (
+    ChildCommandResult,
+    ChildGenerationRef,
+    CloseRunningTarget,
+    InterruptTarget,
+    ParentOriginatedChildCommandReceipt,
+    SendStartTarget,
+    SendSteerTarget,
+    SpawnTarget,
+)
+from agere_local_harness.agere._subagents._operations import has_unsettled_child
+from agere_local_harness.agere._turn_queue import (
+    PreparedTurnEntry,
+    QueuedTurnRecord,
+    SessionTurnQueue,
+)
+from agere_local_harness.agere.plugins import (
+    SessionPluginBinding,
+    SessionPluginProvider,
+    empty_plugin_binding,
+)
 from agere_local_harness.protocol import (
     RustBlobResourceContents,
     RustContentBlock,
@@ -98,154 +240,6 @@ from agere_local_harness.session_protocol import (
     TurnQueueSteerParams,
     TurnQueueSteerResponse,
     TurnQueueUpdatedEvent,
-)
-from agere_local_harness.agere import _sandbox_helper
-from agere_local_harness.agere._declared_tools import (
-    DECLARED_TOOLS_LEFT_OUT,
-    ClientToolsRejectedError,
-    SessionClientTools,
-    _no_names,
-    plugin_clash_message,
-    plugin_clashes,
-)
-from agere_local_harness.agere._deferred_turn import (
-    DeferredTurnPreparation,
-    DeferredTurnPreparationContext,
-    DeferredTurnPreparationError,
-    DeferredTurnStartParams,
-    DeferredTurnStartResult,
-    PublicHistoryEntry,
-    TurnStartRequest,
-)
-from agere_local_harness.agere._errors import (
-    HarnessCallbackClosedError,
-    HarnessCallbackConflictError,
-    HarnessCallbackNotFoundError,
-    HarnessCallbackRejectedError,
-    HarnessCommandConflictError,
-    HarnessConfigurationRejectedError,
-    HarnessContextCompactionError,
-    HarnessNotImplementedError,
-    HarnessSessionBusyError,
-    HarnessStaleTurnError,
-    HarnessTurnConflictError,
-    HarnessTurnQueueEditConflictError,
-    HarnessTurnQueueIdempotencyConflictError,
-    HarnessTurnQueueItemNotFoundError,
-    HarnessTurnQueuePendingError,
-)
-from agere_local_harness.agere._fact_recorder import (
-    NO_FACTS,
-    FactRecorder,
-    fact_recorder,
-)
-from agere_local_harness.agere._file_images import file_image_content_block
-from agere_local_harness.agere._history import (
-    Scope,
-    appended_history,
-    history_copy,
-    history_window,
-    map_entries,
-)
-from agere_local_harness.agere._local_actions import (
-    ApprovalAnswer,
-    ApprovalDenial,
-    ApprovalGate,
-    ApprovalGrant,
-    HookConfiguration,
-    HookHandlers,
-    _LocalActionState,
-    foreign_binding_ids,
-    gated_tool_name,
-    streams_provisional_content,
-    streams_tool_output,
-)
-from agere_local_harness.agere._mcp_apps import MCPAppToolDenied
-from agere_local_harness.agere._mcp_models import (
-    MCPCallAdmit,
-    MCPNormalizedResult,
-    MCPReadAdmit,
-    MCPRouteSnapshot,
-    MCPToolDescriptor,
-    ResolvedMCPCatalog,
-)
-from agere_local_harness.agere._mcp_runtime import MCPRuntime
-from agere_local_harness.agere._paths import file_uri_to_path
-from agere_local_harness.agere._projection import (
-    INJECTED_META_KEY,
-    LOOP_INSTRUCTIONS_META_KEY,
-    OMIT_FROM_CUT_META_KEY,
-    content_is_injected,
-    effect_entry_id,
-    first_user_message_preview,
-    is_loop_command,
-    is_loop_instructions,
-    public_context_input_entry,
-    public_message_entry,
-    published_state,
-    renamed_session_state,
-    state_updated_event,
-)
-from agere_local_harness.agere._request_origin import (
-    INPUT_ID_META_KEY,
-    RequestInForce,
-)
-from agere_local_harness.agere._runtime import (
-    ContextCompactionFailure,
-    DurableSessionRuntime,
-    RecoveredTurn,
-    is_image_block,
-)
-from agere_local_harness.agere._runtime_config import (
-    LocalRuntimeAdapterConfig,
-    ProviderRetry,
-    SessionConfig,
-    SessionWorkspace,
-    with_agent_operations_of,
-    with_idle_start_guidance,
-)
-from agere_local_harness.agere._session_events import (
-    CompactionEvents,
-    SessionEventSubscriptions,
-)
-from agere_local_harness.agere._shown_context import (
-    SESSION_API_CONTEXT_META_KEY,
-)
-from agere_local_harness.agere._storage import (
-    HeldGeneration,
-    PluginLockV1,
-    RuntimeStateV3,
-    SessionLease,
-    SessionMetadataV1,
-    SessionPin,
-    SubagentSessionIdentity,
-)
-from agere_local_harness.agere._subagents._configuration import (
-    ResolvedSubagentConfiguration,
-)
-from agere_local_harness.agere._subagents._host import (
-    ResolvedChildSessionBinding,
-)
-from agere_local_harness.agere._subagents._models import (
-    ChildCommandResult,
-    ChildGenerationRef,
-    CloseRunningTarget,
-    InterruptTarget,
-    ParentOriginatedChildCommandReceipt,
-    SendStartTarget,
-    SendSteerTarget,
-    SpawnTarget,
-)
-from agere_local_harness.agere._subagents._operations import has_unsettled_child
-from agere_local_harness.agere._turn_queue import (
-    PreparedTurnEntry,
-    QueuedTurnRecord,
-    SessionTurnQueue,
-)
-from agere_local_harness.agere.plugins import (
-    SessionPluginBinding,
-    SessionPluginProvider,
-    empty_plugin_binding,
 )
 
 logger = logging.getLogger(__name__)
@@ -3572,6 +3566,13 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         state, _watermark = self._current_state_and_watermark()
         return state.model_copy(deep=True)
 
+    def set_external_driver(self, driver: ExternalTurnDriver | None) -> None:
+        if self._action_adapter is None:
+            if driver is not None:
+                raise RuntimeError("The session has no action adapter")
+            return
+        self._action_adapter.set_external_driver(driver)
+
     async def _restore_child_execution(
         self,
         *,
@@ -4392,7 +4393,9 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         )
         content = list(user_entry.content) if user_entry is not None else []
         if content:
-            content = _with_content_meta(content, {"agere_queue_item_id": queue_item_id})
+            content = _with_content_meta(
+                content, {"agere_queue_item_id": queue_item_id}
+            )
         dumped = record.params.model_dump(mode="json", by_alias=True, exclude_none=True)
         payload = _TurnStartPayload(
             turn_id=turn_id,
@@ -6206,9 +6209,7 @@ def _approval_deny_reason(result: object) -> str | None:
     output = _field(result, "output", default=None)
     if _field(output, "decision", default=None) != "deny":
         return None
-    from agere_local_harness.session_api.app_server.session.models import (
-        DenyApproval,
-    )
+    from agere_local_harness.session_api.app_server.session.models import DenyApproval
 
     try:
         answer = DenyApproval.model_validate(output)

@@ -1,0 +1,965 @@
+"""The externally driven child Turn the ACP child needs from the Harness.
+
+P01 kept these three experiments as red regressions; P02 adds the capability
+they call and makes them pass.
+
+An externally driven Turn is a Turn of the Session like any other: the same
+identity, history, tools, permissions, hooks and effects. Only its model steps
+are answered by the host, through the ``app_server/session/external/*``
+Session API procedures:
+
+``start``  ``{session_id, message, idempotency_key?}``
+    Start a native Turn on the Session that the host drives: the runtime asks
+    the host for the Turn's output and tool calls instead of calling a model.
+``output``  ``{session_id, turn_id, text}``
+    Append ordered public text to the Turn's next model step.
+``tool``  ``{session_id, turn_id, call_id, name, arguments}``
+    Submit one typed tool call into the Turn and answer with its result
+    (``{content, is_error}``) once: the call runs through the Session's own
+    policy, approvals, hooks and history.
+``end``  ``{session_id, turn_id, text}``
+    End the Turn with ``text`` as its final answer, which becomes the child's
+    result for its parent.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pytest_asyncio
+
+from agere.app_server._process_services import ProcessServices
+from agere.app_server.events import ChildSessionUpdated, TurnCompleted
+from agere.app_server.models import TextContentBlock
+from agere.app_server.protocol import SessionOptions, TurnStartParams
+from agere_local_harness.agere import _local_actions
+from agere_local_harness.protocol import (
+    RustCompletionFailedEvent,
+    RustCompletionResultToolCallPart,
+    RustCompletionSucceededEvent,
+    RustTextContentBlock,
+)
+from agere_local_harness.session_api.app_server.session.models import CallbackResult
+from agere_local_harness.session_api.app_server.session.procedures import (
+    CallbackResultParams,
+    CallbackResultResponse,
+    CallbacksTreeParams,
+    CallbacksTreeResponse,
+    ExternalChildCreateParams,
+    ExternalChildCreateResponse,
+    ExternalTurnEndParams,
+    ExternalTurnEndResponse,
+    ExternalTurnOutputParams,
+    ExternalTurnOutputResponse,
+    ExternalTurnResultParams,
+    ExternalTurnResultResponse,
+    ExternalTurnStartParams,
+    ExternalTurnStartResponse,
+    ExternalTurnToolParams,
+    ExternalTurnToolResponse,
+    SessionReadParams,
+    SessionReadResponse,
+    TurnInterruptParams,
+    TurnInterruptResponse,
+)
+from tests.app_server._session_api_harness import (
+    ApiAdapter,
+    api_adapter,
+    api_transport,
+    model_answer,
+)
+from tests.stubs.subagent_programs import spawn_only
+
+CHILD_PREFIX = "child-"
+
+
+class _RootSpawnsOneChild:
+    """The root's model spawns subagent "researcher"; the child answers."""
+
+    def __init__(self) -> None:
+        self.root_completions = 0
+        self.child_completions = 0
+
+    async def __call__(
+        self, action: Any, _messages: Any, _tools: Any, _config: Any, **_kwargs: Any
+    ) -> RustCompletionSucceededEvent:
+        if action.turn_id is not None and action.turn_id.startswith(CHILD_PREFIX):
+            self.child_completions += 1
+            return model_answer(action, [RustTextContentBlock(text="child ready")])
+        self.root_completions += 1
+        if self.root_completions == 1:
+            spawn = RustCompletionResultToolCallPart(
+                id="program-1",
+                name="run_typescript",
+                arguments_json=json.dumps({"code": spawn_only("researcher", "Look")}),
+            )
+            return model_answer(action, [spawn], finish_reason="tool_call")
+        return model_answer(action, [RustTextContentBlock(text="done")])
+
+
+@dataclass
+class _Harness:
+    """A root on the Session API path, its scripted model, and its child."""
+
+    api: ApiAdapter
+    model: _RootSpawnsOneChild
+
+
+@asynccontextmanager
+async def _root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    *,
+    auto_approve: bool,
+) -> AsyncIterator[_Harness]:
+    model = _RootSpawnsOneChild()
+    monkeypatch.setattr(_local_actions, "execute_completion", model)
+    options = SessionOptions(
+        cwd=str(tmp_path),
+        auto_approve=auto_approve,
+        approval_policy=None if auto_approve else "ask",
+    )
+    async with api_adapter(
+        tmp_path, options=options, process_services=process_services
+    ) as adapter:
+        yield _Harness(api=adapter, model=model)
+
+
+@pytest_asyncio.fixture
+async def root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> AsyncIterator[_Harness]:
+    async with _root(
+        tmp_path, monkeypatch, process_services, auto_approve=True
+    ) as harness:
+        yield harness
+
+
+@pytest_asyncio.fixture
+async def asking_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> AsyncIterator[_Harness]:
+    """A root whose Session asks before its tools run."""
+    async with _root(
+        tmp_path, monkeypatch, process_services, auto_approve=False
+    ) as harness:
+        yield harness
+
+
+async def _spawn_child(harness: _Harness) -> str:
+    """Start the root's Turn that spawns the child, and read its id."""
+    await harness.api.adapter.start_turn(
+        TurnStartParams(
+            session_id=harness.api.adapter.session_id,
+            message=[TextContentBlock(text="Delegate")],
+        )
+    )
+    async with asyncio.timeout(10):
+        async for backend_event in harness.api.events:
+            event = backend_event.event
+            if (
+                isinstance(event, ChildSessionUpdated)
+                and event.child_session.status.type == "running"
+            ):
+                return event.child_session.id
+    raise AssertionError("The root's stream ended before its subagent ran")
+
+
+async def _until_root_turn_completed(harness: _Harness) -> None:
+    async with asyncio.timeout(10):
+        async for backend_event in harness.api.events:
+            if isinstance(backend_event.event, TurnCompleted):
+                return
+    raise AssertionError("The root's stream ended before its Turn completed")
+
+
+async def _external_child(harness: _Harness) -> str:
+    transport = api_transport(harness.api.adapter)
+    created = await transport.request(
+        "app_server/session/external/create",
+        ExternalChildCreateParams(
+            session_id=harness.api.adapter.session_id,
+            agent_name="external",
+            message="Ready",
+        ),
+        ExternalChildCreateResponse,
+    )
+    await transport.request(
+        "app_server/session/external/end",
+        ExternalTurnEndParams(
+            session_id=created.child_session_id, turn_id=created.turn_id, text="ready"
+        ),
+        ExternalTurnEndResponse,
+    )
+    return created.child_session_id
+
+
+@pytest.mark.asyncio
+async def test_native_child_cannot_be_taken_over(root: _Harness) -> None:
+    child_id = await _spawn_child(root)
+    await _until_root_turn_completed(root)
+    with pytest.raises(RuntimeError, match="registered external child"):
+        await _external_turn(root, child_id)
+
+
+async def _external_turn(harness: _Harness, child_id: str) -> str:
+    """Start an externally driven Turn on ``child_id``; answer its Turn ID."""
+    started = await api_transport(harness.api.adapter).request(
+        "app_server/session/external/start",
+        ExternalTurnStartParams(
+            session_id=child_id, message="Plan the fix from the brief."
+        ),
+        ExternalTurnStartResponse,
+    )
+    assert started.turn_id, started
+    return started.turn_id
+
+
+@pytest.mark.asyncio
+async def test_external_read_once(
+    root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A root with one idle child, and a file holding random content.
+    *Do*: Start an externally driven Turn on the child, submit one typed
+        native Read of that file, then end the Turn.
+    *Assert*: The tool result carries the file's content, the file tool ran
+        exactly once, and no child model call happened for that Turn.
+    """
+    # Prepare
+    secret = f"secret-{asyncio.get_running_loop().time()!r}"
+    target = tmp_path / "note.txt"
+    target.write_text(f"{secret}\n", encoding="utf-8")
+    reads: list[str] = []
+    execute_file_tool = _local_actions.execute_file_tool
+
+    async def counting_file_tool(action: Any, *args: Any, **kwargs: Any) -> Any:
+        reads.append(action.call.name)
+        return await execute_file_tool(action, *args, **kwargs)
+
+    monkeypatch.setattr(_local_actions, "execute_file_tool", counting_file_tool)
+    child_id = await _external_child(root)
+    child_completions_before = root.model.child_completions
+    transport = api_transport(root.api.adapter)
+
+    # Do
+    turn_id = await _external_turn(root, child_id)
+    result = await transport.request(
+        "app_server/session/external/tool",
+        ExternalTurnToolParams(
+            session_id=child_id,
+            turn_id=turn_id,
+            call_id="call-1",
+            name="read_file",
+            arguments={"path": target.name},
+        ),
+        ExternalTurnToolResponse,
+    )
+    await transport.request(
+        "app_server/session/external/end",
+        ExternalTurnEndParams(
+            session_id=child_id, turn_id=turn_id, text="the file holds the secret"
+        ),
+        ExternalTurnEndResponse,
+    )
+
+    # Assert
+    assert secret in result.content
+    assert reads == ["file_system.read_file"]
+    assert root.model.child_completions == child_completions_before
+
+
+@pytest.mark.asyncio
+async def test_parent_wait_reentrant(
+    asking_root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A root whose model pauses on its second completion, with
+        interactive approval for the child's writes.
+    *Do*: Start an externally driven Turn on the child, submit a native write,
+        answer the approval the child opens while the root's model is paused,
+        and end the Turn.
+    *Assert*: The write ran once after the approval, and the parent's model
+        was resumed exactly once.
+    """
+    # Prepare
+    harness = asking_root
+    await _spawn_child(harness)
+    transport = api_transport(harness.api.adapter)
+    paused = asyncio.Event()
+    resume = asyncio.Event()
+    resumed_calls = 0
+    original = _local_actions.execute_completion
+
+    async def pausing_model(
+        action: Any, *args: Any, **kwargs: Any
+    ) -> RustCompletionSucceededEvent | RustCompletionFailedEvent:
+        nonlocal resumed_calls
+        if action.turn_id is not None and not action.turn_id.startswith(CHILD_PREFIX):
+            if harness.model.root_completions >= 1:
+                paused.set()
+                await resume.wait()
+                resumed_calls += 1
+        return await original(action, *args, **kwargs)
+
+    monkeypatch.setattr(_local_actions, "execute_completion", pausing_model)
+    await asyncio.wait_for(paused.wait(), timeout=10)
+    child_id = await _external_child(harness)
+
+    # Do
+    turn_id = await _external_turn(harness, child_id)
+    write = asyncio.ensure_future(
+        transport.request(
+            "app_server/session/external/tool",
+            ExternalTurnToolParams(
+                session_id=child_id,
+                turn_id=turn_id,
+                call_id="call-1",
+                name="write_file",
+                arguments={"path": "written.txt", "content": "approved"},
+            ),
+            ExternalTurnToolResponse,
+        )
+    )
+    callback_id = await _open_approval(transport, child_id)
+    await _answer_approval(transport, child_id, callback_id)
+    result = await write
+    await transport.request(
+        "app_server/session/external/end",
+        ExternalTurnEndParams(
+            session_id=child_id, turn_id=turn_id, text="the write is done"
+        ),
+        ExternalTurnEndResponse,
+    )
+    resume.set()
+    async with asyncio.timeout(10):
+        while resumed_calls != 1:
+            await asyncio.sleep(0.01)
+    await _until_child_idle(transport, child_id)
+
+    # Assert
+    assert not result.is_error, result
+    assert (tmp_path / "written.txt").read_text(encoding="utf-8") == "approved"
+    assert resumed_calls == 1
+
+
+async def _open_approval(transport: Any, child_id: str) -> str:
+    """The open approval callback of ``child_id``, waiting until it opens."""
+    async with asyncio.timeout(10):
+        while True:
+            tree = await transport.request(
+                "app_server/session/callbacks/tree",
+                CallbacksTreeParams(session_id=child_id),
+                CallbacksTreeResponse,
+            )
+            for item in tree.callbacks:
+                if item.callback.kind == "approval":
+                    return item.callback.id
+            await asyncio.sleep(0.01)
+
+
+async def _answer_approval(
+    transport: Any, child_id: str, callback_id: str, *, decision: str = "allow"
+) -> None:
+    output: dict[str, Any] = (
+        {"decision": "allow", "scope": "once"}
+        if decision == "allow"
+        else {"decision": "deny", "reason": "denied by the host"}
+    )
+    await transport.request(
+        "app_server/session/callback/result",
+        CallbackResultParams(
+            session_id=child_id,
+            result=CallbackResult(callback_id=callback_id, output=output),
+        ),
+        CallbackResultResponse,
+    )
+
+
+async def _until_child_idle(transport: Any, child_id: str) -> None:
+    """Return once the child's externally driven Turn is no longer running."""
+    async with asyncio.timeout(10):
+        while True:
+            read = await transport.request(
+                "app_server/session/read",
+                SessionReadParams(session_id=child_id),
+                SessionReadResponse,
+            )
+            if read.state.active_turn_id is None:
+                return
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_stale_generation(root: _Harness) -> None:
+    """*Prepare*: A root with one idle child.
+    *Do*: Drive one externally driven Turn to its end, start a second one, then
+        submit a tool call and an end for the first Turn's ID.
+    *Assert*: The stale submissions are refused, no tool runs for them, and the
+        second Turn keeps its own result.
+    """
+    # Prepare
+    child_id = await _external_child(root)
+    transport = api_transport(root.api.adapter)
+    first = await _external_turn(root, child_id)
+    await transport.request(
+        "app_server/session/external/end",
+        ExternalTurnEndParams(session_id=child_id, turn_id=first, text="first answer"),
+        ExternalTurnEndResponse,
+    )
+    second = await _external_turn(root, child_id)
+
+    # Do
+    stale_tool = await _refusal(
+        transport.request(
+            "app_server/session/external/tool",
+            ExternalTurnToolParams(
+                session_id=child_id,
+                turn_id=first,
+                call_id="call-stale",
+                name="read_file",
+                arguments={"path": "note.txt"},
+            ),
+            ExternalTurnToolResponse,
+        )
+    )
+    stale_end = await _refusal(
+        transport.request(
+            "app_server/session/external/end",
+            ExternalTurnEndParams(
+                session_id=child_id, turn_id=first, text="stale answer"
+            ),
+            ExternalTurnEndResponse,
+        )
+    )
+    await transport.request(
+        "app_server/session/external/end",
+        ExternalTurnEndParams(
+            session_id=child_id, turn_id=second, text="second answer"
+        ),
+        ExternalTurnEndResponse,
+    )
+
+    # Assert
+    assert stale_tool is not None, "a stale tool call was accepted"
+    assert stale_end is not None, "a stale end was accepted"
+    assert second != first
+
+
+async def _refusal(awaitable: Any) -> Exception | None:
+    """The error ``awaitable`` raised, or None when it succeeded."""
+    try:
+        await awaitable
+    except Exception as exc:
+        return exc
+    return None
+
+
+@pytest.mark.asyncio
+async def test_external_output_ordered(root: _Harness) -> None:
+    """*Prepare*: A root with one idle child.
+    *Do*: Start an externally driven Turn, append two outputs in order, end it.
+    *Assert*: The Turn's public answer is the outputs followed by its ending.
+    """
+    # Prepare
+    child_id = await _external_child(root)
+    transport = api_transport(root.api.adapter)
+
+    # Do
+    turn_id = await _external_turn(root, child_id)
+    for text in ("first line\n", "second line\n"):
+        await transport.request(
+            "app_server/session/external/output",
+            ExternalTurnOutputParams(session_id=child_id, turn_id=turn_id, text=text),
+            ExternalTurnOutputResponse,
+        )
+    await transport.request(
+        "app_server/session/external/end",
+        ExternalTurnEndParams(session_id=child_id, turn_id=turn_id, text="final line"),
+        ExternalTurnEndResponse,
+    )
+    result = await transport.request(
+        "app_server/session/external/result",
+        ExternalTurnResultParams(session_id=child_id, turn_id=turn_id),
+        ExternalTurnResultResponse,
+    )
+
+    # Assert
+    assert result.status == "completed", result
+    assert result.text == "first line\nsecond line\nfinal line", result.text
+
+
+@pytest.mark.asyncio
+async def test_cancel_acp_turn(root: _Harness) -> None:
+    """*Prepare*: A root with one idle child.
+    *Do*: Start an externally driven Turn, interrupt it, then read its result
+        and try to end it late.
+    *Assert*: The Turn is interrupted, its late end is refused, and the child
+        answers its model again.
+    """
+    # Prepare
+    child_id = await _external_child(root)
+    transport = api_transport(root.api.adapter)
+    child_completions = root.model.child_completions
+
+    # Do
+    turn_id = await _external_turn(root, child_id)
+    await transport.request(
+        "app_server/session/turn/interrupt",
+        TurnInterruptParams(
+            session_id=child_id, expected_turn_id=turn_id, reason="cancelled by host"
+        ),
+        TurnInterruptResponse,
+    )
+    result = await transport.request(
+        "app_server/session/external/result",
+        ExternalTurnResultParams(session_id=child_id, turn_id=turn_id),
+        ExternalTurnResultResponse,
+    )
+    late = await _refusal(
+        transport.request(
+            "app_server/session/external/end",
+            ExternalTurnEndParams(
+                session_id=child_id, turn_id=turn_id, text="too late"
+            ),
+            ExternalTurnEndResponse,
+        )
+    )
+    second = await _external_turn(root, child_id)
+    await transport.request(
+        "app_server/session/external/end",
+        ExternalTurnEndParams(session_id=child_id, turn_id=second, text="after cancel"),
+        ExternalTurnEndResponse,
+    )
+
+    # Assert
+    assert result.status == "interrupted", result
+    assert late is not None, "a cancelled Turn took a late end"
+    assert root.model.child_completions == child_completions
+
+
+@pytest.mark.asyncio
+async def test_result_once(root: _Harness) -> None:
+    """*Prepare*: A root with one idle child.
+    *Do*: Drive one externally driven Turn, read its result twice, start and
+        end a second one, then read the first Turn's result again.
+    *Assert*: A result is the same on a repeat read, the second Turn keeps its
+        own answer, and the stale Turn is refused.
+    """
+    # Prepare
+    child_id = await _external_child(root)
+    transport = api_transport(root.api.adapter)
+
+    # Do
+    first = await _external_turn(root, child_id)
+    await transport.request(
+        "app_server/session/external/end",
+        ExternalTurnEndParams(session_id=child_id, turn_id=first, text="first answer"),
+        ExternalTurnEndResponse,
+    )
+    once = await transport.request(
+        "app_server/session/external/result",
+        ExternalTurnResultParams(session_id=child_id, turn_id=first),
+        ExternalTurnResultResponse,
+    )
+    again = await transport.request(
+        "app_server/session/external/result",
+        ExternalTurnResultParams(session_id=child_id, turn_id=first),
+        ExternalTurnResultResponse,
+    )
+    second = await _external_turn(root, child_id)
+    await transport.request(
+        "app_server/session/external/end",
+        ExternalTurnEndParams(
+            session_id=child_id, turn_id=second, text="second answer"
+        ),
+        ExternalTurnEndResponse,
+    )
+    second_result = await transport.request(
+        "app_server/session/external/result",
+        ExternalTurnResultParams(session_id=child_id, turn_id=second),
+        ExternalTurnResultResponse,
+    )
+    stale = await _refusal(
+        transport.request(
+            "app_server/session/external/result",
+            ExternalTurnResultParams(session_id=child_id, turn_id=first),
+            ExternalTurnResultResponse,
+        )
+    )
+
+    # Assert
+    assert once.status == "completed" and once.text == "first answer", once
+    assert again.text == once.text
+    assert second_result.text == "second answer", second_result
+    assert stale is not None, "a stale Turn's result was served"
+
+
+@pytest.mark.asyncio
+async def test_denied_tool_runs_zero(asking_root: _Harness, tmp_path: Path) -> None:
+    """*Prepare*: A root whose Session asks before its tools run.
+    *Do*: Start an externally driven Turn on the child, submit a native write,
+        deny the approval it opens, and end the Turn.
+    *Assert*: The tool result is an error, the file was never written, and the
+        child's own model answered nothing for that Turn.
+    """
+    # Prepare
+    harness = asking_root
+    child_id = await _external_child(harness)
+    transport = api_transport(harness.api.adapter)
+    child_completions = harness.model.child_completions
+
+    # Do
+    turn_id = await _external_turn(harness, child_id)
+    write = asyncio.ensure_future(
+        transport.request(
+            "app_server/session/external/tool",
+            ExternalTurnToolParams(
+                session_id=child_id,
+                turn_id=turn_id,
+                call_id="call-1",
+                name="write_file",
+                arguments={"path": "denied.txt", "content": "never written"},
+            ),
+            ExternalTurnToolResponse,
+        )
+    )
+    callback_id = await _open_approval(transport, child_id)
+    await _answer_approval(transport, child_id, callback_id, decision="deny")
+    result = await write
+    await transport.request(
+        "app_server/session/external/end",
+        ExternalTurnEndParams(
+            session_id=child_id, turn_id=turn_id, text="the write was denied"
+        ),
+        ExternalTurnEndResponse,
+    )
+
+    # Assert
+    assert result.is_error, result
+    assert not (tmp_path / "denied.txt").exists()
+    assert harness.model.child_completions == child_completions
+
+
+@pytest.mark.asyncio
+async def test_acp_stream_commits_the_answer_once(
+    root: _Harness, tmp_path: Path
+) -> None:
+    from agere.app_server._acp_children import SessionApiChildTurn, run_acp_child
+    from tests.app_server.test_acp_child_client import _deny, _launch, _message
+
+    child_id = await _external_child(root)
+    transport = api_transport(root.api.adapter)
+    launch = _launch(tmp_path, {"updates": [_message("first "), _message("second")]})
+    result = await run_acp_child(
+        SessionApiChildTurn(transport.request, child_id),
+        launch,
+        message="the brief",
+        plan_mode=None,
+        on_permission=_deny,
+    )
+    final = await transport.request(
+        "app_server/session/external/result",
+        ExternalTurnResultParams(session_id=child_id, turn_id=result.turn_id),
+        ExternalTurnResultResponse,
+    )
+    assert final.text == result.text == "first second"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["note.txt", "private.txt"])
+async def test_acp_reads_only_approved_native_result(
+    root: _Harness, tmp_path: Path, path: str
+) -> None:
+    from agere.app_server._acp_children._coordinator import ChildTarget, delegate
+    from agere.app_server._acp_children._dispatch import ShareRequest
+    from tests.app_server.test_acp_child_brief import _explored, _one_fact_draft
+    from tests.app_server.test_acp_child_client import _deny, _launch
+
+    transport = api_transport(root.api.adapter)
+    _, evidence = await _explored(tmp_path)
+    (tmp_path / "private.txt").write_text("secret", encoding="utf-8")
+
+    async def allow(request: ShareRequest) -> bool:
+        return request.provider == "fake" and request.brief.allowed_followup == (
+            "note.txt",
+        )
+
+    result = await delegate(
+        launch=_launch(tmp_path, {"read": path}),
+        workspace=tmp_path,
+        draft=_one_fact_draft(),
+        evidence=evidence,
+        target=ChildTarget(transport.request, root.api.adapter.session_id, "planner"),
+        ask_user=allow,
+        on_permission=_deny,
+        plan_mode="plan",
+    )
+    assert result.result is not None and result.result.status == "completed", result
+    assert root.model.child_completions == root.model.root_completions == 0
+    child_id = result.dispatch.child
+    assert child_id is not None
+    final = await transport.request(
+        "app_server/session/external/result",
+        ExternalTurnResultParams(session_id=child_id, turn_id=result.result.turn_id),
+        ExternalTurnResultResponse,
+    )
+    assert (
+        final.text
+        == result.result.text
+        == ("hello" if path == "note.txt" else "Tool unavailable for this request")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("queued", "allowed"), [(False, True), (True, True), (True, False)]
+)
+async def test_plugin_command_starts_native_plan(
+    queued: bool,
+    allowed: bool,
+    root: _Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agere.app_server._acp_children import _workflow
+    from agere.app_server._plugin_commands import PluginCommand
+    from tests.app_server.test_acp_child_client import _launch, _message
+
+    (tmp_path / "README.md").write_text("sample", encoding="utf-8")
+    log = tmp_path / "agent.log"
+    command = PluginCommand(
+        "other:planner",
+        "other",
+        "test",
+        "version",
+        "planning",
+        "plan",
+        ("plan",),
+        "alternate",
+        "other",
+        (),
+    )
+    adapter = root.api.adapter
+    monkeypatch.setattr(adapter, "session_plugin_commands", lambda: (command,))
+    monkeypatch.setattr(_workflow, "runner_for", lambda *_: Path("fake"))
+
+    monkeypatch.setattr(
+        _workflow,
+        "AcpLaunch",
+        lambda **_: _launch(
+            tmp_path,
+            {
+                "modes": ["chat", "planning"],
+                "beforeRead": [_message("reading ")],
+                "read": "README.md",
+                "updates": [_message("step "), _message("one")],
+            },
+            log=log,
+        ),
+    )
+    from agere.app_server.protocol import TurnEnqueueParams
+
+    prompt = "/other plan check README.md"
+    if queued:
+        submitted = await adapter.enqueue_turn(
+            TurnEnqueueParams.model_validate({
+                "session_id": adapter.session_id,
+                "entries": [
+                    {
+                        "role": "user",
+                        "entry_id": "entry-a",
+                        "content": [{"type": "text", "text": prompt}],
+                    }
+                ],
+            })
+        )
+        assert submitted.after_response
+        submitted.after_response()
+    else:
+        await adapter.start_turn(
+            TurnStartParams(
+                session_id=adapter.session_id, message=[TextContentBlock(text=prompt)]
+            )
+        )
+    transport = api_transport(adapter)
+    async with asyncio.timeout(18):
+        while True:
+            tree = await transport.request(
+                "app_server/session/callbacks/tree",
+                CallbacksTreeParams(session_id=adapter.session_id),
+                CallbacksTreeResponse,
+            )
+            if tree.callbacks:
+                callback = tree.callbacks[0].callback
+                assert (
+                    callback.kind == "client_tool"
+                    and callback.name == "ui.ask_user_question"
+                ), callback
+                assert not log.exists()
+                turn_id = callback.turn_id
+                assert turn_id is not None
+                question = callback.model_dump()["input"]["questions"][0]
+                assert "README.md" in question["context"]
+                await transport.request(
+                    "app_server/session/callback/result",
+                    CallbackResultParams(
+                        session_id=adapter.session_id,
+                        result=CallbackResult(
+                            callback_id=callback.id,
+                            output={
+                                "answers": [
+                                    {
+                                        "question": question["question"],
+                                        "answer": "Share once"
+                                        if allowed
+                                        else "Decline",
+                                    }
+                                ]
+                            },
+                        ),
+                    ),
+                    CallbackResultResponse,
+                )
+                break
+            await asyncio.sleep(0.02)
+        final = await transport.request(
+            "app_server/session/external/result",
+            ExternalTurnResultParams(session_id=adapter.session_id, turn_id=turn_id),
+            ExternalTurnResultResponse,
+        )
+    if not allowed:
+        assert not log.exists()
+        assert "declined" in final.text
+        return
+    assert final.text == "reading samplestep one", final
+    assert root.model.root_completions == root.model.child_completions == 0
+    sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert sum(msg.get("method") == "session/prompt" for msg in sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_native_interrupt_cancels_waiting_adapter(
+    root: _Harness, tmp_path: Path
+) -> None:
+    from agere.app_server._acp_children._coordinator import ChildTarget, delegate
+    from agere.app_server._acp_children._dispatch import ShareRequest
+    from agere_local_harness.session_api.app_server.session.procedures import (
+        SubagentsListParams,
+        SubagentsListResponse,
+    )
+    from tests.app_server.test_acp_child_brief import _explored, _one_fact_draft
+    from tests.app_server.test_acp_child_client import _deny, _launch
+
+    transport = api_transport(root.api.adapter)
+    parent_id = root.api.adapter.session_id
+    log = tmp_path / "messages"
+    _, evidence = await _explored(tmp_path)
+
+    async def allow(_request: ShareRequest) -> bool:
+        return True
+
+    async with asyncio.timeout(15), asyncio.TaskGroup() as group:
+        pending = group.create_task(
+            delegate(
+                launch=_launch(tmp_path, {"waitForCancel": True}, log=log),
+                workspace=tmp_path,
+                draft=_one_fact_draft(),
+                evidence=evidence,
+                target=ChildTarget(transport.request, parent_id, "planner"),
+                ask_user=allow,
+                on_permission=_deny,
+                plan_mode="plan",
+            )
+        )
+        while not log.is_file() or "session/prompt" not in log.read_text(
+            encoding="utf-8"
+        ):
+            await asyncio.sleep(0.02)
+        listed = await transport.request(
+            "app_server/subagents/list",
+            SubagentsListParams(parent_session_id=parent_id),
+            SubagentsListResponse,
+        )
+        [child] = listed.items
+        assert (child.execution_kind, child.provider_label, child.purpose) == (
+            "acp",
+            "fake",
+            "plan",
+        )
+        state = await transport.request(
+            "app_server/session/read",
+            SessionReadParams(session_id=child.session.id),
+            SessionReadResponse,
+        )
+        assert state.state.active_turn_id is not None
+        async with asyncio.timeout(4):
+            async for event in root.api.events:
+                if (
+                    isinstance(event.event, ChildSessionUpdated)
+                    and event.event.child_session.id == child.session.id
+                ):
+                    projected = event.event.child_session
+                    assert (
+                        projected.execution_kind,
+                        projected.provider_label,
+                        projected.purpose,
+                    ) == ("acp", "fake", "plan")
+                    break
+            else:
+                raise AssertionError("No live child event")
+        await transport.request(
+            "app_server/session/turn/interrupt",
+            TurnInterruptParams(
+                session_id=child.session.id,
+                expected_turn_id=state.state.active_turn_id,
+                reason="Stop from TUI",
+            ),
+            TurnInterruptResponse,
+        )
+        delegation = await pending
+    assert delegation.result and delegation.result.status == "cancelled"
+    assert "session/cancel" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_queue_revalidates_before_start(
+    root: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agere.app_server._dispatch import RequestFailure
+    from agere.app_server.protocol import TurnEnqueueParams
+    from tests.app_server.test_acp_child_commands import _registered
+
+    adapter = root.api.adapter
+    commands = _registered([("alpha", "planner", "alpha")])
+    monkeypatch.setattr(adapter, "session_plugin_commands", lambda: commands)
+    monkeypatch.delenv("AGERE_ACP_AGY_RUNNER", raising=False)
+    text = "/alpha plan inspect README.md"
+    params = TurnEnqueueParams.model_validate({
+        "session_id": adapter.session_id,
+        "entries": [{"role": "user", "content": [{"type": "text", "text": text}]}],
+    })
+    prepared, _ = await adapter._prepared_queue_params(params)
+    entry = prepared.user_entry
+    assert entry and entry.command_ref
+    start = TurnStartParams(
+        session_id=adapter.session_id,
+        message=[TextContentBlock(text=text)],
+        command_ref=entry.command_ref,
+    )
+    with pytest.raises(RequestFailure, match="AGERE_ACP_AGY_RUNNER"):
+        await adapter.start_queued_turn_params(start)
+    commands = _registered([("alpha", "planner", "alpha")], revision="rev-2")
+    with pytest.raises(RequestFailure, match="rev-2"):
+        await adapter.start_queued_turn_params(start)
+    commands = ()
+    with pytest.raises(RequestFailure, match="starts none"):
+        await adapter.start_queued_turn_params(start)
+    assert not adapter._planning_tasks
+    assert root.model.root_completions == root.model.child_completions == 0

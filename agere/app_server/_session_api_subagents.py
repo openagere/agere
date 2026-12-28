@@ -142,6 +142,9 @@ class SubagentReading:
     usage: SubagentUsage | None
     spawn_entry_id: str | None
     spawn_call_id: str | None
+    execution_kind: str | None = None
+    provider_label: str | None = None
+    purpose: str | None = None
 
 
 class SessionApiSubagents:
@@ -282,6 +285,9 @@ class SessionApiSubagents:
                     session_id=item.session.id,
                     name=item.name,
                     agent_type=item.config_name,
+                    execution_kind=item.execution_kind,
+                    provider_label=item.provider_label,
+                    purpose=item.purpose,
                     status=_reading_status(
                         item, read, spawned=None if calls is None else spawn is not None
                     ),

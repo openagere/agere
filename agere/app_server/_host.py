@@ -39,6 +39,7 @@ from agere.app_server._local_skills_controller import (
 from agere.app_server._log_level import log_level_response
 from agere.app_server._model import ProtocolModel, validate_wire
 from agere.app_server._open_sessions import OpenSessions
+from agere.app_server._plugin_commands import PluginCommand
 from agere.app_server._project_links import PROJECT_LINK_METHODS, ProjectLinksController
 from agere.app_server._projection import (
     project_config_view,
@@ -269,6 +270,7 @@ class HostRequestHandler:
         raw_params: dict[str, Any],
         *,
         session_id: str | None = None,
+        plugin_commands: tuple[PluginCommand, ...] = (),
         worktree_trust_store: TrustedFoldersManager | None = None,
         client_info: ClientInfo | None = None,
         supported_plugin_parts: frozenset[UnsupportedPart] = frozenset(),
@@ -280,6 +282,7 @@ class HostRequestHandler:
                 method,
                 raw_params,
                 session_id=session_id,
+                plugin_commands=plugin_commands,
                 client_info=client_info,
                 worktree_trust_store=worktree_trust_store,
                 supported_plugin_parts=supported_plugin_parts,
@@ -313,6 +316,7 @@ class HostRequestHandler:
         raw_params: dict[str, Any],
         *,
         session_id: str | None = None,
+        plugin_commands: tuple[PluginCommand, ...] = (),
         worktree_trust_store: TrustedFoldersManager | None = None,
         client_info: ClientInfo | None = None,
         supported_plugin_parts: frozenset[UnsupportedPart] = frozenset(),
@@ -324,16 +328,10 @@ class HostRequestHandler:
                 validate_wire(ConfigSchemaReadParams, raw_params)
                 response: ProtocolModel = config_schema_response()
             case "commands/list":
-                validate_wire(CommandsListParams, raw_params)
-                response = CommandsListResponse(
-                    commands=[
-                        CommandView(
-                            name=command.name,
-                            description=command.description,
-                            input_hint=command.input_hint,
-                        )
-                        for command in AcpCommandRegistry().commands.values()
-                    ]
+                response = await self._list_commands(
+                    validate_wire(CommandsListParams, raw_params),
+                    session_id=session_id,
+                    plugin_commands=plugin_commands,
                 )
             case _ if method in _SETTING_METHODS:
                 response = await self._dispatch_setting(method, raw_params)
@@ -884,6 +882,49 @@ class HostRequestHandler:
         if project_root is None:
             return self._user_config_files()
         return self._session_files(str(project_root))
+
+    async def _list_commands(
+        self,
+        params: CommandsListParams,
+        *,
+        session_id: str | None,
+        plugin_commands: tuple[PluginCommand, ...],
+    ) -> CommandsListResponse:
+        """The built-in commands, and the Session's own plugin commands.
+
+        A request that names no Session, or one this connection does not hold,
+        gets the built-in commands only: a project's commands stay with the
+        Session that has them, and an old client never learns them.
+        """
+        commands = [
+            CommandView(
+                name=command.name,
+                description=command.description,
+                input_hint=command.input_hint,
+            )
+            for command in AcpCommandRegistry().commands.values()
+        ]
+        if params.session_id is None:
+            return CommandsListResponse(commands=commands)
+        if session_id is None or params.session_id != session_id:
+            raise RequestFailure(
+                ProtocolErrorCode.NOT_FOUND, f"Session not found: {params.session_id}"
+            )
+        commands.extend(
+            CommandView(
+                name=command.command,
+                description=command.description,
+                input_hint=(
+                    f"{command.plan_subword} <task> | <task>"
+                    if command.plan_subword is not None
+                    else "<task>"
+                ),
+                command_id=command.command_id,
+                revision=command.revision,
+            )
+            for command in plugin_commands
+        )
+        return CommandsListResponse(commands=commands)
 
     async def _plugin_hooks(
         self, session_files: HarnessFilesManager
