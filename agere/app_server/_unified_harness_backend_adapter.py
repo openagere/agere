@@ -694,6 +694,7 @@ from agere.app_server.models import (
     ArchivedSessionStatus as AgereArchivedSessionStatus,
     BlockedSessionStatus as AgereBlockedSessionStatus,
     CancelledCallbackState,
+    CancelledEffectState,
     CompletedEffectState,
     ContentBlock,
     DiscardedGenerationOutcome,
@@ -733,6 +734,7 @@ from agere.app_server.models import (
     SkillEffectDetail,
     SkillSummary,
     SubagentEffectDetail,
+    SubagentEffectInput,
     TextContentBlock,
     TokenUsage as AgereTokenUsage,
     TurnErrorCode,
@@ -1030,6 +1032,7 @@ from agere.utils import AGERE_WARNING_TAG, AgentEntrypoint
 from agere.utils.io import file_signature
 from agere.utils.retry_prompt import build_retry_prompt, is_retry_prompt
 from agere.utils.session_environment import SessionEnvironment, fallback_cwd
+from agere.utils.tool_presentation import EffectCallDisplay, EffectResultDisplay
 from agere_local_harness.agere import (
     CLASSIFICATION_EVENT_TYPE,
     GATE_EVENT_TYPE,
@@ -10729,6 +10732,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         # Requests parked again behind a turn other than the one that made them.
         self._inherited_compactions: set[str] = set()
         self._planning_tasks: set[asyncio.Task[None]] = set()
+        self._acp_session_allowed: set[str] = set()
         self._compaction_tasks: set[asyncio.Task[None]] = set()
         self._owed_since: float | None = None
         self._observing_turn_ends_for_actions = False
@@ -12856,6 +12860,10 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 params.session_id
             ) or await self._read_listed_child(params.session_id)
             if live is not None:
+                if self._api_path is not None and (
+                    activity := self._api_path.child_activity(params.session_id)
+                ):
+                    live = _merge_child_activity(live, activity)
                 return SessionReadResponse(
                     state=with_requested_history(live, params),
                     last_event_id=live.event_id,
@@ -16797,6 +16805,8 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         )
 
     async def _stop_plans(self) -> None:
+        if self._closed:
+            self._acp_session_allowed.clear()
         if self._planning_tasks:
             pending_plans = tuple(self._planning_tasks)
             for plan in pending_plans:
@@ -16844,6 +16854,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         plugin_command: TypedCommand,
         review: ReviewRequest | None = None,
     ) -> CommandResult[StartedTurn]:
+        from agere.agents import AgentSafety
         from agere.app_server._acp_children._workflow import PlanningTurn, runner_for
         from agere.app_server._session_api_commands import SessionApiCommands
 
@@ -16858,10 +16869,15 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 "Planning requires a current local Session API binding",
             )
         workspace = self._cwd_path()
-        try:
-            runner = await asyncio.to_thread(runner_for, plugin_command, workspace)
-        except (OSError, ValueError) as exc:
-            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
+        bare = not plugin_command.task and not plugin_command.review and review is None
+        runner: Path | None = None
+        if not bare:
+            try:
+                runner = await asyncio.to_thread(runner_for, plugin_command, workspace)
+            except (OSError, ValueError) as exc:
+                raise RequestFailure(
+                    ProtocolErrorCode.INVALID_PARAMS, str(exc)
+                ) from exc
         if review:
             # Revalidate inside turn-start admission, after all yielding preparation.
             state = await harness_call(
@@ -16887,6 +16903,30 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 or plugin_command.command not in self.session_plugin_commands()
             ):
                 raise TurnStartRefused
+        active_policy = self._context.agents.active_policy
+        auto_approve = (
+            active_policy.name == ApprovalPolicyName.AUTO_APPROVE
+            or self._context.agents.active_agent.name == "auto-approve"
+            or getattr(active_policy, "safety", None) == AgentSafety.YOLO
+            or bool(self._runtime.bypass_tool_permissions)
+        )
+
+        def _check_native_model() -> str | None:
+            try:
+                self._require_runnable_active_model()
+            except Exception as exc:
+                return str(exc) or "No runnable native model is configured."
+            return None
+
+        result = await harness_call(self._commands.start_turn(params, external=True))
+        turn_id = result.response.id
+        provider_label = (
+            plugin_command.command.display_name.strip()
+            or plugin_command.command.adapter.upper()
+        )
+        reporter = _AdapterAcpRunReporter(
+            self, turn_id=turn_id, provider_label=provider_label
+        )
         plan = PlanningTurn(
             plugin_command,
             workspace,
@@ -16899,14 +16939,35 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 and plugin_command.command in self.session_plugin_commands()
             ),
             publish_progress=self._api_path.publish_child_progress,
-            context=self._utility_call_context(),
+            publish_activity=self._api_path.publish_child_activity,
             review=review,
+            auto_approve=auto_approve,
+            reporter=reporter,
+            check_native_model=_check_native_model,
+            session_allowed=self._acp_session_allowed,
         )
-        result = await harness_call(self._commands.start_turn(params, external=True))
-        task = asyncio.create_task(self._supervise_plan(plan, result.response.id))
+        task = asyncio.create_task(self._supervise_plan(plan, turn_id))
         self._planning_tasks.add(task)
         task.add_done_callback(self._planning_tasks.discard)
         return result
+
+    async def _prepare_native_turn_model(
+        self, plugin_command: TypedCommand | None
+    ) -> bool:
+        if plugin_command is None:
+            await self._require_runnable_model_once_loaded()
+        if self.runtime_host.runtime_type == "target" and self._deferred.parked:
+            try:
+                await self._converge()
+            except Exception:
+                logger.exception(
+                    "Failed to land a parked configuration before a turn"
+                    " for session_id=%s",
+                    self.session_id,
+                )
+        return (
+            await self._pin_session_model_choice() if plugin_command is None else False
+        )
 
     async def _start_turn(
         self,
@@ -16927,8 +16988,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         # Early, so a refused start prepares nothing; again right before the
         # runtime call, which a prompt queued meanwhile must go before.
         self._check_turn_start(source, injected=params.injected)
-        await self._unlock_active_model()
-        self._require_runnable_active_model()
+        if plugin_command is None:
+            await self._unlock_active_model()
+            self._require_runnable_active_model()
         # A loop saving the session decides its path: once saved, the turn
         # takes the ordinary path, behind the worktree entry the loop records.
         loop_save = self._loop_save_done
@@ -16960,24 +17022,12 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         # turn without waiting for readiness.
         await self._wait_for_first_turn_fetches()
         # Again: the catalog or the eval that just landed may lock the model.
-        await self._require_runnable_model_once_loaded()
-        if self.runtime_host.runtime_type == "target" and self._deferred.parked:
-            # A pick parked during the last Turn lands before this one starts:
-            # the target admits a Turn as soon as the last one ends, which can
-            # be before this adapter has seen that end and settled it. As at
-            # that end, a failure leaves the pick parked for the next boundary.
-            try:
-                await self._converge()
-            except Exception:
-                logger.exception(
-                    "Failed to land a parked configuration before a turn"
-                    " for session_id=%s",
-                    self.session_id,
-                )
-        runtime_updated = await self._pin_session_model_choice()
+        runtime_updated = await self._prepare_native_turn_model(plugin_command)
         report = InputReport()
         if not prepared:
-            params, report = await self._prepared_turn_params(params, inject_skill=True)
+            params, report = await self._prepared_turn_params(
+                params, inject_skill=plugin_command is None
+            )
         # Set the message id before the harness session schedules the runtime
         # task, so the provider request metadata reads it on the first
         # completion rather than racing the adapter's snapshot reconciliation.
@@ -22680,9 +22730,17 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             return
         provider = execution.get("provider")
         purpose = execution.get("purpose")
+        raw_agent_type = execution.get("agentType")
+        agent_type = (
+            raw_agent_type
+            if isinstance(raw_agent_type, str) and raw_agent_type
+            else provider
+            if isinstance(provider, str) and provider
+            else "acp"
+        )
         self._child_identities[child_id] = _ChildIdentity(
             name=name,
-            agent_type="generic",
+            agent_type=agent_type,
             agent_name=name,
             spawned_at=created_at,
             execution_kind=kind,
@@ -25082,6 +25140,187 @@ def _harness_replace_params(
     return HarnessTurnQueueReplaceParams.model_validate(
         params.model_dump(mode="json", by_alias=True)
     )
+
+
+class _AdapterAcpRunReporter:
+    """Publishes and persists the native Main-session subagent row for one ACP run."""
+
+    def __init__(
+        self,
+        adapter: UnifiedHarnessBackendAdapter,
+        *,
+        turn_id: str,
+        provider_label: str,
+    ) -> None:
+        self._adapter = adapter
+        self._turn_id = turn_id
+        self._provider_label = provider_label
+        self._entries: dict[str, PublicEffectEntry] = {}
+
+    async def start(self, *, child_id: str, label: str, task: str, agent: str) -> None:
+        ts = now_ms()
+        entry = PublicEffectEntry(
+            id=f"acp-run-{child_id}",
+            session_id=self._adapter.session_id,
+            turn_id=self._turn_id,
+            created_at=ts,
+            updated_at=ts,
+            generation_status=PublicEntryGenerationStatus.IN_PROGRESS,
+            title=label,
+            detail=SubagentEffectDetail(
+                tool_name="acp.delegate",
+                child_session_id=child_id,
+                agent_name=self._provider_label,
+                input=SubagentEffectInput(task=task, agent=agent),
+                display=EffectCallDisplay(
+                    summary=label,
+                    verb="Running",
+                    message=label,
+                    settled_verb="Ran",
+                    settled_message=label,
+                    status_text=f"Running {label}",
+                ),
+            ),
+            state=RunningEffectState(output_text=""),
+        )
+        self._entries[child_id] = entry
+        self._adapter._merge_translated_entry(entry)
+        self._adapter._publish_local_event(HistoryEntryAdded(entry))
+
+    async def tool(self, *, child_id: str, title: str) -> None:
+        previous = self._entries.get(child_id)
+        if previous is None or not isinstance(previous.state, RunningEffectState):
+            return
+        line = title.strip()
+        if not line:
+            return
+        next_text = f"{previous.state.output_text}{line}\n"
+        updated = previous.model_copy(
+            update={
+                "updated_at": now_ms(),
+                "state": previous.state.model_copy(update={"output_text": next_text}),
+            }
+        )
+        self._entries[child_id] = updated
+        patch = make_json_patch(
+            previous.model_dump(mode="json", by_alias=True),
+            updated.model_dump(mode="json", by_alias=True),
+        )
+        self._adapter._merge_translated_entry(updated)
+        if patch:
+            self._adapter._publish_local_event(
+                HistoryEntryUpdated(previous=previous, entry=updated, patch=patch)
+            )
+
+    async def finish(
+        self,
+        *,
+        child_id: str,
+        label: str,
+        status: Literal["completed", "cancelled", "failed"],
+        tool_calls: int,
+        error: str | None = None,
+    ) -> None:
+        previous = self._entries.pop(child_id, None)
+        if previous is None:
+            return
+        ts = now_ms()
+        duration_ms = float(max(0, ts - previous.created_at))
+        if status == "completed":
+            summary = (
+                f"{label} · {tool_calls} tool"
+                if tool_calls == 1
+                else (f"{label} · {tool_calls} tools" if tool_calls else label)
+            )
+            state: (
+                RunningEffectState
+                | CompletedEffectState
+                | FailedEffectState
+                | CancelledEffectState
+            ) = CompletedEffectState(
+                output_text="",
+                duration_ms=duration_ms,
+                display=EffectResultDisplay(success=True, verb="Ran", message=summary),
+            )
+        elif status == "failed":
+            msg = error or "ACP delegation failed."
+            state = FailedEffectState(
+                error=PublicError(message=msg),
+                output_text=msg,
+                duration_ms=duration_ms,
+                display=EffectResultDisplay(
+                    success=False, verb="Failed", message=label
+                ),
+            )
+        else:
+            state = CancelledEffectState(
+                reason="Cancelled",
+                output_text="",
+                duration_ms=duration_ms,
+                display=EffectResultDisplay(
+                    success=False, verb="Cancelled", message=label
+                ),
+            )
+        updated = previous.model_copy(
+            update={
+                "updated_at": ts,
+                "generation_status": PublicEntryGenerationStatus.COMPLETED,
+                "state": state,
+            }
+        )
+        patch = make_json_patch(
+            previous.model_dump(mode="json", by_alias=True),
+            updated.model_dump(mode="json", by_alias=True),
+        )
+        self._adapter._merge_translated_entry(updated)
+        if patch:
+            self._adapter._publish_local_event(
+                HistoryEntryUpdated(previous=previous, entry=updated, patch=patch)
+            )
+        try:
+            await harness_call(
+                self._adapter._session.record_host_effect(
+                    _host_effect_record(updated, state)
+                )
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist ACP run effect %s (%s)",
+                updated.id,
+                type(exc).__name__,
+            )
+
+
+def _merge_child_activity(
+    state: PublicSessionState, activity: list[PublicHistoryEntry]
+) -> PublicSessionState:
+    history = state.history or []
+    committed_turns = {
+        entry.turn_id
+        for entry in history
+        if isinstance(entry, PublicMessageEntry)
+        and entry.role == "assistant"
+        and entry.turn_id is not None
+    }
+    filtered_activity = [
+        entry
+        for entry in activity
+        if not (
+            isinstance(entry, PublicMessageEntry)
+            and entry.role == "assistant"
+            and entry.id.startswith("acp-msg-")
+            and entry.turn_id in committed_turns
+        )
+    ]
+    native_ids = {entry.id for entry in history}
+    combined: list[tuple[int, int, int, PublicHistoryEntry]] = [
+        (entry.created_at, 0, idx, entry) for idx, entry in enumerate(history)
+    ]
+    for idx, entry in enumerate(filtered_activity):
+        if entry.id not in native_ids:
+            combined.append((entry.created_at, 1, idx, entry))
+    combined.sort(key=lambda item: (item[0], item[1], item[2]))
+    return state.model_copy(update={"history": [item[3] for item in combined]})
 
 
 def _text_from_blocks(blocks: Sequence[ContentBlock]) -> str:

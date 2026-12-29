@@ -1,131 +1,126 @@
-"""Taking an ACP child's result back: whether the parent may act on it.
-
-The child Turn's committed result is the only signal to carry on with. It is
-taken once: a result already consumed, or one whose generation the parent did
-not wait for, is refused. ``/agy plan`` shows the plan and ends; implementation
-needs the user's explicit intent and stays inside the scope the grant names.
-A review that still blocks after its rounds is reported, never looped.
-"""
+"""Plan handoff identity and review-round state for ACP delegations."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from enum import StrEnum
+import hashlib
 import json
+from pathlib import Path
+import subprocess
 from typing import Literal
-
-from agere.app_server._acp_children._evidence import content_digest
-from agere.app_server._acp_children._share import BriefFingerprint
 
 REVIEW_ROUNDS = 2
 """How many fix-and-review rounds run before what still blocks is reported."""
 
-
-class HandoffRefused(ValueError):
-    """A result the parent may not act on, and why."""
+_MAX_BASELINE_FILE_BYTES = 256 * 1024
 
 
-class HandoffDecision(StrEnum):
-    """What the parent does with a committed child result."""
+def _sha256_bytes(data: bytes) -> str:
+    return f"sha256:{hashlib.sha256(data).hexdigest()}"
 
-    CONTINUE = "continue"
-    """Carry on and implement, inside the granted scope."""
-    SHOW_PLAN = "show_plan"
-    """Show the plan and end: a plan-only command, or no leave to implement."""
+
+def _file_digest(workspace: Path, rel_path: str) -> str | None:
+    relative = Path(rel_path)
+    if not rel_path or relative.anchor or ".." in relative.parts or "\x00" in rel_path:
+        return None
+    try:
+        root = workspace.resolve(strict=True)
+        candidate = root / relative
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            return None
+        with resolved.open("rb") as stream:
+            data = stream.read(_MAX_BASELINE_FILE_BYTES + 1)
+        if len(data) > _MAX_BASELINE_FILE_BYTES:
+            return None
+        return _sha256_bytes(data)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _run_git(workspace: Path, args: Sequence[str]) -> str | None:
+    try:
+        completed = subprocess.run(
+            ["git", *args],
+            cwd=str(workspace),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return completed.stdout if completed.returncode == 0 else None
+
+
+_MIN_PORCELAIN_LINE_LEN = 4
+
+
+def _parse_porcelain_paths(output: str) -> list[str]:
+    paths: list[str] = []
+    for raw_line in output.splitlines():
+        if len(raw_line) < _MIN_PORCELAIN_LINE_LEN:
+            continue
+        path_part = raw_line[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        if path_part.startswith('"') and path_part.endswith('"'):
+            path_part = path_part[1:-1]
+        if path_part:
+            paths.append(path_part)
+    return paths
 
 
 @dataclass(frozen=True, slots=True)
-class ChildResult:
-    """The child Turn's committed result, as the host reads it."""
+class HandoffFingerprint:
+    """What a handoff was approved against, including a git baseline snapshot."""
 
-    child_session_id: str
-    turn_id: str
-    generation: int
-    status: Literal["completed", "failed", "cancelled"]
-    text: str
-
-    @property
-    def key(self) -> str:
-        return json.dumps(
-            [self.child_session_id, self.turn_id, self.generation],
-            separators=(",", ":"),
-        )
+    text_digest: str
+    workspace: str
+    git_head: str | None = None
+    dirty_digests: tuple[tuple[str, str | None], ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class ParentIntent:
-    """What the user asked for, and what they allowed."""
-
-    plan: bool
-    """The command was ``/agy plan``: plan only, whatever the text says."""
-    implement: bool
-    """The user asked for the change itself, not only for a plan."""
-    scope: tuple[str, ...]
-    """The paths the user's grant names."""
-    approved_plan: str | None = None
-    requested_paths: tuple[str, ...] = ()
-    cancelled: bool = False
-    workspace_current: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class Handoff:
-    decision: HandoffDecision
-    text: str
-    reason: str
-
-
-def take_result(
-    result: ChildResult, *, intent: ParentIntent, expected_generation: int | None = None
-) -> Handoff:
-    """Decide what the parent does with ``result``, once it is committed.
-
-    A failed, cancelled or empty result stops the parent: there is nothing to
-    carry on with. A plan-only command, or one without the user's leave to
-    implement, shows the plan and ends.
-    """
-    if expected_generation is not None and result.generation != expected_generation:
-        raise HandoffRefused(
-            f"Result of generation {result.generation} is not the"
-            f" generation {expected_generation} the parent waited for"
-        )
-    if intent.cancelled:
-        raise HandoffRefused("The parent cancelled this delegation")
-    if result.status != "completed":
-        raise HandoffRefused(
-            f"The child Turn ended {result.status}; there is nothing to carry on with"
-        )
-    if not result.text.strip():
-        raise HandoffRefused("The child Turn answered nothing to carry on with")
-    if intent.plan:
-        return Handoff(
-            decision=HandoffDecision.SHOW_PLAN,
-            text=result.text,
-            reason="the command asked for a plan only",
-        )
-    if not intent.implement:
-        return Handoff(
-            decision=HandoffDecision.SHOW_PLAN,
-            text=result.text,
-            reason="the user did not ask for the change itself",
-        )
-    if (
-        not intent.workspace_current
-        or intent.approved_plan != result.text
-        or not intent.requested_paths
-        or not set(intent.requested_paths).issubset(intent.scope)
-    ):
-        return Handoff(
-            HandoffDecision.SHOW_PLAN,
-            result.text,
-            "the implementation requires confirmation against this plan and workspace",
-        )
-    return Handoff(
-        decision=HandoffDecision.CONTINUE,
-        text=result.text,
-        reason="the user asked for the change, inside the granted scope",
+def capture_workspace_baseline(
+    workspace: Path, *, text_digest: str
+) -> HandoffFingerprint:
+    """Snapshot git HEAD and dirty/untracked file digests before implementation."""
+    head_out = _run_git(workspace, ("rev-parse", "HEAD"))
+    git_head = head_out.strip() if head_out and head_out.strip() else None
+    dirty_out = _run_git(workspace, ("status", "--porcelain"))
+    dirty_digests: list[tuple[str, str | None]] = []
+    if dirty_out:
+        for path in _parse_porcelain_paths(dirty_out):
+            dirty_digests.append((path, _file_digest(workspace, path)))
+    return HandoffFingerprint(
+        text_digest=text_digest,
+        workspace=str(workspace),
+        git_head=git_head,
+        dirty_digests=tuple(sorted(dirty_digests)),
     )
+
+
+def changed_workspace_paths(
+    workspace: Path, baseline: HandoffFingerprint
+) -> tuple[str, ...]:
+    """Return workspace paths changed since ``baseline`` was captured."""
+    changed: dict[str, None] = {}
+    before = dict(baseline.dirty_digests)
+    if baseline.git_head:
+        diff_out = _run_git(workspace, ("diff", "--name-only", baseline.git_head))
+        if diff_out:
+            for line in diff_out.splitlines():
+                item = line.strip()
+                if item:
+                    changed[item] = None
+    status_out = _run_git(workspace, ("status", "--porcelain"))
+    if status_out:
+        for path in _parse_porcelain_paths(status_out):
+            current = _file_digest(workspace, path)
+            if path not in before or before[path] != current:
+                changed[path] = None
+    return tuple(changed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +133,7 @@ class PlanHandoff:
     child_turn: str
     command_id: str
     revision: str
-    fingerprint: BriefFingerprint
+    fingerprint: HandoffFingerprint
     plan: str
 
     @property
@@ -153,13 +148,14 @@ class PlanHandoff:
                 self.revision,
                 self.fingerprint.workspace,
                 self.fingerprint.text_digest,
-                self.fingerprint.versions,
+                self.fingerprint.git_head,
+                self.fingerprint.dirty_digests,
                 self.plan,
             ],
             ensure_ascii=False,
             separators=(",", ":"),
         )
-        return f"implement-{content_digest(identity.encode()).removeprefix('sha256:')}"
+        return f"implement-{_sha256_bytes(identity.encode()).removeprefix('sha256:')}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,13 +184,10 @@ def review_decision(rounds: Sequence[ReviewRound]) -> Literal["fix", "report"]:
 
 __all__ = [
     "REVIEW_ROUNDS",
-    "ChildResult",
-    "Handoff",
-    "HandoffDecision",
-    "HandoffRefused",
-    "ParentIntent",
+    "HandoffFingerprint",
     "PlanHandoff",
     "ReviewRound",
+    "capture_workspace_baseline",
+    "changed_workspace_paths",
     "review_decision",
-    "take_result",
 ]

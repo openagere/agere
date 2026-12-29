@@ -62,6 +62,13 @@ class ExternalTurnError(RuntimeError):
     """A submission that does not belong to the Session's external Turn."""
 
 
+@dataclass(slots=True)
+class _TextBuffer:
+    """Coalesced consecutive text chunks occupying one queue slot."""
+
+    chunks: list[str]
+
+
 @dataclass(frozen=True, slots=True)
 class _Step:
     """What the next model step of the Turn answers with."""
@@ -93,7 +100,10 @@ class ExternalTurnDriver:
     def __init__(self, turn_id: str) -> None:
         self.turn_id = turn_id
         self._phase = _Phase.DRIVING
-        self._steps: asyncio.Queue[str | _Step | None] = asyncio.Queue(maxsize=4096)
+        self._steps: asyncio.Queue[_TextBuffer | _Step | None] = asyncio.Queue(
+            maxsize=4096
+        )
+        self._open_text: _TextBuffer | None = None
         self._waiting: dict[str, asyncio.Future[ExternalToolResult]] = {}
         self._submitted: set[str] = set()
         self._last_result: str | None = None
@@ -103,6 +113,7 @@ class ExternalTurnDriver:
         if self._phase is _Phase.CLOSED:
             return
         self._phase = _Phase.CLOSED
+        self._open_text = None
         while not self._steps.empty():
             self._steps.get_nowait()
         self._steps.put_nowait(None)
@@ -113,7 +124,7 @@ class ExternalTurnDriver:
                 )
         self._waiting.clear()
 
-    def _enqueue(self, value: str | _Step) -> None:
+    def _enqueue(self, value: _TextBuffer | _Step) -> None:
         if self._phase is not _Phase.DRIVING:
             raise ExternalTurnError("Turn no longer accepts input")
         if self._steps.full():
@@ -121,13 +132,22 @@ class ExternalTurnDriver:
         self._steps.put_nowait(value)
 
     def output(self, text: str) -> None:
-        if text:
-            self._enqueue(text)
-            self._pending_output = True
+        if not text:
+            return
+        if self._phase is not _Phase.DRIVING:
+            raise ExternalTurnError("Turn no longer accepts input")
+        if self._open_text is not None:
+            self._open_text.chunks.append(text)
+        else:
+            buf = _TextBuffer([text])
+            self._enqueue(buf)
+            self._open_text = buf
+        self._pending_output = True
 
     def submit_tool(self, call: ExternalToolCall) -> asyncio.Future[ExternalToolResult]:
         if call.call_id in self._submitted:
             raise ExternalTurnError("Tool call already submitted")
+        self._open_text = None
         self._enqueue(_Step(text="", tool_call=call))
         self._pending_output = False
         self._last_result = None
@@ -139,6 +159,7 @@ class ExternalTurnDriver:
         return waiting
 
     def end(self, text: str) -> None:
+        self._open_text = None
         self._enqueue(_Step(text=text, tool_call=None))
         self._phase = _Phase.ENDING
 
@@ -153,6 +174,11 @@ class ExternalTurnDriver:
             raise ExternalTurnError("Handoff requires a settled successful tool call")
         self._phase = _Phase.SAVING_HANDOFF
         return self._last_result
+
+    def abort_handoff(self) -> None:
+        """Roll back a failed receipt save so the turn can still settle cleanly."""
+        if self._phase is _Phase.SAVING_HANDOFF:
+            self._phase = _Phase.DRIVING
 
     def resume_model(self) -> None:
         if self._phase is not _Phase.SAVING_HANDOFF:
@@ -182,11 +208,14 @@ class ExternalTurnDriver:
                 )
             if isinstance(step, _Step):
                 break
-            chunks.append(step)
+            if self._open_text is step:
+                self._open_text = None
+            text = "".join(step.chunks)
+            chunks.append(text)
             if delta_sink is not None:
                 await delta_sink(
                     CompletionDelta(
-                        action_id=action.action_id, turn_id=self.turn_id, text=step
+                        action_id=action.action_id, turn_id=self.turn_id, text=text
                     )
                 )
         parts: list[RustCompletionResultPart] = []

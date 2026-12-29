@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agere.app_server._acp_children._handoff import (
     REVIEW_ROUNDS,
+    HandoffFingerprint,
     ReviewRound,
     review_decision,
 )
-from agere.app_server._acp_children._share import BriefFingerprint
 
 REVIEW_FORMAT = (
     "Review only the supplied current files against the original task. Do not claim full coverage. "
@@ -22,7 +23,16 @@ REVIEW_FORMAT = (
     "Report insufficient evidence explicitly. At most 10 items per list, 600 characters each."
 )
 
+_JSON_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\r?\n(?P<body>.*?)\r?\n```\s*$", re.DOTALL | re.IGNORECASE
+)
+
 type _Finding = Annotated[str, Field(min_length=1, max_length=600)]
+
+
+def _strip_json_fence(text: str) -> str:
+    match = _JSON_FENCE_RE.match(text)
+    return match.group("body").strip() if match is not None else text.strip()
 
 
 class _Report(BaseModel):
@@ -38,12 +48,13 @@ class ReviewRequest:
     selection: str
     workspace: Path
     runner: Path
-    baseline: BriefFingerprint
+    baseline: HandoffFingerprint
     rounds: tuple[ReviewRound, ...]
 
     def assess(self, text: str) -> tuple[str, ReviewRound | None]:
+        candidate = _strip_json_fence(text)
         try:
-            result = _Report.model_validate_json(text)
+            result = _Report.model_validate_json(candidate)
         except ValidationError:
             return "Incomplete review. No fixes authorized.\n\n" + text, None
         if bool(result.blocking) != (result.verdict == "fail"):

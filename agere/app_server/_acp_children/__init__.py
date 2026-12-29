@@ -1,23 +1,23 @@
 """ACP children: the host's side of an externally executed child Session.
 
 An ACP child is a child Session of the main Session whose model steps are
-driven by an approved external adapter instead of a model: Agere explores and
-verifies the context, asks the user when the material leaves the machine, runs
-the adapter as a child Session, and takes the result back once.
+driven by an approved external adapter running directly against the workspace
+in read-only mode under host-enforced permission guardrails, with live native
+rendering in both the main session and the child session.
 """
 
 from __future__ import annotations
 
-from agere.app_server._acp_children._brief import (
-    BriefDraft,
-    BriefRefused,
-    EvidenceRef,
-    FactDraft,
-    Purpose,
-    VerifiedBrief,
-    VerifiedFact,
-    allowed_followup_paths,
-    verify_brief,
+from agere.app_server._acp_children._acp_client import (
+    AcpClientError,
+    AcpLaunch,
+    AcpResult,
+    AcpUpdate,
+    OnPermission,
+    OnUpdate,
+    PermissionRequest,
+    public_update,
+    run_prompt,
 )
 from agere.app_server._acp_children._child_run import (
     ChildToolResult,
@@ -27,107 +27,68 @@ from agere.app_server._acp_children._child_run import (
     SessionApiRequest,
     run_acp_child,
 )
-from agere.app_server._acp_children._dispatch import (
-    AcpDispatch,
-    AskUser,
-    DispatchOutcome,
-    DispatchResult,
-    StartChild,
-)
-from agere.app_server._acp_children._evidence import (
-    READ_TOOLS,
-    TurnEvidence,
-    collect_evidence,
+from agere.app_server._acp_children._coordinator import (
+    ChildTarget,
+    DirectDelegation,
+    run_direct_child,
 )
 from agere.app_server._acp_children._handoff import (
     REVIEW_ROUNDS,
-    ChildResult,
-    Handoff,
-    HandoffDecision,
-    HandoffRefused,
-    ParentIntent,
+    HandoffFingerprint,
     PlanHandoff,
     ReviewRound,
+    capture_workspace_baseline,
+    changed_workspace_paths,
     review_decision,
-    take_result,
 )
-from agere.app_server._acp_children._mcp_binding import (
-    McpBinding,
-    McpEndpoint,
-    McpRefused,
-    NativeCall,
-    child_turn_call,
+from agere.app_server._acp_children._progress import (
+    ChildActivityFeed,
+    PublishActivity,
+    PublishProgress,
+    TurnProgress,
 )
-from agere.app_server._acp_children._mcp_catalog import (
-    PLAN_ALLOWED_TOOLS,
-    CatalogExclusion,
-    McpCatalog,
-    McpCatalogError,
-    McpToolSpec,
-    build_catalog,
-    mcp_name_of,
-    native_name_of,
-)
-from agere.app_server._acp_children._share import (
-    BriefFingerprint,
-    ShareDecision,
-    ShareGrant,
-    share_decision,
-    still_current,
-    text_digest,
+from agere.app_server._acp_children._review import REVIEW_FORMAT, ReviewRequest
+from agere.app_server._acp_children._workflow import (
+    AcpRunReporter,
+    PlanningTurn,
+    resolve_runner_status,
+    runner_for,
 )
 
 __all__ = [
-    "PLAN_ALLOWED_TOOLS",
-    "READ_TOOLS",
+    "REVIEW_FORMAT",
     "REVIEW_ROUNDS",
-    "AcpDispatch",
-    "AskUser",
-    "BriefDraft",
-    "BriefFingerprint",
-    "BriefRefused",
-    "CatalogExclusion",
-    "ChildResult",
+    "AcpClientError",
+    "AcpLaunch",
+    "AcpResult",
+    "AcpRunReporter",
+    "AcpUpdate",
+    "ChildActivityFeed",
+    "ChildTarget",
     "ChildToolResult",
     "ChildTurnApi",
     "ChildTurnResult",
-    "DispatchOutcome",
-    "DispatchResult",
-    "EvidenceRef",
-    "FactDraft",
-    "Handoff",
-    "HandoffDecision",
-    "HandoffRefused",
-    "McpBinding",
-    "McpCatalog",
-    "McpCatalogError",
-    "McpEndpoint",
-    "McpRefused",
-    "McpToolSpec",
-    "NativeCall",
-    "ParentIntent",
+    "DirectDelegation",
+    "HandoffFingerprint",
+    "OnPermission",
+    "OnUpdate",
+    "PermissionRequest",
     "PlanHandoff",
-    "Purpose",
+    "PlanningTurn",
+    "PublishActivity",
+    "PublishProgress",
+    "ReviewRequest",
     "ReviewRound",
     "SessionApiChildTurn",
     "SessionApiRequest",
-    "ShareDecision",
-    "ShareGrant",
-    "StartChild",
-    "TurnEvidence",
-    "VerifiedBrief",
-    "VerifiedFact",
-    "allowed_followup_paths",
-    "build_catalog",
-    "child_turn_call",
-    "collect_evidence",
-    "mcp_name_of",
-    "native_name_of",
+    "TurnProgress",
+    "capture_workspace_baseline",
+    "changed_workspace_paths",
+    "public_update",
+    "resolve_runner_status",
     "review_decision",
     "run_acp_child",
-    "share_decision",
-    "still_current",
-    "take_result",
-    "text_digest",
-    "verify_brief",
+    "run_direct_child",
+    "run_prompt",
+    "runner_for",
 ]

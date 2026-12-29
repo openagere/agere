@@ -58,6 +58,19 @@ runtime connection moves. Ownership stays as in
   worktrees are app-server responsibilities, so they survive the runtime swap.
   The app server answers the runtime's approvals itself: the runtime only ever
   receives "allow once" or "deny".
+- **External execution procedures (`app_server/session/external/*`).**
+  Host-driven external turns and external child sessions (such as ACP
+  delegations) form a formal local-runtime capability family
+  (`app_server/session/external`) containing `lead`, `handoff`, `create`,
+  `start`, `output`, `tool`, `end`, and `result`. Every procedure in this
+  family must be declared in `Procedure`,
+  `APP_SERVER_SESSION_IMPLEMENTED_PROCEDURES`, and
+  `APP_SERVER_CAPABILITY_PROCEDURES["app_server/session/external"]` in
+  `procedures/session.py` and mirrored to the staged `agere_local_harness/`.
+  Target runtimes that do not implement the capability return
+  `NOT_IMPLEMENTED` (`target_runtime_unsupported`). External child metadata
+  (`externalExecution`) must be explicitly modeled in the event schema rather
+  than injected as an undeclared ad-hoc dictionary.
 
 ## Rationale
 

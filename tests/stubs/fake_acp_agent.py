@@ -78,9 +78,21 @@ def main() -> int:
             # The host's answer to a permission request this agent sent.
             if pending_prompt is not None:
                 outcome = message.get("result", {}).get("outcome", {})
-                allowed = outcome.get("outcome") == "selected"
+                outcome_type = outcome.get("outcome")
+                option_id = outcome.get("optionId")
+                allowed = outcome_type == "selected" and option_id == "allow"
+                rejected = outcome_type == "selected" and option_id == "deny"
                 stop = scenario.get("stopReason", "end_turn")
-                _reply(pending_prompt, {"stopReason": stop if allowed else "refusal"})
+                if allowed:
+                    _updates(session_id, list(scenario.get("afterAllowUpdates", [])))
+                    _reply(pending_prompt, {"stopReason": stop})
+                elif rejected and scenario.get("continueAfterDeny"):
+                    _updates(session_id, list(scenario.get("afterDenyUpdates", [])))
+                    _reply(pending_prompt, {"stopReason": stop})
+                elif outcome_type == "cancelled":
+                    _reply(pending_prompt, {"stopReason": "cancelled"})
+                else:
+                    _reply(pending_prompt, {"stopReason": "refusal"})
                 pending_prompt = None
             continue
         if method == "initialize":
@@ -132,13 +144,21 @@ def main() -> int:
             _updates(session_id, list(scenario.get("updates", [])))
             if scenario.get("permission"):
                 pending_prompt = message["id"]
+                tool_call: dict[str, Any] = {
+                    "toolCallId": "tool-1",
+                    "title": scenario.get("permissionTitle", "write"),
+                }
+                if "permissionKind" in scenario:
+                    tool_call["kind"] = scenario["permissionKind"]
+                if "permissionRawInput" in scenario:
+                    tool_call["rawInput"] = scenario["permissionRawInput"]
                 _send({
                     "jsonrpc": "2.0",
                     "id": _PERMISSION_REQUEST_ID,
                     "method": "session/request_permission",
                     "params": {
                         "sessionId": session_id,
-                        "toolCall": {"toolCallId": "tool-1", "title": "write"},
+                        "toolCall": tool_call,
                         "options": [
                             {
                                 "optionId": "allow",

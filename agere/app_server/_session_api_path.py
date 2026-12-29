@@ -519,6 +519,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         self._start_lock = asyncio.Lock()
         self._batch_lock = asyncio.Lock()
         self._child_progress: dict[tuple[str, str], ChildProgress] = {}
+        self._child_activity: dict[str, list[PublicHistoryEntry]] = {}
         self._published_runtime_notices: set[str] = set()
         self._subscriber_lock = asyncio.Lock()
         self._subscribers: list[_SubscriberQueue] = []
@@ -2207,6 +2208,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
     async def close(self) -> None:
         """Stop the session stream, subscribers, and approval gate."""
         self._closed = True
+        self._child_activity.clear()
         try:
             await self._stop()
         finally:
@@ -2546,6 +2548,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         """Drop a stopped subagent's state: the Harness has unloaded it."""
         self._states.pop(child_id, None)
         self._child_metadata.pop(child_id, None)
+        self._child_activity.pop(child_id, None)
         self._children_without_history.discard(child_id)
 
     def _start_index(self, hold: _CompactionHold, batch: SessionBatch) -> int | None:
@@ -2995,6 +2998,32 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
 
     def child_progress(self, child_id: str, turn_id: str) -> ChildProgress | None:
         return self._child_progress.get((child_id, turn_id))
+
+    def child_activity(self, child_id: str) -> list[PublicHistoryEntry]:
+        return list(self._child_activity.get(child_id, ()))
+
+    async def publish_child_activity(
+        self, child_id: str, _turn_id: str, entries: list[PublicHistoryEntry]
+    ) -> None:
+        async with self._batch_lock:
+            if not self._closed:
+                self._child_activity[child_id] = list(entries)
+            adapter = self._adapter
+            previous = adapter._translated_state
+            if self._closed or previous is None or not self._has_client_consumers():
+                return
+            children = list(previous.child_sessions)
+            for index, child in enumerate(children):
+                if child.id != child_id:
+                    continue
+                bumped = max(child.updated_at, now_ms())
+                children[index] = child.model_copy(update={"updated_at": bumped})
+                current = previous.model_copy(update={"child_sessions": children})
+                events, adapter._translated_state = adapter._child_summary_events(
+                    previous, current
+                )
+                self._fan_out(events)
+                return
 
     async def publish_child_progress(
         self, child_id: str, turn_id: str, progress: ChildProgress | None

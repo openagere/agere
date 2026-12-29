@@ -1,97 +1,30 @@
-"""Taking an ACP child's result back: plan only, once, across restarts, and
-a bounded review.
-
-The committed child result is the only signal to carry on with. A plan-only
-command stops at the plan, an already consumed result is refused (also after a
-restart), and a review that still blocks after its rounds is reported.
-"""
+"""ACP handoff identity, workspace baseline diff, and review-report parsing."""
 
 from __future__ import annotations
 
-import pytest
+from dataclasses import replace
+from pathlib import Path
+import subprocess
 
 from agere.app_server._acp_children import (
     REVIEW_ROUNDS,
-    BriefFingerprint,
-    ChildResult,
-    HandoffDecision,
-    HandoffRefused,
-    ParentIntent,
+    HandoffFingerprint,
     PlanHandoff,
+    ReviewRequest,
     ReviewRound,
+    capture_workspace_baseline,
+    changed_workspace_paths,
     review_decision,
-    take_result,
 )
 
 
-def _result(
-    *,
-    status: str = "completed",
-    text: str = "第一步改 src/search.ts，第二步补测试。",
-    generation: int = 1,
-    turn_id: str = "turn-child-1",
-) -> ChildResult:
-    return ChildResult(
-        child_session_id="child-1",
-        turn_id=turn_id,
-        generation=generation,
-        status=status,  # type: ignore[arg-type]
-        text=text,
-    )
-
-
-def _intent(**overrides: object) -> ParentIntent:
-    values: dict[str, object] = {
-        "plan": False,
-        "implement": True,
-        "approved_plan": _result().text,
-        "workspace_current": True,
-        "requested_paths": ("src/search.ts",),
-        "scope": ("src/search.ts", "tests/search.test.ts"),
-    }
-    values.update(overrides)
-    return ParentIntent(**values)  # type: ignore[arg-type]
-
-
-def test_plan_only() -> None:
-    """*Prepare*: A committed plan result and a ``/agy plan`` intent that also
-        says the user wants the change.
-    *Do*: Take the result.
-    *Assert*: The parent shows the plan and ends; only a non-plan command that
-        asks for the change, with a granted scope, continues.
-    """
-    plan = take_result(_result(), intent=_intent(plan=True))
-    assert plan.decision is HandoffDecision.SHOW_PLAN
-    assert plan.text.startswith("第一步改 src/search.ts")
-    assert plan.reason == "the command asked for a plan only"
-
-    asked = take_result(_result(), intent=_intent(implement=True))
-    assert asked.decision is HandoffDecision.CONTINUE
-
-    with pytest.raises(HandoffRefused, match="cancelled"):
-        take_result(_result(), intent=_intent(cancelled=True))
-    for intent in (
-        _intent(implement=False),
-        _intent(scope=()),
-        _intent(requested_paths=("other.ts",)),
-        _intent(workspace_current=False),
-        _intent(approved_plan="different"),
-    ):
-        stopped = take_result(_result(), intent=intent)
-        assert stopped.decision is HandoffDecision.SHOW_PLAN
-    for result in (
-        _result(status="failed"),
-        _result(status="cancelled"),
-        _result(text="   "),
-    ):
-        with pytest.raises(HandoffRefused):
-            take_result(result, intent=_intent())
-
-
 def test_confirmation_binds_the_exact_result_and_inputs() -> None:
-    from dataclasses import replace
-
-    fingerprint = BriefFingerprint("digest", (("a", "v1"),), "workspace")
+    fingerprint = HandoffFingerprint(
+        text_digest="digest",
+        workspace="workspace",
+        git_head="abc123",
+        dirty_digests=(("a.py", "v1"),),
+    )
     grant = PlanHandoff(
         "root",
         "lead-1",
@@ -111,31 +44,79 @@ def test_confirmation_binds_the_exact_result_and_inputs() -> None:
         replace(grant, command_id="another:agent"),
         replace(grant, revision="changed"),
         replace(grant, fingerprint=replace(fingerprint, workspace="other")),
-        replace(grant, fingerprint=replace(fingerprint, versions=(("a", "v2"),))),
+        replace(grant, fingerprint=replace(fingerprint, git_head="def456")),
+        replace(
+            grant, fingerprint=replace(fingerprint, dirty_digests=(("a.py", "v2"),))
+        ),
         replace(grant, fingerprint=replace(fingerprint, text_digest="changed")),
         replace(grant, plan="revised plan"),
     ):
         assert changed.call_id != grant.call_id
 
 
-def test_stale_generation_is_refused() -> None:
-    with pytest.raises(HandoffRefused, match="did not wait for|the parent waited"):
-        take_result(_result(generation=1), intent=_intent(), expected_generation=2)
-
-
-def test_review_limit() -> None:
-    """*Prepare*: Read-only reviews that keep finding a blocking issue.
-    *Do*: Ask after each round whether to fix and review again.
-    *Assert*: At most two rounds run; the second blocking round is reported,
-        a clean round ends the review, and findings are blocking vs advisory.
-    """
-    clean = ReviewRound(round=1, blocking=(), advisory=("命名可更清楚",))
-    assert review_decision([clean]) == "report"
-
-    first = ReviewRound(round=1, blocking=("清空后仍显示旧结果",))
-    second = ReviewRound(round=2, blocking=("回归用例未覆盖 B",))
-    assert review_decision([first]) == "fix"
-    assert review_decision([first, second]) == "report"
+def test_review_round_limit() -> None:
     assert REVIEW_ROUNDS == 2
-    assert second.advisory == ()
-    assert first.blocking != first.advisory
+    assert review_decision(()) == "report"
+    assert review_decision((ReviewRound(1, (), ()),)) == "report"
+    assert review_decision((ReviewRound(1, ("bug",), ()),)) == "fix"
+    assert (
+        review_decision((ReviewRound(1, ("bug",), ()), ReviewRound(2, ("bug",), ())))
+        == "report"
+    )
+
+
+def test_review_assess_strips_markdown_json_fence(tmp_path: Path) -> None:
+    req = ReviewRequest(
+        source_turn="t1",
+        selection="Implement and review",
+        workspace=tmp_path,
+        runner=tmp_path / "runner.exe",
+        baseline=HandoffFingerprint("digest", str(tmp_path)),
+        rounds=(),
+    )
+    fenced = (
+        '```json\n{"verdict":"fail","blocking":["Bug in a.py:1"],"advisory":[]}\n```'
+    )
+    report, blocking = req.assess(fenced)
+    assert blocking is not None
+    assert blocking.blocking == ("Bug in a.py:1",)
+    assert "Review 1/2 · fail" in report
+
+    clean = '```\n{"verdict":"pass","blocking":[],"advisory":["Nit"]}\n```'
+    report_pass, blocking_pass = req.assess(clean)
+    assert blocking_pass is None
+    assert "Review 1/2 · pass" in report_pass
+
+
+def test_workspace_baseline_detects_shell_and_untracked_changes(tmp_path: Path) -> None:
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    tracked = tmp_path / "a.py"
+    tracked.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "add", "a.py"], cwd=tmp_path, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True
+    )
+
+    baseline = capture_workspace_baseline(tmp_path, text_digest="sha256:test")
+    assert baseline.git_head is not None
+    assert changed_workspace_paths(tmp_path, baseline) == ()
+
+    tracked.write_text("x = 2\n", encoding="utf-8")
+    untracked = tmp_path / "new.py"
+    untracked.write_text("y = 3\n", encoding="utf-8")
+    changed = set(changed_workspace_paths(tmp_path, baseline))
+    assert changed == {"a.py", "new.py"}

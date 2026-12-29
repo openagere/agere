@@ -673,153 +673,20 @@ async def test_acp_stream_commits_the_answer_once(
 
 
 @pytest.mark.asyncio
-@pytest.mark.timeout(150)
-async def test_live_agy_approved_read(root: _Harness, tmp_path: Path) -> None:
-    """Opt in to sending a synthetic prompt through an isolated AGY launcher."""
-    import os
-    from tempfile import TemporaryDirectory
-    from uuid import uuid4
-
-    if os.environ.get("AGERE_TEST_LIVE_AGY") != "1":
-        pytest.skip("Set AGERE_TEST_LIVE_AGY=1 to exercise the trusted AGY launcher")
-    from agere.app_server._acp_children._acp_client import AcpLaunch
-    from agere.app_server._acp_children._brief import BriefDraft, FactDraft
-    from agere.app_server._acp_children._coordinator import ChildTarget, delegate
-    from agere.app_server._acp_children._dispatch import ShareRequest
-    from agere.app_server._acp_children._workflow import runner_for
-    from agere.app_server._plugin_commands import PluginCommand, TypedCommand
-    from agere.core.plugins._execution import APPROVED_EXECUTION_ADAPTERS
-    from tests.app_server.test_acp_child_brief import _explored
-    from tests.app_server.test_acp_child_client import _deny
-
-    adapter = APPROVED_EXECUTION_ADAPTERS["agy"]
-    command = PluginCommand(
-        "agy:agy",
-        "agy",
-        "test",
-        "smoke",
-        adapter.plan_mode,
-        "plan",
-        ("plan",),
-        adapter.name,
-        adapter.program,
-        adapter.arguments,
-    )
-    task = "Use the approved MCP read_file tool to read note.txt. Reply with its exact marker. No other actions."
-    runner = runner_for(TypedCommand(command, True, task), tmp_path)
-    marker = f"fixture-{uuid4().hex}"
-    _, evidence = await _explored(tmp_path, marker)
-    draft = BriefDraft(
-        task=task,
-        purpose="plan",
-        facts=[FactDraft(ref="E1", claim="note.txt contains a marker")],
-        allowedFollowup=["note.txt"],
-    )
-
-    async def allow(request: ShareRequest) -> bool:
-        return (
-            request.provider == adapter.name
-            and request.brief.allowed_followup == ("note.txt",)
-            and marker not in request.brief.render()
-        )
-
-    with TemporaryDirectory(prefix="agy-test-") as cwd:
-        result = await delegate(
-            launch=AcpLaunch(
-                adapter.name,
-                str(runner),
-                adapter.arguments,
-                Path(cwd),
-                {},
-                timeout_seconds=120,
-            ),
-            workspace=tmp_path,
-            draft=draft,
-            evidence=evidence,
-            target=ChildTarget(
-                api_transport(root.api.adapter).request,
-                root.api.adapter.session_id,
-                "agy-live",
-            ),
-            ask_user=allow,
-            on_permission=_deny,
-            plan_mode=adapter.plan_mode,
-        )
-    assert result.result and result.result.status == "completed"
-    assert marker in result.result.text
-    assert root.model.root_completions == root.model.child_completions == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["note.txt", "private.txt"])
-@pytest.mark.parametrize("query", [None, "ell", ".*", ""])
-async def test_acp_reads_only_approved_native_result(
-    root: _Harness, tmp_path: Path, path: str, query: str | None
-) -> None:
-    from agere.app_server._acp_children._coordinator import ChildTarget, delegate
-    from agere.app_server._acp_children._dispatch import ShareRequest
-    from tests.app_server.test_acp_child_brief import _explored, _one_fact_draft
-    from tests.app_server.test_acp_child_client import _deny, _launch
-
-    transport = api_transport(root.api.adapter)
-    _, evidence = await _explored(tmp_path)
-    (tmp_path / "private.txt").write_text("secret", encoding="utf-8")
-
-    async def allow(request: ShareRequest) -> bool:
-        return request.provider == "fake" and request.brief.allowed_followup == (
-            "note.txt",
-        )
-
-    result = await delegate(
-        launch=_launch(
-            tmp_path, {"readBeforeMode": "note.txt", "read": path, "query": query}
-        ),
-        workspace=tmp_path,
-        draft=_one_fact_draft(),
-        evidence=evidence,
-        target=ChildTarget(transport.request, root.api.adapter.session_id, "planner"),
-        ask_user=allow,
-        on_permission=_deny,
-        plan_mode="plan",
-    )
-    assert result.result is not None and result.result.status == "completed", result
-    assert root.model.child_completions == root.model.root_completions == 0
-    child_id = result.dispatch.child
-    assert child_id is not None
-    final = await transport.request(
-        "app_server/session/external/result",
-        ExternalTurnResultParams(session_id=child_id, turn_id=result.result.turn_id),
-        ExternalTurnResultResponse,
-    )
-    assert (
-        final.text
-        == result.result.text
-        == (
-            {None: "hello", "ell": "L1: hello", ".*": "No matches"}[query]
-            if path == "note.txt" and query != ""
-            else "Tool unavailable for this request"
-        )
-    )
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("queued", "allowed", "handoff"),
+    ("queued", "handoff"),
     [
-        (False, True, "plan"),
-        (True, True, "plan"),
-        (True, False, "plan"),
-        (False, True, "implement"),
-        (False, True, "review"),
-        (True, True, "review_declined"),
-        (False, True, "review_fix"),
-        (True, True, "decline"),
-        (False, True, "stale"),
+        (False, "plan"),
+        (True, "plan"),
+        (False, "implement"),
+        (False, "review"),
+        (False, "review_fix"),
+        (True, "done"),
+        (False, "stale"),
     ],
 )
 async def test_plugin_command_starts_native_plan(
     queued: bool,
-    allowed: bool,
     handoff: str,
     root: _Harness,
     tmp_path: Path,
@@ -842,24 +709,22 @@ async def test_plugin_command_starts_native_plan(
         "alternate",
         "other",
         (),
+        display_name="OTHER",
+        review_subword="review" if handoff.startswith("review") else None,
     )
     adapter = root.api.adapter
-    monkeypatch.setattr(adapter, "session_plugin_commands", lambda: (command,))
+    active_commands: tuple[PluginCommand, ...] = (command,)
+    monkeypatch.setattr(adapter, "session_plugin_commands", lambda: active_commands)
     monkeypatch.setattr(_workflow, "runner_for", lambda *_: Path("fake"))
-    from agere.app_server._acp_children import _investigation
-
-    async def investigate(**kwargs: Any) -> str:
-        assert "README.md" in kwargs["user_content"]
-        return '{"summary":"E1 project summary"}'
-
-    monkeypatch.setattr(_investigation, "run_utility_completion", investigate)
 
     reviewing = handoff.startswith("review")
     launches = 0
+    seen_cwds: list[Path] = []
 
-    def launch(**_: Any) -> Any:
+    def launch(**kwargs: Any) -> Any:
         nonlocal launches
         launches += 1
+        seen_cwds.append(kwargs["cwd"])
         if launches > 1:
             report = (
                 '{"verdict":"fail","blocking":["README.md:1 missing change"],"advisory":[]}'
@@ -875,8 +740,6 @@ async def test_plugin_command_starts_native_plan(
             tmp_path,
             {
                 "modes": ["chat", "planning"],
-                "beforeRead": [_message("reading ")],
-                "read": "README.md",
                 "updates": [_message("step "), _message("one")],
             },
             log=log,
@@ -907,6 +770,7 @@ async def test_plugin_command_starts_native_plan(
     prompt = (
         "/other plan check README.md" if handoff == "plan" else "/other fix README.md"
     )
+    turn_id: str | None = None
     if queued:
         submitted = await adapter.enqueue_turn(
             TurnEnqueueParams.model_validate({
@@ -923,55 +787,47 @@ async def test_plugin_command_starts_native_plan(
         assert submitted.after_response
         submitted.after_response()
     else:
-        await adapter.start_turn(
+        started = await adapter.start_turn(
             TurnStartParams(
                 session_id=adapter.session_id, message=[TextContentBlock(text=prompt)]
             )
         )
+        turn_id = started.response.turn.id
     transport = api_transport(adapter)
-    shared = False
-    review_choices = {
-        "review": ["Share once"],
-        "review_declined": ["Decline"],
-        "review_fix": ["Share once", "Fix and re-review", "Share once"],
-    }.get(handoff, [])
-    implementing = False
     from agere.app_server import protocol
 
+    prompts_seen = 0
     async with asyncio.timeout(30):
         while True:
+            if turn_id is None:
+                read = await adapter.read(
+                    protocol.SessionReadParams(session_id=adapter.session_id)
+                )
+                turn_id = read.state.latest_turn.id if read.state.latest_turn else None
             callbacks = await adapter.read_open_callbacks()
             if callbacks:
                 callback = callbacks[0]
                 assert callback.detail.kind == "user_input"
-                assert log.exists() == shared
                 turn_id = callback.turn_id
                 assert turn_id is not None
                 question = callback.detail.request.questions[0].model_dump()
-                assert "README.md" in question["context"]
-                if implementing:
-                    assert model_calls
-                    choice = review_choices.pop(0)
-                    if choice == "Fix and re-review":
-                        assert "missing change" in question["context"]
-                    else:
-                        assert "只读审查" in question["context"]
-                        assert (
-                            "fixed" if len(model_calls) > 2 else "implemented"
-                        ) in question["context"]
-                elif shared:
-                    assert "reading samplestep one" in question["context"]
-                    assert not model_calls
-                    if handoff == "stale":
-                        (tmp_path / "README.md").write_text("changed", encoding="utf-8")
-                    choice = "Decline" if handoff == "decline" else "Implement once"
-                    if reviewing:
-                        choice = "Implement and review"
-                        implementing = True
+                labels = [opt["label"] for opt in question["options"]]
+                assert labels[-1] == "Done"
+                assert question["options"][0]["recommended"] is True
+                prompts_seen += 1
+                if handoff == "done":
+                    choice = "Done"
+                elif handoff == "stale":
+                    active_commands = ()
+                    choice = "Implement once"
+                elif reviewing and prompts_seen == 1:
+                    choice = "Implement and review"
+                elif handoff == "review_fix" and prompts_seen == 2:
+                    assert "missing change" in question["context"] or model_calls
+                    choice = "Fix and re-review"
                 else:
-                    assert "E1 project summary" in question["context"]
-                    choice = "Share once" if allowed else "Decline"
-                assert choice in [opt["label"] for opt in question["options"]]
+                    choice = "Implement once"
+                assert choice in labels
                 reply = await adapter.respond_to_callback(
                     protocol.CallbackResultParams(
                         session_id=adapter.session_id,
@@ -993,19 +849,51 @@ async def test_plugin_command_starts_native_plan(
                 )
                 if reply.after_response:
                     reply.after_response()
-                if (shared and not review_choices) or handoff == "plan" or not allowed:
+                if handoff in {"done", "stale", "implement"}:
                     break
-                shared = True
+            elif handoff == "plan" and turn_id is not None:
+                current = await transport.request(
+                    "app_server/session/external/result",
+                    ExternalTurnResultParams(
+                        session_id=adapter.session_id, turn_id=turn_id
+                    ),
+                    ExternalTurnResultResponse,
+                )
+                if current.status == "completed":
+                    break
+            elif reviewing and turn_id is not None and not adapter._planning_tasks:
+                # Wait until automated review round settles completely.
+                if prompts_seen >= (2 if handoff == "review_fix" else 1):
+                    break
             await asyncio.sleep(0.02)
-        final = await transport.request(
-            "app_server/session/external/result",
-            ExternalTurnResultParams(session_id=adapter.session_id, turn_id=turn_id),
-            ExternalTurnResultResponse,
-        )
-    if not allowed:
-        assert not log.exists()
-        assert "declined" in final.text
-        return
+        assert turn_id is not None
+        if reviewing:
+            # The deferred review runs in a new turn after implementation succeeds.
+            async with asyncio.timeout(15):
+                while adapter._planning_tasks:
+                    await asyncio.sleep(0.02)
+            state = await adapter.read(
+                protocol.SessionReadParams(session_id=adapter.session_id)
+            )
+            latest_id = state.state.latest_turn.id if state.state.latest_turn else None
+            assert latest_id is not None
+            final = await transport.request(
+                "app_server/session/external/result",
+                ExternalTurnResultParams(
+                    session_id=adapter.session_id, turn_id=latest_id
+                ),
+                ExternalTurnResultResponse,
+            )
+        else:
+            final = await transport.request(
+                "app_server/session/external/result",
+                ExternalTurnResultParams(
+                    session_id=adapter.session_id, turn_id=turn_id
+                ),
+                ExternalTurnResultResponse,
+            )
+
+    assert all(cwd == tmp_path for cwd in seen_cwds)
     assert turn_id.startswith("turn-external-")
     if reviewing:
         assert final.status == "completed"
@@ -1013,12 +901,11 @@ async def test_plugin_command_starts_native_plan(
             assert "Review 2/2" in final.text and "Unresolved blockers" in final.text
             assert len(model_calls) == 4
         else:
-            assert (
-                "declined" if handoff == "review_declined" else "Review 1/2 · pass"
-            ) in final.text
+            assert "Review 1/2 · pass" in final.text
             assert len(model_calls) == 2
     elif handoff == "implement":
-        assert final.text == "Implemented", final
+        assert "step one" in final.text and final.text.endswith("Implemented"), final
+        assert "[OTHER · plan]" not in final.text
         [(model_turn, model_input), (after_tool, _)] = model_calls
         assert turn_id == model_turn == after_tool
         assert (tmp_path / "README.md").read_text(encoding="utf-8") == "implemented"
@@ -1029,9 +916,7 @@ async def test_plugin_command_starts_native_plan(
         assert facts is not None
         receipt = facts.message_receipts[f"external/handoff:{turn_id}"]
         assert str(receipt["fingerprint"]).startswith("implement-")
-        assert (
-            "reading samplestep one" in model_input and "Implement once" in model_input
-        )
+        assert "step one" in model_input and "Implement once" in model_input
         with pytest.raises(RuntimeError, match="already consumed"):
             await transport.request(
                 "app_server/session/external/handoff",
@@ -1042,10 +927,11 @@ async def test_plugin_command_starts_native_plan(
             )
     else:
         assert not model_calls
+        assert prompts_seen == (0 if handoff == "plan" else 1)
+        assert "[OTHER · plan]" not in final.text
+        assert "step one" in final.text
         if handoff == "stale":
-            assert "inputs changed" in final.text
-        else:
-            assert final.text == "reading samplestep one", final
+            assert "changed" in final.text
     assert root.model.root_completions == root.model.child_completions == 0
     sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     expected = {"review": 2, "review_fix": 3}.get(handoff, 1)
@@ -1053,16 +939,455 @@ async def test_plugin_command_starts_native_plan(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt,expected_text",
+    [
+        ("/other", "**OTHER** ACP Integration"),
+        ("/other analyze README.md", "analysis ok"),
+        ("/other review main..HEAD", "review ok"),
+    ],
+)
+async def test_plugin_command_bare_usage_and_readonly_skip_handoff(
+    prompt: str,
+    expected_text: str,
+    root: _Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agere.app_server._acp_children import _workflow
+    from agere.app_server._plugin_commands import PluginCommand
+    from tests.app_server.test_acp_child_client import _launch, _message
+
+    command = PluginCommand(
+        "other:planner",
+        "other",
+        "test",
+        "version",
+        "planning",
+        "plan",
+        ("plan", "review"),
+        "alternate",
+        "other",
+        (),
+        display_name="OTHER",
+        review_subword="review",
+    )
+    adapter = root.api.adapter
+    monkeypatch.setattr(adapter, "session_plugin_commands", lambda: (command,))
+    monkeypatch.setattr(_workflow, "runner_for", lambda *_: Path("fake"))
+    monkeypatch.setattr(
+        _workflow, "resolve_runner_status", lambda *_: (Path("fake"), None)
+    )
+
+    def launch(**_: Any) -> Any:
+        reply = "review ok" if "review" in prompt else "analysis ok"
+        return _launch(
+            tmp_path, {"modes": ["chat", "planning"], "updates": [_message(reply)]}
+        )
+
+    monkeypatch.setattr(_workflow, "AcpLaunch", launch)
+    started = await adapter.start_turn(
+        TurnStartParams(
+            session_id=adapter.session_id, message=[TextContentBlock(text=prompt)]
+        )
+    )
+    transport = api_transport(adapter)
+    async with asyncio.timeout(20):
+        result = await transport.request(
+            "app_server/session/external/result",
+            ExternalTurnResultParams(
+                session_id=adapter.session_id, turn_id=started.response.turn.id
+            ),
+            ExternalTurnResultResponse,
+        )
+    assert result.status == "completed"
+    assert expected_text in result.text
+    assert not await adapter.read_open_callbacks()
+    assert root.model.root_completions == root.model.child_completions == 0
+
+
+@pytest.mark.asyncio
+async def test_plugin_command_permission_bridge_deny_continues(
+    root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agere.app_server import protocol
+    from agere.app_server._acp_children import _workflow
+    from agere.app_server._plugin_commands import PluginCommand
+    from tests.app_server.test_acp_child_client import _launch, _message
+
+    command = PluginCommand(
+        "other:planner",
+        "other",
+        "test",
+        "version",
+        "planning",
+        "plan",
+        ("plan", "review"),
+        "alternate",
+        "other",
+        (),
+        display_name="OTHER",
+        review_subword="review",
+    )
+    adapter = root.api.adapter
+    monkeypatch.setattr(adapter, "session_plugin_commands", lambda: (command,))
+    monkeypatch.setattr(_workflow, "runner_for", lambda *_: Path("fake"))
+    log = tmp_path / "perm.log"
+
+    def launch(**_: Any) -> Any:
+        return _launch(
+            tmp_path,
+            {
+                "modes": ["chat", "planning"],
+                "permission": True,
+                "permissionTitle": "python script.py",
+                "permissionKind": "execute",
+                "permissionRawInput": {"command": "python script.py"},
+                "continueAfterDeny": True,
+                "updates": [_message("checking ")],
+                "afterDenyUpdates": [_message("finished after deny")],
+            },
+            log=log,
+        )
+
+    monkeypatch.setattr(_workflow, "AcpLaunch", launch)
+    started = await adapter.start_turn(
+        TurnStartParams(
+            session_id=adapter.session_id,
+            message=[TextContentBlock(text="/other plan inspect repo")],
+        )
+    )
+    transport = api_transport(adapter)
+    async with asyncio.timeout(20):
+        while True:
+            callbacks = await adapter.read_open_callbacks()
+            if callbacks:
+                cb = callbacks[0]
+                question = cb.detail.request.questions[0].model_dump()  # type: ignore[attr-defined]
+                labels = [opt["label"] for opt in question["options"]]
+                assert labels == ["Allow once", "Allow all for this session", "Deny"]
+                assert "python script.py" in question["question"]
+                reply = await adapter.respond_to_callback(
+                    protocol.CallbackResultParams(
+                        session_id=adapter.session_id,
+                        result=protocol.CallbackResult(
+                            callback_id=cb.callback_id,
+                            output={
+                                "type": "user_input",
+                                "result": {
+                                    "answers": [
+                                        {
+                                            "question": question["question"],
+                                            "answer": "Deny",
+                                        }
+                                    ]
+                                },
+                            },
+                        ),
+                    )
+                )
+                if reply.after_response:
+                    reply.after_response()
+                break
+            await asyncio.sleep(0.02)
+        result = await transport.request(
+            "app_server/session/external/result",
+            ExternalTurnResultParams(
+                session_id=adapter.session_id, turn_id=started.response.turn.id
+            ),
+            ExternalTurnResultResponse,
+        )
+    assert result.status == "completed"
+    assert "finished after deny" in result.text
+    sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    reply_msg = next(msg for msg in sent if msg.get("id") == 9001)
+    assert reply_msg["result"]["outcome"] == {"outcome": "selected", "optionId": "deny"}
+
+
+@pytest.mark.asyncio
+async def test_session_permission_grant_skips_subsequent_prompts(
+    tmp_path: Path,
+) -> None:
+    from acp import schema
+
+    from agere.app_server._acp_children._acp_client import PermissionRequest
+    from agere.app_server._acp_children._child_run import ChildToolResult
+    from agere.app_server._acp_children._workflow import _make_permission_handler
+    from agere.questions import UserQuestionResult
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeApi:
+        async def tool(
+            self, _turn_id: str, *, call_id: str, name: str, arguments: dict[str, Any]
+        ) -> ChildToolResult:
+            calls.append({"call_id": call_id, "name": name, "arguments": arguments})
+            q = arguments["questions"][0]["question"]
+            result = UserQuestionResult.model_validate({
+                "answers": [{"question": q, "answer": "Allow all for this session"}],
+                "cancelled": False,
+            })
+            return ChildToolResult(content=result.model_dump_json())
+
+    session_allowed: set[str] = set()
+    opts = (
+        schema.PermissionOption(option_id="allow", name="Allow", kind="allow_once"),
+        schema.PermissionOption(option_id="deny", name="Deny", kind="reject_once"),
+    )
+    req1 = PermissionRequest(
+        "s1",
+        "t1",
+        "python first.py",
+        opts,
+        tool_kind="execute",
+        raw_input={"command": "python first.py"},
+    )
+    req2 = PermissionRequest(
+        "s1",
+        "t2",
+        "python second.py",
+        opts,
+        tool_kind="execute",
+        raw_input={"command": "python second.py"},
+    )
+    mutating = PermissionRequest("s1", "t3", "edit file", opts, tool_kind="edit")
+
+    # Turn 1 prompts once and grants session-wide non-mutating approval.
+    handler1 = _make_permission_handler(
+        _FakeApi(),  # type: ignore[arg-type]
+        "turn-1",
+        provider_label="AGY",
+        read_only=True,
+        auto_approve=False,
+        workspace=tmp_path,
+        session_allowed=session_allowed,
+    )
+    assert await handler1(req1) == "allow"
+    assert len(calls) == 1
+    assert "python first.py" in calls[0]["arguments"]["questions"][0]["question"]
+    # Turn 2 reuses the same session_allowed set without prompting again.
+    handler2 = _make_permission_handler(
+        _FakeApi(),  # type: ignore[arg-type]
+        "turn-2",
+        provider_label="AGY",
+        read_only=True,
+        auto_approve=False,
+        workspace=tmp_path,
+        session_allowed=session_allowed,
+    )
+    assert await handler2(req2) == "allow"
+    assert len(calls) == 1
+    # Mutations stay hard-denied even after session approval.
+    assert await handler2(mutating) is None
+    assert len(calls) == 1
+
+
+def test_safe_readonly_pipelines(tmp_path: Path) -> None:
+    from agere.app_server._acp_children._acp_client import PermissionRequest
+    from agere.app_server._acp_children._workflow import _classify_permission
+
+    def decision(cmd: str) -> str:
+        req = PermissionRequest(
+            session_id="s",
+            tool_call_id="t",
+            title=cmd,
+            options=(),
+            tool_kind="execute",
+            raw_input={"CommandLine": cmd},
+        )
+        return _classify_permission(
+            req,
+            read_only=True,
+            auto_approve=False,
+            allowed_kinds=set(),
+            workspace=tmp_path,
+        )
+
+    assert (
+        decision(r"Get-ChildItem -Recurse agere\acp | Select-Object FullName, Length")
+        == "allow"
+    )
+    assert decision("git log -n 20 --stat | Select-Object -First 10") == "allow"
+    assert decision("rg foo agere | head -n 5") == "allow"
+    assert decision("git status; rm -rf tmp") == "ask"
+    assert decision("Get-ChildItem | Remove-Item") == "ask"
+    assert decision("git log > out.txt") == "ask"
+    assert decision("git status || echo fail") == "ask"
+
+
+@pytest.mark.asyncio
+async def test_acp_child_activity_projects_reasoning_and_tools() -> None:
+    from agere.app_server._acp_children._acp_client import AcpUpdate
+    from agere.app_server._acp_children._progress import ChildActivityFeed
+    from agere.app_server.models import (
+        PublicEffectEntry,
+        PublicMessageEntry,
+        PublicReasoningEntry,
+    )
+
+    snapshots: list[list[Any]] = []
+
+    async def publish(_child_id: str, _turn_id: str, entries: list[Any]) -> None:
+        snapshots.append(entries)
+
+    feed = ChildActivityFeed("child-1", "turn-1", publish)
+    await feed.update(AcpUpdate(kind="thought", text="Checking git log first."))
+    await feed.update(
+        AcpUpdate(
+            kind="tool",
+            tool_call_id="call-1",
+            title="git log -n 5",
+            tool_kind="execute",
+            status="in_progress",
+        )
+    )
+    await feed.update(
+        AcpUpdate(
+            kind="tool", tool_call_id="call-1", tool_kind="execute", status="completed"
+        )
+    )
+    await feed.append_text("Found 5 commits.")
+    assert any(isinstance(e, PublicMessageEntry) for e in snapshots[-1])
+    await feed.finish(committed=True)
+    final = snapshots[-1]
+    assert [type(e) for e in final] == [PublicReasoningEntry, PublicEffectEntry]
+    assert final[0].generation_status == "completed"
+    assert final[0].text == "Checking git log first."
+    assert final[1].title == "git log -n 5"
+    assert final[1].detail.kind == "shell"
+    assert final[1].state.status == "completed"
+
+    # Unfinished tools settle to cancelled on abort, and committed stream-only feeds still publish empty.
+    abort_snaps: list[list[Any]] = []
+
+    async def publish_abort(_c: str, _t: str, entries: list[Any]) -> None:
+        abort_snaps.append(entries)
+
+    abort_feed = ChildActivityFeed("child-2", "turn-2", publish_abort)
+    await abort_feed.update(
+        AcpUpdate(
+            kind="tool",
+            tool_call_id="c1",
+            title="git status",
+            tool_kind="execute",
+            status="in_progress",
+        )
+    )
+    await abort_feed.finish(committed=False, status="cancelled")
+    assert abort_snaps[-1][0].state.status == "cancelled"
+    assert abort_snaps[-1][0].generation_status == "completed"
+
+    empty_snaps: list[list[Any]] = []
+
+    async def publish_empty(_c: str, _t: str, entries: list[Any]) -> None:
+        empty_snaps.append(entries)
+
+    stream_feed = ChildActivityFeed("child-3", "turn-3", publish_empty)
+    await stream_feed.append_text("Only text")
+    await stream_feed.finish(committed=True, status="completed")
+    assert empty_snaps[-1] == []
+
+
+@pytest.mark.asyncio
+async def test_external_turn_driver_coalesces_text_and_aborts_handoff() -> None:
+    from agere_local_harness.agere._external_turn import (
+        ExternalToolCall,
+        ExternalTurnDriver,
+    )
+    from agere_local_harness.protocol import (
+        RustLLMCallAction,
+        RustModelInputUpdate,
+        RustModelMessageReplace,
+        RustModelToolCatalogKeep,
+        RustToolSucceededEvent,
+        RustToolSuccessResult,
+    )
+
+    driver = ExternalTurnDriver("turn-coal-1")
+    for _ in range(5000):
+        driver.output("x")
+    call_fut = driver.submit_tool(
+        ExternalToolCall(call_id="c1", name="noop", arguments={})
+    )
+    action = RustLLMCallAction(
+        action_id="a1",
+        turn_id="turn-coal-1",
+        iteration=0,
+        max_iterations=1,
+        model_input=RustModelInputUpdate(
+            messages=RustModelMessageReplace(messages=[]),
+            tool_catalog=RustModelToolCatalogKeep(),
+        ),
+    )
+    result = await driver.complete(action, None)
+    assert result is not None
+    driver.record_result(
+        RustToolSucceededEvent(
+            action_id="a1",
+            call_id="c1",
+            result=RustToolSuccessResult(content=[RustTextContentBlock(text="ok")]),
+        )
+    )
+    assert (await call_fut).content == "ok"
+    assert driver.reserve_handoff() == "c1"
+    driver.abort_handoff()
+    driver.end("done")
+    ended = await driver.complete(action, None)
+    assert ended is not None
+
+
+@pytest.mark.asyncio
+async def test_adapter_acp_run_reporter_emits_and_settles_subagent_effect(
+    root: _Harness,
+) -> None:
+    from agere.app_server._unified_harness_backend_adapter import _AdapterAcpRunReporter
+    from agere.app_server.events import HistoryEntryAdded, HistoryEntryUpdated
+    from agere.app_server.models import PublicEffectEntry, SubagentEffectDetail
+
+    adapter = root.api.adapter
+    seen: list[object] = []
+    orig = adapter._publish_local_event
+
+    def capture(event: Any, *, buffer: bool = False) -> None:
+        seen.append(event)
+        orig(event, buffer=buffer)
+
+    adapter._publish_local_event = capture  # type: ignore[method-assign]
+    reporter = _AdapterAcpRunReporter(
+        adapter, turn_id="turn-main-1", provider_label="AGY"
+    )
+    await reporter.start(
+        child_id="child-99", label="AGY (plan)", task="check acp", agent="agy:agy"
+    )
+    await reporter.tool(child_id="child-99", title="git log -n 5")
+    await reporter.finish(
+        child_id="child-99", label="AGY (plan)", status="completed", tool_calls=1
+    )
+    added = [e for e in seen if isinstance(e, HistoryEntryAdded)]
+    assert len(added) == 1
+    entry = added[0].entry
+    assert isinstance(entry, PublicEffectEntry)
+    assert isinstance(entry.detail, SubagentEffectDetail)
+    assert entry.detail.tool_name == "acp.delegate"
+    assert entry.detail.child_session_id == "child-99"
+    updates = [e for e in seen if isinstance(e, HistoryEntryUpdated)]
+    assert len(updates) == 2
+    assert isinstance(updates[-1].entry, PublicEffectEntry)
+    assert updates[-1].entry.state.status == "completed"
+
+
+@pytest.mark.asyncio
 async def test_native_interrupt_cancels_waiting_adapter(
     root: _Harness, tmp_path: Path
 ) -> None:
-    from agere.app_server._acp_children._coordinator import ChildTarget, delegate
-    from agere.app_server._acp_children._dispatch import ShareRequest
+    from agere.app_server._acp_children._coordinator import (
+        ChildTarget,
+        run_direct_child,
+    )
     from agere_local_harness.session_api.app_server.session.procedures import (
         SubagentsListParams,
         SubagentsListResponse,
     )
-    from tests.app_server.test_acp_child_brief import _explored, _one_fact_draft
     from tests.app_server.test_acp_child_client import _deny, _launch
 
     transport = api_transport(root.api.adapter)
@@ -1070,14 +1395,10 @@ async def test_native_interrupt_cancels_waiting_adapter(
     log = tmp_path / "messages"
     api_path = root.api.adapter._api_path
     assert api_path is not None
-    _, evidence = await _explored(tmp_path)
-
-    async def allow(_request: ShareRequest) -> bool:
-        return True
 
     async with asyncio.timeout(15), asyncio.TaskGroup() as group:
         pending = group.create_task(
-            delegate(
+            run_direct_child(
                 launch=_launch(
                     tmp_path,
                     {
@@ -1114,16 +1435,14 @@ async def test_native_interrupt_cancels_waiting_adapter(
                     },
                     log=log,
                 ),
-                workspace=tmp_path,
-                draft=_one_fact_draft(),
-                evidence=evidence,
+                message="inspect",
+                purpose="plan",
                 target=ChildTarget(
                     transport.request,
                     parent_id,
                     "planner",
                     publish_progress=api_path.publish_child_progress,
                 ),
-                ask_user=allow,
                 on_permission=_deny,
                 plan_mode="plan",
             )

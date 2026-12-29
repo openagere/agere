@@ -1227,8 +1227,16 @@ class LocalSessionApiTransport:
         driver = self._driver_for(params.turn_id)
         call_id = driver.reserve_handoff()
         response = ExternalTurnEndResponse()
-        await self._record_receipt(key, call_id, response)
+        try:
+            await self._record_receipt(key, call_id, response)
+        except BaseException:
+            if self._session.active_turn_id == params.turn_id:
+                driver.abort_handoff()
+            else:
+                driver.finish()
+            raise
         if self._session.active_turn_id != params.turn_id:
+            driver.finish()
             raise ExternalTurnError("External turn ended during handoff")
         driver.resume_model()
         return response

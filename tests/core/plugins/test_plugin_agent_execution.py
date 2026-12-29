@@ -222,16 +222,3 @@ def test_a_bound_agent_is_not_offered_to_the_model(tmp_path: Path) -> None:
     assert plugin_agent_sources(resolution.agents) == []
 
 
-def test_a_bound_child_projects_its_execution_kind(tmp_path: Path) -> None:
-    """*Prepare*: A resolved plugin whose agent is bound to an adapter.
-    *Do*: Ask how a child of that agent type runs, and how a model child does.
-    *Assert*: The bound child reads as ``acp`` with the agent's display name;
-        any other agent type reads as a model subagent.
-    """
-    from agere.app_server._plugin_commands import child_execution
-
-    _plugin(tmp_path, "agy", {"agy": _AGENT_DOCUMENT})
-    resolution = _resolve(tmp_path)
-    assert child_execution(resolution.agents, "agy:agy") == ("acp", "AGY")
-    assert child_execution(resolution.agents, "other") == (None, None)
-    assert child_execution(resolution.agents, None) == (None, None)

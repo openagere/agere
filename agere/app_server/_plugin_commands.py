@@ -19,6 +19,8 @@ from agere.core.plugins._native import PluginAgentDefinition, PluginDescriptor
 
 PLAN_SUBWORD = "plan"
 """The independent subword that asks for a read-only planning Turn."""
+REVIEW_SUBWORD = "review"
+"""The independent subword that asks for a read-only review Turn."""
 
 _NON_USER_PREFIXES = ("```", "~~~", ">", "<!--")
 """How text that quotes or embeds another text opens; it starts no command."""
@@ -42,6 +44,10 @@ class PluginCommand:
     adapter: str
     program: str
     arguments: tuple[str, ...]
+    display_name: str = ""
+    """The provider's human-readable label, e.g. ``AGY``."""
+    review_subword: str | None = None
+    """The subword that selects a standalone read-only review Turn, when supported."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +57,7 @@ class TypedCommand:
     command: PluginCommand
     plan: bool
     task: str
+    review: bool = False
 
 
 def plugin_commands(
@@ -89,25 +96,35 @@ def plugin_commands(
                 adapter=execution.adapter,
                 program=execution.program,
                 arguments=execution.arguments,
+                display_name=definition.profile.display_name,
+                review_subword=(
+                    REVIEW_SUBWORD if "review" in execution.purposes else None
+                ),
             )
         )
     return tuple(commands), tuple(issues)
 
 
 def command_views(commands: Sequence[PluginCommand]) -> list[CommandView]:
-    return [
-        CommandView(
-            name=command.command,
-            description=command.description,
-            input_hint=f"{command.plan_subword} <task> | <task>"
-            if command.plan_subword
-            else "<task>",
-            command_id=command.command_id,
-            revision=command.revision,
+    views: list[CommandView] = []
+    for command in commands:
+        if not command.revision:
+            continue
+        hints = ["<task>"]
+        if command.plan_subword:
+            hints.append(f"{command.plan_subword} <task>")
+        if command.review_subword:
+            hints.append(f"{command.review_subword} [scope]")
+        views.append(
+            CommandView(
+                name=command.command,
+                description=command.description,
+                input_hint=" | ".join(hints),
+                command_id=command.command_id,
+                revision=command.revision,
+            )
         )
-        for command in commands
-        if command.revision
-    ]
+    return views
 
 
 def typed_command(
@@ -126,18 +143,30 @@ def typed_command(
     if not stripped.startswith("/") or stripped.startswith(_NON_USER_PREFIXES):
         return None
     first_line, _, later_lines = stripped.partition("\n")
-    head, _, tail = first_line.strip().partition(" ")
+    head_parts = first_line.strip().split(None, 1)
+    head = head_parts[0] if head_parts else ""
+    tail = head_parts[1] if len(head_parts) > 1 else ""
     command = next((item for item in commands if f"/{item.command}" == head), None)
     if command is None:
         return None
-    rest = " ".join(part for part in (tail.strip(), later_lines.strip()) if part)
+    if tail and later_lines:
+        rest = f"{tail.strip()}\n{later_lines.rstrip()}"
+    elif tail:
+        rest = tail.strip()
+    else:
+        rest = later_lines.strip()
     plan = False
-    if command.plan_subword is not None:
-        word, _, after = rest.partition(" ")
-        if word == command.plan_subword:
-            plan = True
-            rest = after.strip()
-    return TypedCommand(command=command, plan=plan, task=rest)
+    review = False
+    word_parts = rest.split(None, 1)
+    word = word_parts[0] if word_parts else ""
+    after = word_parts[1] if len(word_parts) > 1 else ""
+    if command.plan_subword is not None and word == command.plan_subword:
+        plan = True
+        rest = after.strip()
+    elif command.review_subword is not None and word == command.review_subword:
+        review = True
+        rest = after.strip()
+    return TypedCommand(command=command, plan=plan, task=rest, review=review)
 
 
 def legacy_command_hint(text: str, commands: Sequence[PluginCommand]) -> str | None:
@@ -201,6 +230,7 @@ def binding_matches(
 
 __all__ = [
     "PLAN_SUBWORD",
+    "REVIEW_SUBWORD",
     "PluginCommand",
     "TypedCommand",
     "binding_matches",
@@ -210,12 +240,3 @@ __all__ = [
     "plugin_commands",
     "typed_command",
 ]
-
-
-def child_execution(
-    definitions: Sequence[PluginAgentDefinition], agent_type: str | None
-) -> tuple[str | None, str | None]:
-    for definition in definitions:
-        if definition.name == agent_type and definition.execution is not None:
-            return definition.execution.kind, definition.profile.display_name
-    return None, None

@@ -433,7 +433,10 @@ async def test_prompt_timeout_sends_one_session_cancel(tmp_path: Path) -> None:
         on_update=observe,
         on_permission=_deny,
     )
-    assert result.status == "failed" and "did not answer" in (result.error or "")
+    assert result.status == "failed" and any(
+        phrase in (result.error or "")
+        for phrase in ("no activity for", "run limit", "did not answer")
+    )
     assert _methods(log).count("session/cancel") == 1
 
 
@@ -464,3 +467,343 @@ async def test_cancel_silent_initialization(tmp_path: Path) -> None:
     methods = _methods(log)
     assert methods[0] == "initialize"
     assert set(methods[1:]) <= {"$/cancel_request"}
+
+
+@pytest.mark.asyncio
+async def test_denied_permission_selects_reject_once_and_continues(
+    tmp_path: Path,
+) -> None:
+    log = tmp_path / "deny.log"
+    launch = _launch(
+        tmp_path,
+        {
+            "permission": True,
+            "permissionTitle": "rm -rf /tmp/x",
+            "permissionKind": "execute",
+            "permissionRawInput": {"command": "rm -rf /tmp/x"},
+            "continueAfterDeny": True,
+            "updates": [_message("before ")],
+            "afterDenyUpdates": [_message("continued")],
+        },
+        log=log,
+    )
+    seen: list[str] = []
+
+    async def on_update(update: AcpUpdate) -> None:
+        if update.kind == "text":
+            seen.append(update.text)
+
+    result = await run_prompt(
+        launch,
+        message="inspect",
+        plan_mode="plan",
+        on_update=on_update,
+        on_permission=_deny,
+    )
+    assert result.status == "completed", result
+    assert result.permission_denials == 1
+    assert seen == ["before ", "continued"]
+    sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    reply = next(msg for msg in sent if msg.get("id") == 9001)
+    assert reply["result"]["outcome"] == {"outcome": "selected", "optionId": "deny"}
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_permission_sends_cancelled_outcome(tmp_path: Path) -> None:
+    log = tmp_path / "cancel_perm.log"
+    cancel = asyncio.Event()
+
+    async def on_permission(_request: Any) -> str | None:
+        cancel.set()
+        return None
+
+    async def on_update(_update: AcpUpdate) -> None:
+        pass
+
+    result = await run_prompt(
+        _launch(tmp_path, {"permission": True, "permissionKind": "execute"}, log=log),
+        message="inspect",
+        plan_mode="plan",
+        on_update=on_update,
+        on_permission=on_permission,
+        cancel=cancel,
+    )
+    assert result.status == "cancelled", result
+    sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    reply = next(msg for msg in sent if msg.get("id") == 9001)
+    assert reply["result"]["outcome"] == {"outcome": "cancelled"}
+
+
+@pytest.mark.asyncio
+async def test_permission_callback_exception_returns_cancelled_outcome(
+    tmp_path: Path,
+) -> None:
+    log = tmp_path / "perm_err.log"
+
+    async def boom(_request: Any) -> str | None:
+        raise ValueError("ask_user_question cancelled")
+
+    async def on_update(_update: AcpUpdate) -> None:
+        pass
+
+    result = await run_prompt(
+        _launch(
+            tmp_path,
+            {
+                "permission": True,
+                "permissionKind": "execute",
+                "continueAfterDeny": True,
+            },
+            log=log,
+        ),
+        message="inspect",
+        plan_mode="plan",
+        on_update=on_update,
+        on_permission=boom,
+    )
+    assert result.status in {"completed", "cancelled", "failed"}
+    sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    reply = next(msg for msg in sent if msg.get("id") == 9001)
+    assert "error" not in reply
+    assert reply["result"]["outcome"] == {"outcome": "cancelled"}
+
+
+def test_env_inheritance_and_auth_error_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    import acp
+
+    from agere.app_server._acp_children._acp_client import (
+        _inherited_env,
+        _is_auth_error,
+    )
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("AGERE_ACP_AGY_RUNNER", "C:/secret/runner.exe")
+    env = _inherited_env()
+    assert env.get("HTTP_PROXY") == "http://127.0.0.1:8888"
+    assert "AGERE_ACP_AGY_RUNNER" not in env
+
+    assert _is_auth_error(acp.RequestError(-32000, "登录已过期"))
+    assert _is_auth_error(acp.RequestError(-32603, "Please authenticate first"))
+    assert not _is_auth_error(acp.RequestError(-32602, "Invalid params"))
+
+
+@pytest.mark.asyncio
+async def test_result_text_populated_on_completion(tmp_path: Path) -> None:
+    launch = _launch(tmp_path, {"updates": [_message("hello "), _message("world")]})
+
+    async def on_update(_update: AcpUpdate) -> None:
+        pass
+
+    result = await run_prompt(
+        launch, message="hi", plan_mode=None, on_update=on_update, on_permission=_deny
+    )
+    assert result.status == "completed"
+    assert result.text == "hello world"
+
+
+@pytest.mark.asyncio
+async def test_watchdog_distinguishes_idle_and_tool_timeouts() -> None:
+    from agere.app_server._acp_children._acp_client import _HostClient, _watchdog_error
+
+    async def _noop(_item: Any) -> None:
+        pass
+
+    async def _allow(_req: Any) -> str | None:
+        return None
+
+    client = _HostClient(_noop, _allow, AcpLaunch("fake", "x", (), Path(".")))
+    # Before prompt starts, startup timeout triggers.
+    assert (
+        _watchdog_error(
+            client,
+            idle_elapsed=61.0,
+            active_elapsed=61.0,
+            startup_limit=60.0,
+            idle_limit=180.0,
+            tool_idle_limit=600.0,
+            max_total_limit=1800.0,
+        )
+        == "The adapter failed to initialize within 60 s."
+    )
+    # After prompt starts with no active tool, idle timeout triggers.
+    client.started_prompt = True
+    assert (
+        _watchdog_error(
+            client,
+            idle_elapsed=181.0,
+            active_elapsed=181.0,
+            startup_limit=60.0,
+            idle_limit=180.0,
+            tool_idle_limit=600.0,
+            max_total_limit=1800.0,
+        )
+        == "The adapter stopped responding (no activity for 180 s)."
+    )
+    # With an active tool, tool-idle timeout names the tool.
+    client.active_tools["t1"] = "pytest tests/app_server"
+    assert (
+        _watchdog_error(
+            client,
+            idle_elapsed=200.0,
+            active_elapsed=200.0,
+            startup_limit=60.0,
+            idle_limit=180.0,
+            tool_idle_limit=600.0,
+            max_total_limit=1800.0,
+        )
+        is None
+    )
+    msg = _watchdog_error(
+        client,
+        idle_elapsed=601.0,
+        active_elapsed=601.0,
+        startup_limit=60.0,
+        idle_limit=180.0,
+        tool_idle_limit=600.0,
+        max_total_limit=1800.0,
+    )
+    assert (
+        msg
+        == "The adapter timed out while running `pytest tests/app_server` (600 s without output)."
+    )
+    # Max total cap triggers even if active tool has not exceeded tool idle limit.
+    assert (
+        _watchdog_error(
+            client,
+            idle_elapsed=10.0,
+            active_elapsed=1801.0,
+            startup_limit=60.0,
+            idle_limit=180.0,
+            tool_idle_limit=600.0,
+            max_total_limit=1800.0,
+        )
+        == "The adapter exceeded the 1800 s run limit."
+    )
+
+
+@pytest.mark.asyncio
+async def test_watchdog_pauses_while_waiting_for_permission(tmp_path: Path) -> None:
+    log = tmp_path / "pause_perm.log"
+    base = _launch(
+        tmp_path,
+        {
+            "permission": True,
+            "permissionKind": "execute",
+            "permissionTitle": "python slow.py",
+            "continueAfterDeny": True,
+            "updates": [_message("ok ")],
+            "afterDenyUpdates": [_message("done")],
+        },
+        log=log,
+    )
+    launch = AcpLaunch(
+        provider=base.provider,
+        program=base.program,
+        arguments=base.arguments,
+        cwd=base.cwd,
+        env=base.env,
+        timeout_seconds=600.0,
+        startup_timeout_seconds=10.0,
+        idle_timeout_seconds=0.35,
+        tool_idle_timeout_seconds=0.35,
+        max_total_timeout_seconds=10.0,
+    )
+
+    async def slow_permission(_req: Any) -> str | None:
+        # Longer than idle_timeout_seconds: watchdog must pause while user decides.
+        await asyncio.sleep(0.7)
+        return None
+
+    async def on_update(_update: AcpUpdate) -> None:
+        pass
+
+    result = await run_prompt(
+        launch,
+        message="inspect",
+        plan_mode="plan",
+        on_update=on_update,
+        on_permission=slow_permission,
+    )
+    assert result.status == "completed", result
+    assert result.text == "ok done"
+
+
+@pytest.mark.asyncio
+async def test_streaming_updates_keep_idle_watchdog_alive(tmp_path: Path) -> None:
+    log = tmp_path / "silent_hang.log"
+    base = _launch(
+        tmp_path,
+        {
+            "waitForCancel": True,
+            "updates": [
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "t1",
+                    "title": "long search",
+                    "kind": "execute",
+                    "status": "in_progress",
+                }
+            ],
+        },
+        log=log,
+    )
+    launch = AcpLaunch(
+        provider=base.provider,
+        program=base.program,
+        arguments=base.arguments,
+        cwd=base.cwd,
+        env=base.env,
+        timeout_seconds=600.0,
+        startup_timeout_seconds=10.0,
+        idle_timeout_seconds=0.4,
+        tool_idle_timeout_seconds=0.5,
+        max_total_timeout_seconds=10.0,
+    )
+
+    async def on_update(_update: AcpUpdate) -> None:
+        pass
+
+    result = await run_prompt(
+        launch,
+        message="hang",
+        plan_mode="plan",
+        on_update=on_update,
+        on_permission=_deny,
+    )
+    assert result.status == "failed"
+    assert result.error is not None
+    assert "long search" in result.error
+    assert "session/cancel" in _methods(log)
+
+
+@pytest.mark.asyncio
+async def test_silent_idle_hang_times_out_and_cancels(tmp_path: Path) -> None:
+    log = tmp_path / "idle_hang.log"
+    base = _launch(tmp_path, {"waitForCancel": True}, log=log)
+    launch = AcpLaunch(
+        provider=base.provider,
+        program=base.program,
+        arguments=base.arguments,
+        cwd=base.cwd,
+        env=base.env,
+        timeout_seconds=600.0,
+        startup_timeout_seconds=10.0,
+        idle_timeout_seconds=0.35,
+        tool_idle_timeout_seconds=5.0,
+        max_total_timeout_seconds=10.0,
+    )
+
+    async def on_update(_update: AcpUpdate) -> None:
+        pass
+
+    result = await run_prompt(
+        launch,
+        message="hang",
+        plan_mode="plan",
+        on_update=on_update,
+        on_permission=_deny,
+    )
+    assert result.status == "failed"
+    assert result.error is not None
+    assert "no activity for" in result.error
+    assert "session/cancel" in _methods(log)

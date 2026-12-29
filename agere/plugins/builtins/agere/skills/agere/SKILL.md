@@ -1468,33 +1468,53 @@ purposes = ["plan", "review"]
 - `adapter` names an approved adapter of the host, never a program of its own:
   the host resolves it to the program and fixed arguments it may start (today
   `agy` → `agy acp`). `command` is the entry word, without its slash; the host
-  registers `/<command>` and `/<command> plan` for the session and lists
-  them in `commands/list` and the local runtime's `pluginCommands` menu
-  with a `commandId` and a `revision` (the plugin's
-  content digest). A command is only started from the user's own typed text or
-  a matching client reference, never from injected messages, quotes or code blocks.
+  registers `/<command>`, `/<command> plan`, and (when `"review"` is in
+  `purposes`) `/<command> review` for the session and lists them in
+  `commands/list` and the local runtime's `pluginCommands` menu with a
+  `commandId` and a `revision` (the plugin's content digest). A command is only
+  started from the user's own typed text or a matching client reference, never
+  from injected messages, quotes or code blocks.
 - The local Session API handles explicit text commands and preserves the plugin
   ID and revision on queued prompts. Only an approved adapter can run. The
   host excludes execution-bound agents from the model's delegation list.
-- Configure AGERE_ACP_AGY_RUNNER before starting the server. It names the
-  absolute path to an isolated launcher outside the workspace. The host
-  passes the fixed `acp --sandbox --disable-telemetry` arguments and uses a temporary working directory.
+- Configure `AGERE_ACP_AGY_RUNNER` before starting the server. It names the
+  absolute path to an isolated launcher outside the workspace (on Windows
+  `.exe`, `.cmd`, or `.bat`; on POSIX executable with `X_OK`). The host passes
+  the fixed `acp --sandbox --disable-telemetry` arguments and starts the
+  adapter directly in the workspace (`cwd = workspace`) in read-only mode with
+  inherited host environment (preserving proxies, CA bundles, and credentials).
   The launcher is responsible for process isolation.
-- Both /agy and /agy plan start with a read-only plan. The host checks
-  up to six project files. The active model can select follow-up reads
-  and suggest a summary before the host asks about sharing with ACP.
-  The grant includes full reads and literal searches of listed file versions. A changed file
-  requires fresh investigation. The adapter needs plan mode and HTTP MCP.
-- The user can cancel the ACP child. `/agy plan` ends after showing the plan.
-  For `/agy`, the host asks **Implement once** separately for plans up to 16 KiB.
-  After confirmation it rechecks the inputs and returns the same turn to the
-  native model under existing tool permissions. A decline leaves the plan
-  for inspection. **Implement and review** asks for a separate review
-  turn after success, if still idle. Each review asks again before sharing
-  the selected current files. Blockers require separate approval to fix.
-  **Fix and re-review** requests a second and final review.
-  Interrupted delegations do not restart automatically.
-  Disable the plugin and reload to remove its entry.
+- Bare `/agy` prints a status and usage card without starting the adapter and
+  does not require a runnable native model. `/agy <task>`, `/agy plan <task>`,
+  and `/agy review [scope]` run directly in read-only mode with no upfront
+  share modal, emit a native `SubagentEffectDetail` row (`acp.delegate`) in
+  Main (with live `→ <tool>` progress, `Enter`-to-open-child navigation, and
+  `Worked for` folding on completion), stream standard Markdown directly into
+  Main (no custom banner or spinner style), and mirror live thoughts and typed
+  tool calls into the ACP child transcript. Safe read-only operations (`read`,
+  `search`, `think`, safe read-only `git`/inspection commands within the
+  workspace and outside sensitive patterns, and pure read-only pipelines without
+  PowerShell script blocks) are auto-approved; mutating tools (`edit`,
+  `delete`, `move`, `switch_mode`) are denied via `reject_once` so the turn can
+  continue; unsafe `execute`/`fetch`/`other` requests prompt interactively with
+  the specific command/target in the question text (**Allow once**, **Allow all
+  for this session**, **Deny**). Choosing **Allow all for this session**
+  approves subsequent non-mutating requests for the rest of the session
+  (mutations and mode switches remain hard-denied in read-only mode), while
+  `auto_approve` alone never skips the initial prompt. Cancelling interrupts the
+  Main turn cleanly.
+- The user can cancel the ACP child. `/agy plan`, `/agy review`, and pure
+  read-only analysis/question tasks end after displaying the response.
+  For explicit change/fix/implement tasks, the host offers **Implement once**
+  (recommended first), **Implement and review** (when `review` is declared),
+  and **Done** last (results up to 16 KiB; review reports up to 64 KiB). After
+  confirmation it verifies native model availability, rechecks the workspace and
+  command, and returns the same turn to the native model under existing tool
+  permissions. **Implement and review** starts a separate read-only review turn
+  after success if still idle, combining paginated `written_paths` with git
+  baseline diff; blockers require separate approval to fix, and **Fix and
+  re-review** requests a second and final review. Interrupted delegations do not
+  restart automatically. Disable the plugin and reload to remove its entry.
 
 ### Foreign Plugin Formats
 

@@ -55,6 +55,8 @@ class ChildTurnResult:
     status: Literal["completed", "cancelled", "failed"]
     text: str = ""
     error: str | None = None
+    tool_calls: int = 0
+    permission_denials: int = 0
 
 
 type BindTools = Callable[[str], AbstractAsyncContextManager[AcpLaunch]]
@@ -71,6 +73,7 @@ async def run_acp_child(
     bind_tools: BindTools | None = None,
     admitted_turn_id: str | None = None,
     on_activity: OnUpdate | None = None,
+    on_text: Callable[[str], Awaitable[None]] | None = None,
 ) -> ChildTurnResult:
     """Ask the adapter the brief, and put what it says into the child's Turn."""
     turn_id = admitted_turn_id or await api.start_external_turn(message)
@@ -80,6 +83,8 @@ async def run_acp_child(
         if update.kind == "text" and update.text:
             texts.append(update.text)
             await api.output(turn_id, update.text)
+            if on_text is not None:
+                await on_text(update.text)
         elif on_activity is not None:
             await on_activity(update)
 
@@ -98,13 +103,31 @@ async def run_acp_child(
         text = "".join(texts)
         if result.status == "cancelled" or (cancel and cancel.is_set()):
             reason = "cancelled"
-            return ChildTurnResult(turn_id=turn_id, status="cancelled", error=reason)
+            return ChildTurnResult(
+                turn_id=turn_id,
+                status="cancelled",
+                error=reason,
+                tool_calls=result.tool_calls,
+                permission_denials=result.permission_denials,
+            )
         if result.status != "completed" or not text.strip():
             reason = result.error or "External prompt returned no answer"
-            return ChildTurnResult(turn_id=turn_id, status="failed", error=reason)
+            return ChildTurnResult(
+                turn_id=turn_id,
+                status="failed",
+                error=reason,
+                tool_calls=result.tool_calls,
+                permission_denials=result.permission_denials,
+            )
         await api.end(turn_id, "")
         finished = True
-        return ChildTurnResult(turn_id=turn_id, status="completed", text=text)
+        return ChildTurnResult(
+            turn_id=turn_id,
+            status="completed",
+            text=text,
+            tool_calls=result.tool_calls,
+            permission_denials=result.permission_denials,
+        )
     finally:
         if not finished:
             await api.interrupt(turn_id, reason)
@@ -146,40 +169,46 @@ class SessionApiChildTurn:
             SessionHistoryListResponse,
         )
 
-        history = await self._request(
-            "app_server/session/history/list",
-            SessionHistoryListParams(
-                session_id=self._session_id,
-                turn_id=turn_id,
-                page=PageRequest(direction="forward", limit=500),
-            ),
-            SessionHistoryListResponse,
-        )
         paths: dict[str, str] = {}
         written: dict[str, None] = {}
-        for entry in history.page.items:
-            if (
-                isinstance(entry, ToolCallHistoryEntry)
-                and entry.turn_id == turn_id
-                and entry.generation_status == "complete"
-                and entry.tool_kind == "local"
-                and entry.name.removeprefix("file_system.") in {"write_file", "edit"}
-            ):
-                path = (
-                    entry.arguments.get("path")
-                    if isinstance(entry.arguments, dict)
-                    else None
-                )
-                if isinstance(path, str):
-                    paths[entry.tool_call_id] = path
-            elif (
-                isinstance(entry, ToolResultHistoryEntry)
-                and entry.turn_id == turn_id
-                and entry.generation_status == "complete"
-                and entry.error is None
-                and entry.tool_call_id in paths
-            ):
-                written[paths[entry.tool_call_id]] = None
+        cursor: str | None = None
+        while True:
+            history = await self._request(
+                "app_server/session/history/list",
+                SessionHistoryListParams(
+                    session_id=self._session_id,
+                    turn_id=turn_id,
+                    page=PageRequest(direction="forward", limit=500, cursor=cursor),
+                ),
+                SessionHistoryListResponse,
+            )
+            for entry in history.page.items:
+                if (
+                    isinstance(entry, ToolCallHistoryEntry)
+                    and entry.turn_id == turn_id
+                    and entry.generation_status == "complete"
+                    and entry.tool_kind == "local"
+                    and entry.name.removeprefix("file_system.")
+                    in {"write_file", "edit"}
+                ):
+                    path = (
+                        entry.arguments.get("path")
+                        if isinstance(entry.arguments, dict)
+                        else None
+                    )
+                    if isinstance(path, str):
+                        paths[entry.tool_call_id] = path
+                elif (
+                    isinstance(entry, ToolResultHistoryEntry)
+                    and entry.turn_id == turn_id
+                    and entry.generation_status == "complete"
+                    and entry.error is None
+                    and entry.tool_call_id in paths
+                ):
+                    written[paths[entry.tool_call_id]] = None
+            cursor = history.page.next_cursor
+            if cursor is None:
+                break
         return tuple(written)
 
     async def read_entry(self, turn_id: str, call_id: str) -> str | None:

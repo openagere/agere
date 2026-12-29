@@ -111,7 +111,7 @@ def test_registered_provider() -> None:
     assert all(command.arguments == ("acp",) for command in commands)
     views = command_views(commands)
     assert views[0].model_dump(by_alias=True)["commandId"] == "alpha:first"
-    assert views[0].input_hint == "plan <task> | <task>"
+    assert views[0].input_hint == "<task> | plan <task> | review [scope]"
     assert [(view.name, view.command_id, view.revision) for view in views] == [
         ("alpha", "alpha:first", "rev-1"),
         ("beta", "beta:second", "rev-1"),
@@ -169,9 +169,39 @@ def test_injected_command_rejected() -> None:
     assert typed_command("/alpha-plan fix it", commands) is None
 
     plain = typed_command("/alpha fix it", commands)
-    assert plain is not None and plain.plan is False and plain.task == "fix it"
+    assert (
+        plain is not None
+        and plain.plan is False
+        and plain.review is False
+        and plain.task == "fix it"
+    )
     planned = typed_command("/alpha plan fix it", commands)
-    assert planned is not None and planned.plan is True and planned.task == "fix it"
+    assert (
+        planned is not None
+        and planned.plan is True
+        and planned.review is False
+        and planned.task == "fix it"
+    )
+    reviewed = typed_command("/alpha review main..HEAD", commands)
+    assert (
+        reviewed is not None
+        and reviewed.plan is False
+        and reviewed.review is True
+        and reviewed.task == "main..HEAD"
+    )
+    bare_review = typed_command("/alpha review", commands)
+    assert (
+        bare_review is not None
+        and bare_review.review is True
+        and bare_review.task == ""
+    )
+    bare = typed_command("/alpha", commands)
+    assert (
+        bare is not None
+        and bare.plan is False
+        and bare.review is False
+        and bare.task == ""
+    )
     assert legacy_command_hint("/alpha-plan fix it", commands) == (
         "`/alpha-plan` is not a command: use `/alpha plan <task>`."
     )
@@ -204,3 +234,195 @@ def test_a_client_command_claim_is_checked_against_the_session() -> None:
         except CommandBindingRefused:
             continue
         raise AssertionError(f"claim {claim} on {text!r} was accepted")
+
+
+def test_typed_command_handles_tabs_and_preserves_multiline_newlines() -> None:
+    commands = _registered([("alpha", "first", "alpha")])
+    tabbed = typed_command("/alpha\tplan\tline 1\nline 2\n  indented", commands)
+    assert tabbed is not None
+    assert tabbed.plan is True
+    assert tabbed.task == "line 1\nline 2\n  indented"
+
+    multiline = typed_command("/alpha inspect:\n```\na = 1\nb = 2\n```", commands)
+    assert multiline is not None
+    assert multiline.task == "inspect:\n```\na = 1\nb = 2\n```"
+
+
+def test_readonly_shell_guardrails_block_bypasses(tmp_path: Path) -> None:
+    from agere.app_server._acp_children._acp_client import PermissionRequest
+    from agere.app_server._acp_children._workflow import (
+        _classify_permission,
+        _is_readonly_analysis_task,
+        _is_safe_readonly_command,
+    )
+
+    def _exec(cmd: str, locations: tuple[str, ...] = ()) -> PermissionRequest:
+        return PermissionRequest(
+            session_id="s1",
+            tool_call_id="t1",
+            title=cmd,
+            options=(),
+            tool_kind="execute",
+            raw_input={"command": cmd},
+            locations=locations,
+        )
+
+    # Known dangerous bypasses must all be rejected from auto-allow.
+    for dangerous in (
+        "rg --pre sh foo",
+        "fd -x sh -c id",
+        "fd --exec-batch rm",
+        "git grep --open-files-in-pager=calc foo",
+        "git diff --ext-diff",
+        "git diff --no-index a b",
+        "Get-ChildItem | Where-Object { Start-Process calc }",
+        "echo x | sort -o pwned.txt",
+        "git branch evil-branch",
+        "git tag evil-tag",
+        "git branch -df main",
+        'git branch "-D" main',
+        'git diff "--output=pwned"',
+        "cat .env",
+        "cat id_rsa",
+        "Get-Content server.pem",
+        "cat /etc/passwd",
+        "Get-Content ~/.ssh/id_rsa",
+    ):
+        assert not _is_safe_readonly_command(_exec(dangerous), tmp_path), dangerous
+
+    # Safe workspace read-only commands stay allowed.
+    for safe in (
+        "git status",
+        "git log -n 5 --oneline",
+        "git branch -a",
+        "git tag -l",
+        "Get-ChildItem | Select-Object Name",
+    ):
+        assert _is_safe_readonly_command(_exec(safe), tmp_path), safe
+
+    # Read-only mode hard-denies mutations/mode switches and never auto-allows unsafe execute.
+    for kind in ("edit", "delete", "move", "switch_mode"):
+        req = PermissionRequest("s1", "t1", kind, (), tool_kind=kind)
+        assert (
+            _classify_permission(
+                req,
+                read_only=True,
+                auto_approve=True,
+                allowed_kinds={kind},
+                workspace=tmp_path,
+            )
+            == "deny"
+        )
+    unsafe_exec = _exec("rm -rf build")
+    assert (
+        _classify_permission(
+            unsafe_exec,
+            read_only=True,
+            auto_approve=True,
+            allowed_kinds=set(),
+            workspace=tmp_path,
+        )
+        == "ask"
+    )
+    # Explicit session grant allows non-mutating requests under read-only mode,
+    # while still hard-denying mutations and mode switches.
+    assert (
+        _classify_permission(
+            unsafe_exec,
+            read_only=True,
+            auto_approve=False,
+            allowed_kinds={"*"},
+            workspace=tmp_path,
+        )
+        == "allow"
+    )
+    for kind in ("edit", "delete", "move", "switch_mode"):
+        req = PermissionRequest("s1", "t1", kind, (), tool_kind=kind)
+        assert (
+            _classify_permission(
+                req,
+                read_only=True,
+                auto_approve=True,
+                allowed_kinds={"*"},
+                workspace=tmp_path,
+            )
+            == "deny"
+        )
+    # Sensitive read locations prompt instead of auto-allow unless session-granted.
+    env_read = PermissionRequest(
+        "s1",
+        "t1",
+        "read .env",
+        (),
+        tool_kind="read",
+        locations=(str(tmp_path / ".env"),),
+    )
+    assert (
+        _classify_permission(
+            env_read,
+            read_only=True,
+            auto_approve=True,
+            allowed_kinds=set(),
+            workspace=tmp_path,
+        )
+        == "ask"
+    )
+
+    # Readonly intent heuristic handles nouns inside analysis questions.
+    assert _is_readonly_analysis_task("检查这个实现有没有 bug")
+    assert _is_readonly_analysis_task("分析下为什么修改配置不生效")
+    assert _is_readonly_analysis_task("How does the build pipeline work?")
+    assert _is_readonly_analysis_task("帮我看看这个 PR 有没有问题")
+    assert not _is_readonly_analysis_task("帮我修复这个 bug")
+    assert not _is_readonly_analysis_task("Please refactor this module")
+
+
+def test_format_permission_question_shows_command_and_ellipsizes() -> None:
+    from agere.app_server._acp_children._acp_client import PermissionRequest
+    from agere.app_server._acp_children._workflow import _format_permission_question
+
+    short_cmd = PermissionRequest(
+        session_id="s1",
+        tool_call_id="t1",
+        title="execute",
+        options=(),
+        tool_kind="execute",
+        raw_input={"command": "git diff   main..HEAD\n--stat"},
+    )
+    assert (
+        _format_permission_question("AGY", short_cmd)
+        == "Allow AGY to run `git diff main..HEAD --stat`?"
+    )
+
+    long_cmd = PermissionRequest(
+        session_id="s1",
+        tool_call_id="t2",
+        title="execute",
+        options=(),
+        tool_kind="execute",
+        raw_input={"command": "python -c " + "a" * 200},
+    )
+    formatted = _format_permission_question("AGY", long_cmd)
+    assert formatted.startswith("Allow AGY to run `python -c ")
+    assert formatted.endswith("…`?")
+    assert len(formatted) < 150
+
+    read_req = PermissionRequest(
+        session_id="s1",
+        tool_call_id="t3",
+        title="Read .env",
+        options=(),
+        tool_kind="read",
+        locations=(".env",),
+    )
+    assert (
+        _format_permission_question("AGY", read_req) == "Allow AGY read: `Read .env`?"
+    )
+
+    empty_req = PermissionRequest(
+        session_id="s1", tool_call_id="t4", title="", options=(), tool_kind="other"
+    )
+    assert (
+        _format_permission_question("AGY", empty_req)
+        == "Allow AGY to run this other request?"
+    )

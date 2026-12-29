@@ -129,6 +129,14 @@ type Procedure = Literal[
     "app_server/codeReview/hunks",
     "app_server/codeReview/approve",
     "app_server/codeReview/revert",
+    "app_server/session/external/lead",
+    "app_server/session/external/handoff",
+    "app_server/session/external/create",
+    "app_server/session/external/start",
+    "app_server/session/external/output",
+    "app_server/session/external/tool",
+    "app_server/session/external/end",
+    "app_server/session/external/result",
 ]
 
 APP_SERVER_SESSION_IMPLEMENTED_PROCEDURES: tuple[Procedure, ...] = (
@@ -150,6 +158,14 @@ APP_SERVER_SESSION_IMPLEMENTED_PROCEDURES: tuple[Procedure, ...] = (
     "app_server/session/callback/result",
     "app_server/session/callbacks/tree",
     "app_server/session/events/read",
+    "app_server/session/external/lead",
+    "app_server/session/external/handoff",
+    "app_server/session/external/create",
+    "app_server/session/external/start",
+    "app_server/session/external/output",
+    "app_server/session/external/tool",
+    "app_server/session/external/end",
+    "app_server/session/external/result",
 )
 
 APP_SERVER_SESSION_PROTOCOL_PROCEDURES: tuple[Procedure, ...] = (
@@ -164,6 +180,16 @@ APP_SERVER_SESSION_PROTOCOL_PROCEDURES: tuple[Procedure, ...] = (
 
 APP_SERVER_CAPABILITY_PROCEDURES: dict[str, tuple[Procedure, ...]] = {
     "app_server/subagents": ("app_server/subagents/list",),
+    "app_server/session/external": (
+        "app_server/session/external/lead",
+        "app_server/session/external/handoff",
+        "app_server/session/external/create",
+        "app_server/session/external/start",
+        "app_server/session/external/output",
+        "app_server/session/external/tool",
+        "app_server/session/external/end",
+        "app_server/session/external/result",
+    ),
     "app_server/catalog": (
         "app_server/catalog/list",
         "app_server/catalog/rename",
