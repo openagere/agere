@@ -9,7 +9,7 @@
 # "*_ser_schema" ("plain_serializer_function_ser_schema"); "ser" is short for
 # serialization, not a misspelling of "set".
 extend-ignore-re = [
-  "(?m)^.*(#|//)\\s*typos:disable-line$",
+  "(?m)^.*(#|//)\\s*typos:disable-line\\r?$",
   "datas",
   "mis-aligned LINKEDIT string pool",
   "\\[[^\\]]+\\]lient\\.ecko",

@@ -52,6 +52,7 @@ type LocalOnlyOperation = Literal[
     "Moving a Session to another folder",
     "Switching agents",
     "Changing an open Session's turn limit (max_turns)",
+    "Plugin execution commands",
 ]
 """Operations that do Agere work before the runtime call; refuse them first."""
 

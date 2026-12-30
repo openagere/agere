@@ -3,7 +3,7 @@
 
 The Session API's ``Event`` accepts only the payload types the API defines. This
 Runtime has more to say: the Turn queue, background processes, notices with a
-level, subagent registrations, and the few Turn and callback fields the API
+level, and the few Turn and callback fields the API
 lacks. ``AgereExtensionProducer`` turns the Runtime's updates into ``agere.*``
 items.
 The event log stores them next to the API events, with the same ID sequence,
@@ -49,7 +49,7 @@ NOTICE = "agere.notice"
 AUTHORIZATION_REQUIRED = "agere.authorization_required"
 TOOL_CLASSIFICATION = "agere.tool_classification"
 TOOL_GATE = "agere.tool_gate"
-SUBAGENT_REGISTERED = "agere.subagent_registered"
+SUBAGENT_REGISTERED = "agere.subagent_registered"  # Read pre-migration logs only.
 
 AGERE_SESSION_READ = "agere/session/read"
 
@@ -211,14 +211,6 @@ class AgereExtensionProducer:
         runtime_type = raw.get("type")
         if runtime_type is None:
             return self._turn_queue_updated(raw.get("payload"))
-        if runtime_type == "child_session_registered":
-            session_id = raw.get("sessionId")
-            if not isinstance(session_id, str):
-                return []
-            registration: JsonObject = {"sessionId": session_id}
-            if isinstance(execution := raw.get("externalExecution"), dict):
-                registration["externalExecution"] = execution
-            return [AgereExtension(SUBAGENT_REGISTERED, registration)]
         if runtime_type == "notice":
             return [AgereExtension(NOTICE, _without(raw, "type", "eventId"))]
         extension_type = (

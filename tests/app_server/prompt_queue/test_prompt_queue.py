@@ -103,6 +103,7 @@ class _Runtime:
 @dataclass
 class _Host:
     published: list[PublicTurnQueue] = field(default_factory=list)
+    notices: list[str] = field(default_factory=list)
     settle_error: Exception | None = None
     steers_landed: int = 0
     order: list[str] = field(default_factory=list)
@@ -122,6 +123,10 @@ class _Host:
     async def publish(self, queue: PublicTurnQueue) -> None:
         self.order.append("publish")
         self.published.append(queue)
+
+    def publish_notice(self, message: str) -> None:
+        self.order.append("notice")
+        self.notices.append(message)
 
     def queued_steer_landed(self) -> None:
         self.steers_landed += 1
@@ -1916,6 +1921,25 @@ async def test_close_cancels_a_queued_start_waiting_before_the_runtime_call() ->
     await asyncio.wait_for(queue.close(), timeout=2)
     assert queue._drain_task is not None
     assert queue._drain_task.done()
+
+
+@pytest.mark.asyncio
+async def test_invalid_params_start_failure_pauses_and_publishes_notice() -> None:
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    entries = _user("/agy review diff", entry_id="client-agy")
+    queue = _queue(runtime, host)
+    await queue.enqueue(entries, idempotency_key=None, request=entries)
+    runtime.fail_next_start = SessionBackendError(
+        ProtocolErrorCode.INVALID_PARAMS,
+        "Configure AGERE_ACP_AGY_RUNNER with the absolute path",
+    )
+    _end(queue, runtime, PublicTurnStatus.COMPLETED)
+    await _settle(queue)
+    assert host.published[-1].paused
+    assert [_text(item) for item in queue.state.items] == ["/agy review diff"]
+    assert len(host.notices) == 1
+    assert "AGERE_ACP_AGY_RUNNER" in host.notices[0]
+    await queue.close()
 
 
 def _tool(entry_id: str, name: str, *, running: bool) -> PublicEffectEntry:

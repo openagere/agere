@@ -124,6 +124,10 @@ class QueueHost(Protocol):
         """Send ``turn/queueUpdated`` to clients; awaiting waits until it is sent."""
         ...
 
+    def publish_notice(self, message: str) -> None:
+        """Publish an immediate notice when a queued prompt cannot start or pauses."""
+        ...
+
     def queued_steer_landed(self) -> None:
         """A queued prompt joined the running Turn: the user wrote to it."""
         ...

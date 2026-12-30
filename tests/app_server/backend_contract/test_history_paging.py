@@ -734,6 +734,9 @@ async def test_a_page_edge_among_parallel_tool_calls_loses_no_call_or_result(
     assert len([e for e in paged if isinstance(e, PublicEffectEntry)]) == calls
 
 
+# This case opens 14 turns and checks 60 windows and their preceding pages.
+# Repeated session resumes can exceed a minute under parallel Windows CI load.
+@pytest.mark.timeout(120)
 @pytest.mark.parametrize("via", ["read", "resume"])
 async def test_the_window_and_the_first_page_leave_no_hole_among_parallel_steps(
     monkeypatch: pytest.MonkeyPatch,

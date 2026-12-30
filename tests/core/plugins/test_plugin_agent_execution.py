@@ -220,5 +220,3 @@ def test_a_bound_agent_is_not_offered_to_the_model(tmp_path: Path) -> None:
 
     assert resolution.agents, "the agent did not resolve"
     assert plugin_agent_sources(resolution.agents) == []
-
-

@@ -107,6 +107,23 @@ type JsonPatchOperation = Annotated[
 JsonPatchOperationAdapter: TypeAdapter[JsonPatchOperation] = TypeAdapter(JsonPatchOperation)
 
 
+class ExternalExecutionInfo(SessionModel):
+    kind: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    provider: str | None = None
+    purpose: str | None = None
+
+
+class SubagentRegisteredEvent(SessionModel):
+    """A child registered with this Session, optionally driven by an external host."""
+
+    type: Literal["subagent_registered"] = "subagent_registered"
+    session_id: SessionId = Field(min_length=1)
+    external_execution: ExternalExecutionInfo | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
 class HistoryEntryAddedEvent(SessionModel):
     type: Literal["history_entry_added"] = "history_entry_added"
     entry: HistoryEntry
@@ -458,6 +475,7 @@ type SessionClientEvent = (
     | SessionRetryUpdatedEvent
     | ModelAttemptFinishedEvent
     | SessionTerminatedEvent
+    | SubagentRegisteredEvent
     | HistoryEntryAddedEvent
     | HistoryEntryPatchedEvent
     | HistoryEntryPatchedEncryptedEvent
@@ -482,6 +500,7 @@ type SessionEvent = Annotated[
     | SessionRetryUpdatedEvent
     | ModelAttemptFinishedEvent
     | SessionTerminatedEvent
+    | SubagentRegisteredEvent
     | HistoryEntryAddedEvent
     | HistoryEntryPatchedEvent
     | HistoryEntryPatchedEncryptedEvent

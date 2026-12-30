@@ -46,12 +46,18 @@ from agere_local_harness.protocol import (
     RustCompletionSucceededEvent,
     RustTextContentBlock,
 )
-from agere_local_harness.session_api.app_server.session.models import CallbackResult
+from agere_local_harness.session_api.app_server.session.models import (
+    CallbackResult,
+    EventBatch,
+    ExternalExecutionInfo,
+    SubagentRegisteredEvent,
+)
 from agere_local_harness.session_api.app_server.session.procedures import (
     CallbackResultParams,
     CallbackResultResponse,
     CallbacksTreeParams,
     CallbacksTreeResponse,
+    EventsReadParams,
     ExternalChildCreateParams,
     ExternalChildCreateResponse,
     ExternalTurnEndParams,
@@ -208,6 +214,36 @@ async def test_native_child_cannot_be_taken_over(root: _Harness) -> None:
     await _until_root_turn_completed(root)
     with pytest.raises(RuntimeError, match="registered external child"):
         await _external_turn(root, child_id)
+
+
+@pytest.mark.asyncio
+async def test_external_child_is_announced_on_the_public_event_stream(
+    root: _Harness,
+) -> None:
+    transport = api_transport(root.api.adapter)
+    session_id = root.api.adapter.session_id
+    before = await transport.request(
+        "app_server/session/read",
+        SessionReadParams(session_id=session_id),
+        SessionReadResponse,
+    )
+    child_id = await _external_child(root)
+    params = EventsReadParams(
+        session_id=session_id, after_event_id=before.last_event_id
+    )
+    async with asyncio.timeout(5):
+        async for batch in transport.read_events(params):
+            if not isinstance(batch, EventBatch):
+                continue
+            for event in batch.events:
+                if isinstance(event.payload, SubagentRegisteredEvent):
+                    assert event.session_id == session_id
+                    assert event.payload.session_id == child_id
+                    assert event.payload.external_execution == ExternalExecutionInfo(
+                        kind="external", name="external"
+                    )
+                    return
+    pytest.fail("Missing subagent_registered event")
 
 
 async def _external_turn(harness: _Harness, child_id: str) -> str:
@@ -462,9 +498,10 @@ async def _refusal(awaitable: Any) -> Exception | None:
 
 
 @pytest.mark.asyncio
-async def test_external_output_ordered(root: _Harness) -> None:
+@pytest.mark.parametrize("second_start", [False, True], ids=["normal", "busy"])
+async def test_external_output_ordered(root: _Harness, second_start: bool) -> None:
     """*Prepare*: A root with one idle child.
-    *Do*: Start an externally driven Turn, append two outputs in order, end it.
+    *Do*: Append two outputs, optionally attempting a second start in between.
     *Assert*: The Turn's public answer is the outputs followed by its ending.
     """
     # Prepare
@@ -473,7 +510,10 @@ async def test_external_output_ordered(root: _Harness) -> None:
 
     # Do
     turn_id = await _external_turn(root, child_id)
-    for text in ("first line\n", "second line\n"):
+    for index, text in enumerate(("first line\n", "second line\n")):
+        if second_start and index == 1:
+            with pytest.raises(RuntimeError, match="running a Turn"):
+                await _external_turn(root, child_id)
         await transport.request(
             "app_server/session/external/output",
             ExternalTurnOutputParams(session_id=child_id, turn_id=turn_id, text=text),
@@ -681,10 +721,27 @@ async def test_acp_stream_commits_the_answer_once(
         (False, "implement"),
         (False, "review"),
         (False, "review_fix"),
+        (False, "review_auto"),
+        (False, "review_invalid"),
+        (False, "review_partial"),
+        (False, "review_changed"),
+        (False, "review_fix_runner"),
+        (False, "review_fix_stage"),
+        (False, "review_fix_intent"),
+        (False, "review_auto_runner"),
+        (False, "review_auto_stage"),
+        (False, "review_edit"),
         (True, "done"),
         (False, "stale"),
+        (False, "concurrent"),
+        (False, "stage"),
+        (False, "intent"),
+        (False, "runner"),
+        (True, "runner_missing"),
+        (False, "refine"),
     ],
 )
+@pytest.mark.timeout(30)
 async def test_plugin_command_starts_native_plan(
     queued: bool,
     handoff: str,
@@ -692,11 +749,25 @@ async def test_plugin_command_starts_native_plan(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import subprocess
+
     from agere.app_server._acp_children import _workflow
     from agere.app_server._plugin_commands import PluginCommand
     from tests.app_server.test_acp_child_client import _launch, _message
 
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text(
+        "*\n!README.md\n!fix.md\n!concurrent.md\n", encoding="utf-8"
+    )
     (tmp_path / "README.md").write_text("sample", encoding="utf-8")
+    if handoff.endswith("intent"):
+        (tmp_path / "concurrent.md").touch()
+        await asyncio.to_thread(
+            subprocess.run,
+            ["git", "add", "-N", "concurrent.md"],
+            cwd=tmp_path,
+            check=True,
+        )
     log = tmp_path / "agent.log"
     command = PluginCommand(
         "other:planner",
@@ -718,6 +789,50 @@ async def test_plugin_command_starts_native_plan(
     monkeypatch.setattr(_workflow, "runner_for", lambda *_: Path("fake"))
 
     reviewing = handoff.startswith("review")
+    stopped = {
+        "review_invalid": "Incomplete review.",
+        "review_partial": "Partial answer:",
+        "review_changed": "Review 1/2 · fail",
+        "review_auto_runner": "Review 1/2 · fail",
+        "review_auto_stage": "Review 1/2 · fail",
+    }
+    automatic = handoff == "review_auto" or handoff in stopped
+    manual_fix = handoff.startswith("review_fix")
+
+    async def change_binding_or_index() -> None:
+        if handoff.endswith(("stage", "intent")):
+            path = "concurrent.md" if handoff.endswith("intent") else "README.md"
+            await asyncio.to_thread(
+                subprocess.run, ["git", "add", path], cwd=tmp_path, check=True
+            )
+        elif handoff == "runner_missing":
+
+            def missing_runner(*_args: object) -> Path:
+                raise ValueError("Launcher unavailable")
+
+            monkeypatch.setattr(_workflow, "runner_for", missing_runner)
+        else:
+            monkeypatch.setattr(_workflow, "runner_for", lambda *_: Path("replacement"))
+
+    if handoff in {"review_changed", "review_auto_runner", "review_auto_stage"}:
+        from agere.app_server._acp_children._review import ReviewRequest
+
+        run = _workflow.PlanningTurn.run
+
+        async def change_after_review(
+            plan: _workflow.PlanningTurn, turn_id: str
+        ) -> ReviewRequest | None:
+            nonlocal active_commands
+            review = await run(plan, turn_id)
+            if review is not None and review.fix_pending:
+                if handoff == "review_changed":
+                    active_commands = ()
+                else:
+                    await change_binding_or_index()
+            return review
+
+        monkeypatch.setattr(_workflow.PlanningTurn, "run", change_after_review)
+
     launches = 0
     seen_cwds: list[Path] = []
 
@@ -726,14 +841,35 @@ async def test_plugin_command_starts_native_plan(
         launches += 1
         seen_cwds.append(kwargs["cwd"])
         if launches > 1:
-            report = (
-                '{"verdict":"fail","blocking":["README.md:1 missing change"],"advisory":[]}'
-                if handoff == "review_fix"
-                else '{"verdict":"pass","blocking":[],"advisory":[]}'
-            )
+            if handoff == "review_invalid":
+                report = "broken"
+            elif manual_fix or (automatic and launches == 2):
+                report = json.dumps({
+                    "verdict": "fail",
+                    "blocking": [
+                        {
+                            "file": "README.md",
+                            "line": 1,
+                            "description": "missing change",
+                            "severity": "high",
+                            "evidence": "implemented" if launches == 2 else "fixed",
+                        }
+                    ],
+                    "advisory": [],
+                })
+            elif automatic:
+                report = '{"verdict":"pass","blocking":[],"advisory":[],"checks":["resolved"]}'
+            else:
+                report = '{"verdict":"pass","blocking":[],"advisory":[]}'
             return _launch(
                 tmp_path,
-                {"modes": ["chat", "planning"], "updates": [_message(report)]},
+                {
+                    "modes": ["chat", "planning"],
+                    "updates": [_message(report)],
+                    "stopReason": "max_turn_requests"
+                    if handoff == "review_partial"
+                    else "end_turn",
+                },
                 log=log,
             )
         return _launch(
@@ -759,17 +895,39 @@ async def test_plugin_command_starts_native_plan(
                 id=f"native-implementation-{len(model_calls)}",
                 name="write_file",
                 arguments_json=json.dumps({
-                    "path": "README.md",
+                    "path": "fix.md"
+                    if handoff == "review_auto" and len(model_calls) == 3
+                    else "README.md",
                     "content": "implemented" if len(model_calls) == 1 else "fixed",
                 }),
             )
+            if handoff == "review_edit":
+                write = RustCompletionResultToolCallPart(
+                    id="native-edit",
+                    name="edit",
+                    arguments_json=json.dumps({
+                        "file_path": str(tmp_path / "README.md"),
+                        "old_string": "sample",
+                        "new_string": "edited",
+                    }),
+                )
             return model_answer(action, [write], finish_reason="tool_call")
         return model_answer(action, [RustTextContentBlock(text="Implemented")])
 
     monkeypatch.setattr(_local_actions, "execute_completion", implement)
-    prompt = (
-        "/other plan check README.md" if handoff == "plan" else "/other fix README.md"
-    )
+    prompt = "/other fix README.md"
+    if handoff == "refine":
+        from agere.app_server._acp_children._workflow import AcpHistory
+
+        adapter._bind_acp_grants(tmp_path, command, Path("fake"))
+        adapter._acp_history = AcpHistory(
+            replies=[("original request", "previous plan")]
+        )
+        prompt = "/other refine keep the public API"
+    if handoff == "plan":
+        prompt = "/other plan check README.md"
+    elif automatic:
+        prompt = "/other implement README.md"
     turn_id: str | None = None
     if queued:
         submitted = await adapter.enqueue_turn(
@@ -815,18 +973,34 @@ async def test_plugin_command_starts_native_plan(
                 assert labels[-1] == "Done"
                 assert question["options"][0]["recommended"] is True
                 prompts_seen += 1
-                if handoff == "done":
+                if handoff in {"done", "refine"}:
                     choice = "Done"
+                elif handoff == "concurrent":
+                    (tmp_path / "concurrent.md").write_text(
+                        "external", encoding="utf-8"
+                    )
+                    choice = (
+                        "Implement, review and fix"
+                        if "Implement, review and fix" in labels
+                        else "Implement once"
+                    )
                 elif handoff == "stale":
                     active_commands = ()
                     choice = "Implement once"
+                elif automatic:
+                    assert prompts_seen == 1
+                    choice = "Implement, review and fix"
                 elif reviewing and prompts_seen == 1:
                     choice = "Implement and review"
-                elif handoff == "review_fix" and prompts_seen == 2:
-                    assert "missing change" in question["context"] or model_calls
+                elif manual_fix and prompts_seen == 2:
+                    assert "missing change" in question["context"]
                     choice = "Fix and re-review"
                 else:
                     choice = "Implement once"
+                if handoff in {"stage", "intent", "runner", "runner_missing"} or (
+                    manual_fix and prompts_seen == 2 and handoff != "review_fix"
+                ):
+                    await change_binding_or_index()
                 assert choice in labels
                 reply = await adapter.respond_to_callback(
                     protocol.CallbackResultParams(
@@ -849,7 +1023,7 @@ async def test_plugin_command_starts_native_plan(
                 )
                 if reply.after_response:
                     reply.after_response()
-                if handoff in {"done", "stale", "implement"}:
+                if not reviewing:
                     break
             elif handoff == "plan" and turn_id is not None:
                 current = await transport.request(
@@ -863,7 +1037,7 @@ async def test_plugin_command_starts_native_plan(
                     break
             elif reviewing and turn_id is not None and not adapter._planning_tasks:
                 # Wait until automated review round settles completely.
-                if prompts_seen >= (2 if handoff == "review_fix" else 1):
+                if prompts_seen >= (2 if manual_fix else 1):
                     break
             await asyncio.sleep(0.02)
         assert turn_id is not None
@@ -900,8 +1074,23 @@ async def test_plugin_command_starts_native_plan(
         if handoff == "review_fix":
             assert "Review 2/2" in final.text and "Unresolved blockers" in final.text
             assert len(model_calls) == 4
+        elif manual_fix:
+            assert prompts_seen == 2 and len(model_calls) == 2
+            assert "No implementation started" in final.text
+            assert (tmp_path / "README.md").read_text(encoding="utf-8") == "implemented"
+        elif handoff in stopped:
+            assert len(model_calls) == 2 and prompts_seen == 1
+            assert stopped[handoff] in final.text
+            if handoff == "review_changed":
+                assert not active_commands
+        elif handoff == "review_auto":
+            assert len(model_calls) == 4
+            assert prompts_seen == 1
+            assert "Review 2/2 · pass" in final.text
+            assert "missing change" in model_calls[2][1]
         else:
             assert "Review 1/2 · pass" in final.text
+            assert "ownership could not be verified" not in final.text
             assert len(model_calls) == 2
     elif handoff == "implement":
         assert "step one" in final.text and final.text.endswith("Implemented"), final
@@ -930,12 +1119,26 @@ async def test_plugin_command_starts_native_plan(
         assert prompts_seen == (0 if handoff == "plan" else 1)
         assert "[OTHER · plan]" not in final.text
         assert "step one" in final.text
-        if handoff == "stale":
+        if handoff in {"stage", "intent", "runner", "runner_missing"}:
+            assert "No implementation started" in final.text
+            assert (tmp_path / "README.md").read_text(encoding="utf-8") == "sample"
+        if handoff in {"stale", "concurrent"}:
             assert "changed" in final.text
     assert root.model.root_completions == root.model.child_completions == 0
     sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
-    expected = {"review": 2, "review_fix": 3}.get(handoff, 1)
-    assert sum(msg.get("method") == "session/prompt" for msg in sent) == expected
+    expected = 3 if handoff in {"review_fix", "review_auto"} else 2 if reviewing else 1
+    prompts = [
+        msg["params"]["prompt"][0]["text"]
+        for msg in sent
+        if msg.get("method") == "session/prompt"
+    ]
+    assert len(prompts) == expected
+    if handoff == "refine":
+        assert "previous plan" in prompts[0] and "keep the public API" in prompts[0]
+    if expected == 3:
+        assert "README.md:1 missing change" in prompts[-1]
+    if handoff == "review_auto":
+        assert "Changed/written files to review: README.md, fix.md" in prompts[-1]
 
 
 @pytest.mark.asyncio
@@ -943,6 +1146,9 @@ async def test_plugin_command_starts_native_plan(
     "prompt,expected_text",
     [
         ("/other", "**OTHER** ACP Integration"),
+        ("/other permissions", "Remembered commands: 0"),
+        ("/other permissions reset", "Cleared the ACP permissions"),
+        ("/other ask fix README.md", "analysis ok"),
         ("/other analyze README.md", "analysis ok"),
         ("/other review main..HEAD", "review ok"),
     ],
@@ -1007,8 +1213,9 @@ async def test_plugin_command_bare_usage_and_readonly_skip_handoff(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [False, True])
 async def test_plugin_command_permission_bridge_deny_continues(
-    root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pending: bool, root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from agere.app_server import protocol
     from agere.app_server._acp_children import _workflow
@@ -1044,8 +1251,25 @@ async def test_plugin_command_permission_bridge_deny_continues(
                 "permissionKind": "execute",
                 "permissionRawInput": {"command": "python script.py"},
                 "continueAfterDeny": True,
-                "updates": [_message("checking ")],
-                "afterDenyUpdates": [_message("finished after deny")],
+                "updates": [
+                    _message("checking "),
+                    *(
+                        [
+                            {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tool-1",
+                                "title": "inspect",
+                                "kind": "execute",
+                                "status": "pending",
+                            }
+                        ]
+                        if pending
+                        else []
+                    ),
+                ],
+                "afterDenyUpdates": [_message("finished after deny")]
+                if pending
+                else [],
             },
             log=log,
         )
@@ -1054,7 +1278,7 @@ async def test_plugin_command_permission_bridge_deny_continues(
     started = await adapter.start_turn(
         TurnStartParams(
             session_id=adapter.session_id,
-            message=[TextContentBlock(text="/other plan inspect repo")],
+            message=[TextContentBlock(text="/other fix repo")],
         )
     )
     transport = api_transport(adapter)
@@ -1065,7 +1289,7 @@ async def test_plugin_command_permission_bridge_deny_continues(
                 cb = callbacks[0]
                 question = cb.detail.request.questions[0].model_dump()  # type: ignore[attr-defined]
                 labels = [opt["label"] for opt in question["options"]]
-                assert labels == ["Allow once", "Allow all for this session", "Deny"]
+                assert labels == ["Allow once", "Deny"]
                 assert "python script.py" in question["question"]
                 reply = await adapter.respond_to_callback(
                     protocol.CallbackResultParams(
@@ -1098,7 +1322,11 @@ async def test_plugin_command_permission_bridge_deny_continues(
             ExternalTurnResultResponse,
         )
     assert result.status == "completed"
-    assert "finished after deny" in result.text
+    assert "permission denial" in result.text
+    assert result.text.count("checking ") == 1
+    if pending:
+        assert "finished after deny" in result.text
+    assert not await adapter.read_open_callbacks()
     sent = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     reply_msg = next(msg for msg in sent if msg.get("id") == 9001)
     assert reply_msg["result"]["outcome"] == {"outcome": "selected", "optionId": "deny"}
@@ -1123,8 +1351,14 @@ async def test_session_permission_grant_skips_subsequent_prompts(
         ) -> ChildToolResult:
             calls.append({"call_id": call_id, "name": name, "arguments": arguments})
             q = arguments["questions"][0]["question"]
+            labels = [opt["label"] for opt in arguments["questions"][0]["options"]]
+            answer = (
+                "Allow all for this session"
+                if "Allow all for this session" in labels
+                else "Allow once"
+            )
             result = UserQuestionResult.model_validate({
-                "answers": [{"question": q, "answer": "Allow all for this session"}],
+                "answers": [{"question": q, "answer": answer}],
                 "cancelled": False,
             })
             return ChildToolResult(content=result.model_dump_json())
@@ -1145,46 +1379,75 @@ async def test_session_permission_grant_skips_subsequent_prompts(
     req2 = PermissionRequest(
         "s1",
         "t2",
-        "python second.py",
+        "jq . second.json",
         opts,
         tool_kind="execute",
         raw_input={"command": "python second.py"},
     )
+    fetch = PermissionRequest(
+        "s1",
+        "t4",
+        "fetch docs",
+        opts,
+        tool_kind="fetch",
+        raw_input={"url": "https://example.org/docs"},
+    )
     mutating = PermissionRequest("s1", "t3", "edit file", opts, tool_kind="edit")
 
-    # Turn 1 prompts once and grants session-wide non-mutating approval.
+    # Turn 1: the user chooses Allow once for execute.
     handler1 = _make_permission_handler(
         _FakeApi(),  # type: ignore[arg-type]
         "turn-1",
         provider_label="AGY",
-        read_only=True,
-        auto_approve=False,
         workspace=tmp_path,
         session_allowed=session_allowed,
     )
     assert await handler1(req1) == "allow"
     assert len(calls) == 1
     assert "python first.py" in calls[0]["arguments"]["questions"][0]["question"]
-    # Turn 2 reuses the same session_allowed set without prompting again.
+    exec_labels = [
+        opt["label"] for opt in calls[0]["arguments"]["questions"][0]["options"]
+    ]
+    assert exec_labels == ["Allow once", "Deny"]
+    assert session_allowed == set()
+    # Fetch offers the session grant and grants only `fetch`.
+    assert await handler1(fetch) == "allow"
+    assert len(calls) == 2
+    fetch_labels = [
+        opt["label"] for opt in calls[1]["arguments"]["questions"][0]["options"]
+    ]
+    assert fetch_labels == [
+        "Allow once",
+        "Allow for this task",
+        "Allow this site for session",
+        "Allow all for this session",
+        "Deny for session",
+        "Deny",
+    ]
+    assert session_allowed == {"fetch"}
+    assert (
+        "https://example.org/docs" in calls[1]["arguments"]["questions"][0]["question"]
+    )
+    # Turn 2 reuses the same session_allowed set: fetch is approved without a
+    # prompt, while unsafe execute still asks and mutations stay hard-denied.
     handler2 = _make_permission_handler(
         _FakeApi(),  # type: ignore[arg-type]
         "turn-2",
         provider_label="AGY",
-        read_only=True,
-        auto_approve=False,
         workspace=tmp_path,
         session_allowed=session_allowed,
     )
+    assert await handler2(fetch) == "allow"
+    assert len(calls) == 2
     assert await handler2(req2) == "allow"
-    assert len(calls) == 1
-    # Mutations stay hard-denied even after session approval.
+    assert len(calls) == 3
     assert await handler2(mutating) is None
-    assert len(calls) == 1
+    assert len(calls) == 3
 
 
 def test_safe_readonly_pipelines(tmp_path: Path) -> None:
     from agere.app_server._acp_children._acp_client import PermissionRequest
-    from agere.app_server._acp_children._workflow import _classify_permission
+    from agere.app_server._acp_children._permissions import _classify_permission
 
     def decision(cmd: str) -> str:
         req = PermissionRequest(
@@ -1205,7 +1468,7 @@ def test_safe_readonly_pipelines(tmp_path: Path) -> None:
 
     assert (
         decision(r"Get-ChildItem -Recurse agere\acp | Select-Object FullName, Length")
-        == "allow"
+        == "ask"
     )
     assert decision("git log -n 20 --stat | Select-Object -First 10") == "allow"
     assert decision("rg foo agere | head -n 5") == "allow"
@@ -1340,7 +1603,7 @@ async def test_external_turn_driver_coalesces_text_and_aborts_handoff() -> None:
 async def test_adapter_acp_run_reporter_emits_and_settles_subagent_effect(
     root: _Harness,
 ) -> None:
-    from agere.app_server._unified_harness_backend_adapter import _AdapterAcpRunReporter
+    from agere.app_server._acp_children._reporter import AcpRunEffectReporter
     from agere.app_server.events import HistoryEntryAdded, HistoryEntryUpdated
     from agere.app_server.models import PublicEffectEntry, SubagentEffectDetail
 
@@ -1353,13 +1616,14 @@ async def test_adapter_acp_run_reporter_emits_and_settles_subagent_effect(
         orig(event, buffer=buffer)
 
     adapter._publish_local_event = capture  # type: ignore[method-assign]
-    reporter = _AdapterAcpRunReporter(
+    reporter = AcpRunEffectReporter(
         adapter, turn_id="turn-main-1", provider_label="AGY"
     )
     await reporter.start(
         child_id="child-99", label="AGY (plan)", task="check acp", agent="agy:agy"
     )
     await reporter.tool(child_id="child-99", title="git log -n 5")
+    await reporter.tool(child_id="child-99", title="x" * 50000)
     await reporter.finish(
         child_id="child-99", label="AGY (plan)", status="completed", tool_calls=1
     )
@@ -1371,7 +1635,10 @@ async def test_adapter_acp_run_reporter_emits_and_settles_subagent_effect(
     assert entry.detail.tool_name == "acp.delegate"
     assert entry.detail.child_session_id == "child-99"
     updates = [e for e in seen if isinstance(e, HistoryEntryUpdated)]
-    assert len(updates) == 2
+    assert len(updates) == 3
+    assert isinstance(updates[-2].entry, PublicEffectEntry)
+    assert updates[-2].entry.state.status == "running"
+    assert len(updates[-2].entry.state.output_text) == 16_384
     assert isinstance(updates[-1].entry, PublicEffectEntry)
     assert updates[-1].entry.state.status == "completed"
 
@@ -1515,6 +1782,83 @@ async def test_native_interrupt_cancels_waiting_adapter(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("save_fails", [False, True])
+async def test_interrupted_handoff_leaves_the_next_lead_running(
+    root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, save_fails: bool
+) -> None:
+    from agere_local_harness.session_api.app_server.session.models import (
+        TextContentBlock as Text,
+    )
+    from agere_local_harness.session_api.app_server.session.procedures import (
+        TurnStartParams as Start,
+        TurnStartResponse as Started,
+    )
+
+    transport = api_transport(root.api.adapter)
+    session_id = root.api.adapter.session_id
+
+    async def start() -> str:
+        started = await transport.request(
+            "app_server/session/external/lead",
+            Start(session_id=session_id, message=[Text(text="delegate")]),
+            Started,
+        )
+        return started.turn.id
+
+    first = await start()
+    (tmp_path / "note.txt").write_text("sample", encoding="utf-8")
+    result = await transport.request(
+        "app_server/session/external/tool",
+        ExternalTurnToolParams(
+            session_id=session_id,
+            turn_id=first,
+            call_id="read",
+            name="read_file",
+            arguments={"path": "note.txt"},
+        ),
+        ExternalTurnToolResponse,
+    )
+    assert not result.is_error
+    record = transport._record_receipt
+    second: str | None = None
+
+    async def interrupt_during_save(*args: Any) -> None:
+        nonlocal second
+        monkeypatch.setattr(transport, "_record_receipt", record)
+        await record(*args)
+        await transport.request(
+            "app_server/session/turn/interrupt",
+            TurnInterruptParams(
+                session_id=session_id, expected_turn_id=first, reason="Stop"
+            ),
+            TurnInterruptResponse,
+        )
+        await transport.request(
+            "app_server/session/external/result",
+            ExternalTurnResultParams(session_id=session_id, turn_id=first),
+            ExternalTurnResultResponse,
+        )
+        second = await start()
+        if save_fails:
+            raise RuntimeError("receipt failed")
+
+    monkeypatch.setattr(transport, "_record_receipt", interrupt_during_save)
+    message = "receipt failed" if save_fails else "ended during handoff"
+    with pytest.raises(RuntimeError, match=message):
+        await transport.request(
+            "app_server/session/external/handoff",
+            ExternalTurnResultParams(session_id=session_id, turn_id=first),
+            ExternalTurnEndResponse,
+        )
+    assert second is not None
+    await transport.request(
+        "app_server/session/external/end",
+        ExternalTurnEndParams(session_id=session_id, turn_id=second, text="done"),
+        ExternalTurnEndResponse,
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("consumed", [False, True])
 async def test_lost_external_lead_cannot_resume_as_a_model(
     tmp_path: Path,
@@ -1613,6 +1957,7 @@ async def test_lost_external_lead_cannot_resume_as_a_model(
 async def test_queue_revalidates_before_start(
     root: _Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from agere.app_server._acp_children import _workflow
     from agere.app_server._dispatch import RequestFailure
     from agere.app_server.protocol import TurnEnqueueParams
     from tests.app_server.test_acp_child_commands import _registered
@@ -1626,7 +1971,9 @@ async def test_queue_revalidates_before_start(
         "session_id": adapter.session_id,
         "entries": [{"role": "user", "content": [{"type": "text", "text": text}]}],
     })
-    prepared, _ = await adapter._prepared_queue_params(params)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(_workflow, "runner_for", lambda *_: Path("ok"))
+        prepared, _ = await adapter._prepared_queue_params(params)
     entry = prepared.user_entry
     assert entry and entry.command_ref
     start = TurnStartParams(
@@ -1644,3 +1991,703 @@ async def test_queue_revalidates_before_start(
         await adapter.start_queued_turn_params(start)
     assert not adapter._planning_tasks
     assert root.model.root_completions == root.model.child_completions == 0
+
+
+@pytest.mark.asyncio
+async def test_acp_activity_survives_session_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    from agere.app_server._acp_children._acp_client import AcpUpdate
+    from agere.app_server._acp_children._progress import ChildActivityFeed
+    from agere.app_server.models import PublicReasoningEntry
+    from agere.app_server.protocol import SessionReadParams as Read, SessionResumeParams
+    from tests.app_server._session_api_harness import api_host
+
+    async with _root(
+        tmp_path, monkeypatch, process_services, auto_approve=True
+    ) as harness:
+        adapter = harness.api.adapter
+        root_id = adapter.session_id
+        child_id = await _external_child(harness)
+        turn = await _external_turn(harness, child_id)
+        assert adapter._api_path is not None
+        feed = ChildActivityFeed(
+            child_id, turn, adapter._api_path.publish_child_activity
+        )
+        await feed.update(AcpUpdate(kind="thought", text="inspection"))
+        await feed.update(
+            AcpUpdate(
+                kind="tool",
+                title="private title",
+                tool_kind="execute",
+                raw_input={"command": "private command"},
+                output_text="private output",
+                tool_call_id="t1",
+                status="completed",
+            )
+        )
+        await api_transport(adapter).request(
+            "app_server/session/external/end",
+            ExternalTurnEndParams(session_id=child_id, turn_id=turn, text="done"),
+            ExternalTurnEndResponse,
+        )
+        await feed.finish(committed=True)
+        await adapter.record_acp_activity(child_id)
+        assert adapter._data_store.tool_calls_path.exists()
+        persisted = adapter._data_store.tool_calls_path.read_text(encoding="utf-8")
+        for marker in (
+            "private title",
+            "private command",
+            "private output",
+            "inspection",
+        ):
+            assert marker not in persisted
+    options = SessionOptions(cwd=str(tmp_path), auto_approve=True)
+    host = await api_host(tmp_path, options, process_services=process_services)
+    try:
+        resumed = await host.resume(
+            SessionResumeParams(session_id=root_id, agent_config=options)
+        )
+        read = await resumed.backend.read(Read(session_id=child_id))
+        history = read.state.history or []
+        assert not any(
+            isinstance(item, PublicReasoningEntry) and item.text == "inspection"
+            for item in history
+        )
+        assert [item.id for item in history].count(f"acp-tool-{turn}-t1") == 1
+    finally:
+        await host.shutdown()
+
+
+def test_subagent_registration_retains_child_with_legacy_or_invalid_metadata() -> None:
+    from agere.app_server._session_api_path import _subagent_registration
+
+    legacy = _subagent_registration({
+        "sessionId": "c",
+        "externalExecution": {
+            "kind": "acp",
+            "name": "adapter",
+            "provider": None,
+            "purpose": None,
+        },
+    })
+    assert legacy and legacy[0] == "c" and legacy[1] and legacy[1].name == "adapter"
+    assert _subagent_registration({
+        "sessionId": "c",
+        "externalExecution": {"kind": False},
+    }) == ("c", None)
+    assert _subagent_registration({"sessionId": "c"}) == ("c", None)
+
+
+@pytest.mark.asyncio
+async def test_acp_reporter_persists_activity_even_when_host_effect_fails() -> None:
+    from agere.app_server._acp_children._reporter import (
+        AcpRunEffectReporter,
+        dump_acp_activity,
+    )
+    from agere.app_server.models import (
+        ImageAttachment,
+        ImageContentBlock,
+        InlineImageSource,
+        PublicEntryGenerationStatus,
+        PublicMessageEntry,
+        PublicReasoningEntry,
+        TextContentBlock,
+    )
+
+    recorded_activity: list[str] = []
+    effects: list[Any] = []
+
+    class _Host:
+        session_id = "root-1"
+
+        def publish_acp_effect(self, entry: Any, previous: Any = None) -> None:
+            pass
+
+        async def record_host_effect(self, entry: Any, state: Any) -> None:
+            effects.append(state)
+            raise OSError("effect write failed")
+
+        async def record_acp_activity(self, child_id: str) -> None:
+            recorded_activity.append(child_id)
+
+    reporter = AcpRunEffectReporter(_Host(), turn_id="turn-1", provider_label="AGY")
+    await reporter.start(
+        child_id="child-1", label="AGY (plan)", task="inspect", agent="agy:agy"
+    )
+    await reporter.finish(
+        child_id="child-1", label="AGY (plan)", status="completed", tool_calls=0
+    )
+    assert recorded_activity == ["child-1"]
+    await reporter.start(
+        child_id="child-2", label="AGY", task="inspect", agent="agy:agy"
+    )
+    await reporter.finish(
+        child_id="child-2", label="AGY", status="partial", tool_calls=2
+    )
+    assert effects[-1].error.code == "acp_partial"
+    assert effects[-1].display.success is False
+
+    small_img = PublicMessageEntry(
+        id="acp-image-1",
+        session_id="child-1",
+        turn_id="turn-1",
+        created_at=1,
+        updated_at=1,
+        generation_status=PublicEntryGenerationStatus.COMPLETED,
+        role="assistant",
+        source="harness",
+        content=[
+            ImageContentBlock(
+                attachment=ImageAttachment(
+                    alias="image-1",
+                    mime_type="image/png",
+                    source=InlineImageSource(data="YQ=="),
+                )
+            )
+        ],
+    )
+    kept = dump_acp_activity([small_img], max_bytes=10_000)
+    assert len(kept) == 1
+    assert "inline" in str(kept[0])
+
+    big_img = small_img.model_copy(
+        update={
+            "id": "acp-image-2",
+            "content": [
+                ImageContentBlock(
+                    attachment=ImageAttachment(
+                        alias="image-2",
+                        mime_type="image/png",
+                        source=InlineImageSource(data="A" * 2000),
+                    )
+                )
+            ],
+        }
+    )
+    thought = PublicReasoningEntry(
+        id="acp-thought-1",
+        session_id="child-1",
+        turn_id="turn-1",
+        created_at=2,
+        updated_at=2,
+        generation_status=PublicEntryGenerationStatus.COMPLETED,
+        text="summary",
+    )
+    msg = PublicMessageEntry(
+        id="acp-msg-1",
+        session_id="child-1",
+        turn_id="turn-1",
+        created_at=3,
+        updated_at=3,
+        generation_status=PublicEntryGenerationStatus.COMPLETED,
+        role="assistant",
+        source="harness",
+        content=[TextContentBlock(text="skip me")],
+    )
+    assert not dump_acp_activity([thought, msg])
+    capped = dump_acp_activity([big_img, thought, msg], max_bytes=1000)
+    assert all(row.get("id") != "acp-msg-1" for row in capped if isinstance(row, dict))
+    assert any("[image: image/png]" in str(row) for row in capped)
+
+
+@pytest.mark.asyncio
+async def test_stop_plans_clears_session_grants_and_activity_before_closed(
+    root: _Harness,
+) -> None:
+    adapter = root.api.adapter
+    adapter._acp_session_allowed.add("fetch")
+    adapter._acp_grant_workspace = Path(".")
+    adapter._saved_acp_activity["child-1"] = []
+    assert not adapter._closed
+    await adapter._stop_plans()
+    assert adapter._acp_session_allowed == set()
+    assert adapter._acp_grant_workspace is None
+    assert adapter._saved_acp_activity == {}
+
+
+@pytest.mark.asyncio
+async def test_queued_plugin_command_validates_runner_and_surfaces_promotion_notice(
+    root: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agere.app_server._acp_children import _workflow
+    from agere.app_server._plugin_commands import PluginCommand
+    from agere.app_server._prompt_queue_bridge import QueueBridge
+    from agere.app_server._session_backend_port import SessionBackendError
+    from agere.app_server.protocol import ProtocolErrorCode, TurnEnqueueParams
+
+    adapter = root.api.adapter
+    command = PluginCommand(
+        command_id="agy:agy",
+        command="agy",
+        description="AGY",
+        revision="rev1",
+        plan_mode="plan",
+        plan_subword="plan",
+        review_subword="review",
+        purposes=("plan", "review"),
+        adapter="agy",
+        program="agy",
+        arguments=("acp",),
+        display_name="AGY",
+    )
+    monkeypatch.setattr(adapter, "session_plugin_commands", lambda: (command,))
+    monkeypatch.delenv("AGERE_ACP_AGY_RUNNER", raising=False)
+    params = TurnEnqueueParams.model_validate({
+        "session_id": adapter.session_id,
+        "entries": [
+            {
+                "role": "user",
+                "entry_id": "entry-missing-runner",
+                "content": [{"type": "text", "text": "/agy review HEAD"}],
+            }
+        ],
+    })
+    with pytest.raises(SessionBackendError, match="AGERE_ACP_AGY_RUNNER") as exc_info:
+        await adapter.enqueue_turn(params)
+    assert exc_info.value.code is ProtocolErrorCode.INVALID_PARAMS
+
+    # Also verify promotion-time failure translates RequestFailure -> SessionBackendError
+    # and emits a visible notice when the runner disappears after enqueue.
+    notices: list[str] = []
+    monkeypatch.setattr(adapter, "_publish_notice", notices.append)
+    monkeypatch.setattr(_workflow, "runner_for", lambda *_: Path("ok"))
+    submitted = await adapter.enqueue_turn(params)
+    assert submitted.after_response
+    submitted.after_response()
+    bridge = QueueBridge(adapter)
+    bridge.publish_notice("Queued prompt could not start: missing launcher")
+    assert notices == ["Queued prompt could not start: missing launcher"]
+
+    from agere.app_server._dispatch import RequestFailure
+
+    async def fail_start(_params: Any) -> str:
+        raise RequestFailure(
+            ProtocolErrorCode.INVALID_PARAMS,
+            "Configure AGERE_ACP_AGY_RUNNER with launcher",
+        )
+
+    monkeypatch.setattr(adapter, "start_queued_turn_params", fail_start)
+    from agere.app_server._prompt_queue import QueuedItem
+    from agere.app_server.models import PublicQueuedTurn
+
+    item = QueuedItem(
+        public=PublicQueuedTurn(id="q1", created_at=1, entries=list(params.entries)),
+        entries=tuple(params.entries),
+    )
+    with pytest.raises(SessionBackendError, match="AGERE_ACP_AGY_RUNNER") as exc2:
+        await bridge.start_queued_turn(item, "key-1")
+    assert exc2.value.code is ProtocolErrorCode.INVALID_PARAMS
+
+
+@pytest.mark.asyncio
+async def test_scoped_permissions_reset_and_rebind(
+    root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from tests.app_server.test_acp_child_commands import _registered
+
+    adapter = root.api.adapter
+    commands = _registered([("alpha", "planner", "alpha")])
+    command = commands[0]
+    monkeypatch.setattr(adapter, "session_plugin_commands", lambda: commands)
+    runner = tmp_path.parent / "runner"
+    adapter._bind_acp_grants(tmp_path, command, runner)
+    adapter._acp_session_allowed.add("fetch")
+
+    async def card(suffix: str) -> str:
+        started = await adapter.start_turn(
+            TurnStartParams(
+                session_id=adapter.session_id,
+                message=[TextContentBlock(text=f"/alpha permissions{suffix}")],
+            )
+        )
+        result = await api_transport(adapter).request(
+            "app_server/session/external/result",
+            ExternalTurnResultParams(
+                session_id=adapter.session_id, turn_id=started.response.turn.id
+            ),
+            ExternalTurnResultResponse,
+        )
+        await adapter._await_turn_settled()
+        return result.text
+
+    adapter._acp_session_allowed.add("https://example.org")
+    listing = await card("")
+    assert "Fetch: allowed" in listing
+    selected = next(
+        line.split()[1]
+        for line in listing.splitlines()
+        if line.endswith("  https://example.org")
+    )
+    assert "Unknown" in await card(" revoke")
+    assert "Removed" in await card(f" revoke {selected}")
+    assert adapter._acp_session_allowed == {"fetch"}
+    assert "Cleared" in await card(" reset")
+    assert not adapter._acp_session_allowed
+    for workspace, binding, launcher in [
+        (tmp_path, replace(command, revision="other"), runner),
+        (tmp_path.parent, command, runner),
+        (tmp_path, command, tmp_path.parent / "different"),
+    ]:
+        adapter._bind_acp_grants(tmp_path, command, runner)
+        adapter._acp_session_allowed.add("fetch")
+        adapter._bind_acp_grants(workspace, binding, launcher)
+        assert not adapter._acp_session_allowed
+
+
+@pytest.mark.asyncio
+async def test_approval_scope_exact_command_and_no_permanent_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from acp import schema
+
+    from agere.app_server._acp_children import PermissionRequest, _workflow
+
+    once = schema.PermissionOption(option_id="once", kind="allow_once", name="Once")
+    always = schema.PermissionOption(
+        option_id="always", kind="allow_always", name="Always"
+    )
+    req = PermissionRequest(
+        "s",
+        "t",
+        "inspect",
+        (once, always),
+        tool_kind="execute",
+        raw_input={"command": "jq . inspect.json"},
+    )
+    allowed: set[str] = set()
+    choose = AsyncMock(
+        side_effect=["Allow this command for session", "Deny", "Deny", "Deny", "Deny"]
+    )
+    monkeypatch.setattr(_workflow, "_choose", choose)
+    handler = _workflow._make_permission_handler(
+        AsyncMock(),
+        "turn",
+        provider_label="test",
+        workspace=tmp_path,
+        session_allowed=allowed,
+        sensitive_patterns=["**/private.txt"],
+    )
+    first = asyncio.ensure_future(handler(req))
+    second = asyncio.ensure_future(handler(replace(req, tool_call_id="other")))
+    assert await first == "once"
+    assert await second == "once"
+    assert (
+        await handler(
+            replace(req, raw_input="jq . inspect.json", locations=("inspect.json",))
+        )
+        == "once"
+    )
+    assert choose.await_count == 1
+    assert await handler(replace(req, options=(always,))) is None
+    assert choose.await_count == 1
+    assert await handler(replace(req, locations=("../outside",))) is None
+    assert choose.await_count == 2
+    assert (
+        await handler(replace(req, raw_input={"command": "python second.py"})) is None
+    )
+    for path in ("private.txt", "../outside"):
+        assert (
+            await handler(replace(req, raw_input={"command": f"jq . {path}"})) is None
+        )
+        assert [o["label"] for o in choose.call_args.kwargs["options"]] == [
+            "Allow once",
+            "Deny",
+        ]
+    assert choose.await_count == 5
+    choose.side_effect = ["Allow this reader for session", "Deny", "Deny"]
+    assert (
+        await handler(replace(req, raw_input={"command": "jq . second.json"})) == "once"
+    )
+    assert (
+        await handler(replace(req, raw_input={"command": "jq . third.json"})) == "once"
+    )
+    assert choose.await_count == 6
+    assert (
+        await handler(replace(req, raw_input={"command": "jq . private.txt"})) is None
+    )
+    assert (
+        await handler(replace(req, raw_input={"command": "python inspect.py"})) is None
+    )
+    assert choose.await_count == 8
+
+
+@pytest.mark.asyncio
+async def test_acp_reporter_start_failure_interrupts_admitted_child(
+    root: _Harness, tmp_path: Path
+) -> None:
+    from agere.app_server._acp_children import ChildTarget, run_direct_child
+    from tests.app_server.test_acp_child_client import _deny, _launch
+
+    adapter = root.api.adapter
+    transport = api_transport(adapter)
+    children: list[str] = []
+
+    async def fail(child_id: str) -> None:
+        children.append(child_id)
+        raise RuntimeError("reporter failed")
+
+    with pytest.raises(RuntimeError, match="reporter failed"):
+        await run_direct_child(
+            launch=_launch(tmp_path, {}),
+            message="inspect",
+            purpose="plan",
+            target=ChildTarget(transport.request, adapter.session_id, "planner"),
+            plan_mode="plan",
+            on_permission=_deny,
+            on_started=fail,
+        )
+    async with asyncio.timeout(5):
+        while True:
+            snapshot = await transport.request(
+                "app_server/session/read",
+                SessionReadParams(session_id=children[0]),
+                SessionReadResponse,
+            )
+            if snapshot.state.active_turn_id is None:
+                break
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_acp_clears_progress_even_if_final_activity_fails(
+    root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from agere.app_server._acp_children import ChildTarget, run_direct_child
+    from agere.app_server._acp_children._progress import ChildActivityFeed
+    from tests.app_server.test_acp_child_client import _deny, _launch, _message
+
+    progress = AsyncMock()
+    monkeypatch.setattr(
+        ChildActivityFeed,
+        "finish",
+        AsyncMock(side_effect=RuntimeError("activity failed")),
+    )
+    adapter = root.api.adapter
+    tool = {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "read-1",
+        "title": "Inspect file",
+        "kind": "read",
+        "status": "in_progress",
+    }
+    with pytest.raises(RuntimeError, match="activity failed"):
+        await run_direct_child(
+            launch=_launch(tmp_path, {"updates": [tool, _message("done")]}),
+            message="inspect",
+            purpose="plan",
+            target=ChildTarget(
+                api_transport(adapter).request,
+                adapter.session_id,
+                "planner",
+                publish_progress=progress,
+                publish_activity=AsyncMock(),
+            ),
+            plan_mode="plan",
+            on_permission=_deny,
+        )
+    assert progress.await_count >= 2
+    assert progress.await_args_list[0].args[-1] is not None
+    assert progress.await_args_list[-1].args[-1] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_continue_uses_public_reply_only_and_reset_forgets_it(
+    root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agere.app_server._acp_children import _workflow
+    from tests.app_server.test_acp_child_client import _launch, _message
+    from tests.app_server.test_acp_child_commands import _registered
+
+    adapter = root.api.adapter
+    commands = _registered([("alpha", "planner", "alpha")])
+    log = tmp_path / "conversation.log"
+    monkeypatch.setattr(adapter, "session_plugin_commands", lambda: commands)
+    monkeypatch.setattr(_workflow, "runner_for", lambda *_: Path("fake"))
+
+    partial = False
+
+    def launch(**kwargs: Any) -> Any:
+        from dataclasses import replace
+
+        thought = {
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": "internal details"},
+        }
+        return replace(
+            _launch(
+                tmp_path,
+                {
+                    "updates": [thought, _message("alpha public reply")],
+                    "capabilities": {"loadSession": True},
+                    "stopReason": "max_turn_requests" if partial else "end_turn",
+                },
+                log=log,
+            ),
+            load_session_id=kwargs["load_session_id"],
+        )
+
+    monkeypatch.setattr(_workflow, "AcpLaunch", launch)
+
+    async def run(task: str) -> str:
+        started = await adapter.start_turn(
+            TurnStartParams(
+                session_id=adapter.session_id,
+                message=[TextContentBlock(text=f"/alpha {task}")],
+            )
+        )
+        result = await api_transport(adapter).request(
+            "app_server/session/external/result",
+            ExternalTurnResultParams(
+                session_id=adapter.session_id, turn_id=started.response.turn.id
+            ),
+            ExternalTurnResultResponse,
+        )
+        await adapter._await_turn_settled()
+        return result.text
+
+    assert "alpha public reply" in await run("ask inspect")
+    assert "alpha public reply" in await run("continue how to fix it?")
+    assert "alpha public reply" in await run("resume more")
+    partial = True
+    assert "retry" in await run("implement fix README.md")
+    partial = False
+    async with asyncio.timeout(15):
+        assert "alpha public reply" in await run("retry")
+    assert not await adapter.read_open_callbacks()
+    assert "No failed" in await run("retry")
+    assert "Cleared" in await run("reset")
+    assert "No loadable" in await run("resume more")
+    assert "No previous" in await run("continue more")
+    messages = [
+        json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert sum(msg.get("method") == "session/load" for msg in messages) == 1
+    first, second, loaded, interrupted, retried = [
+        msg["params"]["prompt"][0]["text"]
+        for msg in messages
+        if msg.get("method") == "session/prompt"
+    ]
+    assert "alpha public reply" not in loaded
+    assert interrupted == retried
+    assert "alpha public reply" not in first
+    assert "alpha public reply" in second and "internal details" not in second
+
+
+@pytest.mark.asyncio
+async def test_task_grants_site_isolation_and_denial_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from acp import schema
+
+    from agere.app_server._acp_children import PermissionRequest, _workflow
+
+    choose = AsyncMock(
+        side_effect=[
+            "Allow for this task",
+            "Allow this site for session",
+            "Deny for session",
+            "Allow all for this session",
+        ]
+    )
+    monkeypatch.setattr(_workflow, "_choose", choose)
+    session: set[str] = set()
+
+    async def fetch(url: str, task: set[str]) -> str | None:
+        handler = _workflow._make_permission_handler(
+            AsyncMock(),
+            "turn",
+            provider_label="test",
+            workspace=tmp_path,
+            session_allowed=session,
+            task_allowed=task,
+        )
+        return await handler(
+            PermissionRequest(
+                "s",
+                "t",
+                "fetch",
+                (
+                    schema.PermissionOption(
+                        option_id="ok", name="Once", kind="allow_once"
+                    ),
+                ),
+                tool_kind="fetch",
+                raw_input={"url": url},
+            )
+        )
+
+    task: set[str] = set()
+    assert await fetch("https://example.org/a", task) == "ok"
+    assert await fetch("https://EXAMPLE.org:443/b", task) == "ok"
+    assert not session and choose.await_count == 1
+    assert await fetch("https://EXAMPLE.org:443/c", set()) == "ok"
+    assert session == {"https://example.org"}
+    assert await fetch("https://example.org/another", set()) == "ok"
+    assert choose.await_count == 2
+    assert await fetch("https://example.org:8080/a", set()) is None
+    assert await fetch("https://sub.example.org/", set()) == "ok"
+    assert await fetch("https://example.org:8080/b", set()) is None
+    assert choose.await_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("denied", "equivalent", "other_scheme"),
+    [
+        ("https://example.org", "https://EXAMPLE.org:443", "http://example.org"),
+        ("http://EXAMPLE.org:80", "http://example.org", "https://example.org"),
+    ],
+)
+async def test_site_denial_survives_default_port_and_global_grant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    denied: str,
+    equivalent: str,
+    other_scheme: str,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from acp import schema
+
+    from agere.app_server._acp_children import PermissionRequest, _workflow
+
+    choose = AsyncMock(side_effect=["Deny for session", "Allow all for this session"])
+    monkeypatch.setattr(_workflow, "_choose", choose)
+    session: set[str] = set()
+    once = schema.PermissionOption(option_id="ok", name="Once", kind="allow_once")
+
+    async def fetch(url: str) -> str | None:
+        handler = _workflow._make_permission_handler(
+            AsyncMock(),
+            "turn",
+            provider_label="test",
+            workspace=tmp_path,
+            session_allowed=session,
+        )
+        return await handler(
+            PermissionRequest(
+                "s", "t", "fetch", (once,), tool_kind="fetch", raw_input={"url": url}
+            )
+        )
+
+    assert await fetch(f"{denied}/a?token=private#fragment") is None
+    prompt = choose.await_args_list[0].kwargs
+    assert "private" not in prompt["question"]
+    assert "fragment" not in prompt["context"]
+    assert await fetch(other_scheme) == "ok"
+    assert await fetch(f"{equivalent}/b") is None
+    assert await fetch(f"{denied}/c") is None
+    assert await fetch("https://example.org:8080/d") == "ok"
+    assert choose.await_count == 2
+    assert all("private" not in key and "fragment" not in key for key in session)

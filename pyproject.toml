@@ -232,7 +232,7 @@ enableExperimentalFeatures = true
 reportMissingTypeStubs = false
 reportPrivateImportUsage = false
 
-include = ["build_backend/**/*.py", "agere/**/*.py", "tests/**/*.py"]
+include = ["build_backend/**/*.py", "agere/**/*.py", "tests/**/*.py", "harness/session_api/**/*.py"]
 venvPath = "."
 venv = ".venv"
 

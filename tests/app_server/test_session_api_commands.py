@@ -56,7 +56,11 @@ from agere_local_harness.session_api.app_server.session.transport import (
     SessionTurnConflictError,
     UnsupportedSessionProcedureError,
 )
-from agere_local_harness.session_protocol import SessionReadParams, SessionStartParams
+from agere_local_harness.session_protocol import (
+    HostEffectRecord,
+    SessionReadParams,
+    SessionStartParams,
+)
 from tests.app_server._session_api_harness import use_model_calling_one_tool
 
 USAGE = RustTokenUsage(input_tokens=10, output_tokens=5, total_tokens=15)
@@ -78,6 +82,90 @@ def _start(session_id: str, text: str) -> TurnStartParams:
 @pytest.fixture
 def model_using_one_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     use_model_calling_one_tool(monkeypatch, call_id="call-model-1")
+
+
+@pytest.mark.asyncio
+async def test_host_effect_uses_session_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = UnifiedHarnessSessionBackendHost(tmp_path)
+    host.configure_runtime(
+        _core_config("runtime-template"),
+        LocalRuntimeAdapterConfig.at(cwd=tmp_path, session_api=True),
+    )
+    session = await host.start(SessionStartParams(history_limit=50))
+    commands = SessionApiCommands.local(session)
+    methods: list[str] = []
+    records: list[HostEffectRecord] = []
+    request = commands.transport.request
+
+    async def observe(method: str, params: Any, result_type: Any) -> Any:
+        methods.append(method)
+        return await request(method, params, result_type)
+
+    async def record(effect: HostEffectRecord) -> None:
+        records.append(effect)
+
+    monkeypatch.setattr(commands.transport, "request", observe)
+    monkeypatch.setattr(session, "record_host_effect", record)
+    effect = HostEffectRecord(
+        id="host-1",
+        title="shell",
+        turn_id="turn-1",
+        created_at=1,
+        updated_at=2,
+        detail={"kind": "tool"},
+        state={"status": "completed", "output": {"value": 1}},
+    )
+    try:
+        await commands.record_host_effect(effect)
+        assert methods == ["app_server/session/hostEffect/record"]
+        assert records == [effect]
+    finally:
+        await commands.close()
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_target_host_effect_delegates_without_transport_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = UnifiedHarnessSessionBackendHost(tmp_path)
+    host.configure_runtime(
+        _core_config("runtime-template"),
+        LocalRuntimeAdapterConfig.at(cwd=tmp_path, session_api=True),
+    )
+    session = await host.start(SessionStartParams(history_limit=50))
+    local = SessionApiCommands.local(session)
+    target = SessionApiCommands(session, transport=local.transport, direct=None)
+    methods: list[str] = []
+    records: list[HostEffectRecord] = []
+
+    async def observe(method: str, _params: Any, _result_type: Any) -> Any:
+        methods.append(method)
+        raise AssertionError(f"Unexpected transport request: {method}")
+
+    async def record(effect: HostEffectRecord) -> None:
+        records.append(effect)
+
+    monkeypatch.setattr(target.transport, "request", observe)
+    monkeypatch.setattr(session, "record_host_effect", record)
+    effect = HostEffectRecord(
+        id="host-target-1",
+        title="cron",
+        turn_id="turn-1",
+        created_at=1,
+        updated_at=2,
+        detail={"kind": "tool"},
+        state={"status": "completed", "output": {"value": 1}},
+    )
+    try:
+        await target.record_host_effect(effect)
+        assert methods == []
+        assert records == [effect]
+    finally:
+        await target.close()
+        await host.shutdown()
 
 
 @pytest.mark.asyncio

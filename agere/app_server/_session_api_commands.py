@@ -21,7 +21,6 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-import contextlib
 from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
 from dataclasses import replace
 from functools import partial
@@ -120,6 +119,8 @@ from agere_local_harness.session_api.app_server.session.procedures import (
     CatalogRenameParams,
     CatalogRenameResponse,
     EventsReadParams,
+    HostEffectRecordParams,
+    HostEffectRecordResponse,
     SessionCompactParams as ApiCompactParams,
     SessionCompactResponse as ApiCompactResponse,
     SessionReadParams as ApiReadParams,
@@ -147,7 +148,7 @@ from agere_local_harness.session_protocol import (
 
 if TYPE_CHECKING:
     from agere.app_server.approvals import ApprovalTransport
-    from agere_local_harness.session_protocol import JsonObject
+    from agere_local_harness.session_protocol import HostEffectRecord, JsonObject
 
 logger = logging.getLogger(__name__)
 
@@ -202,15 +203,14 @@ class SessionApiCommands(SessionCommands):
         """Set when the approval gate answers the Session's approvals."""
         self.transport = transport
         self.refusals: RefusalTranslation = refusals or _runtime_errors
-        self._stream_gaps: StreamGapTranslation = stream_gaps or _runtime_stream_gaps
+        self.translate_stream_gaps: StreamGapTranslation = (
+            stream_gaps or _runtime_stream_gaps
+        )
         self._process_refusals = process_refusals
         self._config = SessionConfigWriter(transport, session.session_id)
         self._known_subagents: set[str] = set()
         self._opened = False
         self._open_lock = asyncio.Lock()
-
-    def translate_stream_gaps(self) -> contextlib.AbstractAsyncContextManager[None]:
-        return self._stream_gaps()
 
     @classmethod
     def local(
@@ -247,9 +247,30 @@ class SessionApiCommands(SessionCommands):
         cursor, whichever runtime serves the Session.
         """
         stream = cast(AsyncGenerator[StreamBatch], self.transport.read_stream(params))
-        async with self._stream_gaps(), aclosing(stream):
+        async with self.translate_stream_gaps(), aclosing(stream):
             async for batch in stream:
                 yield batch
+
+    async def record_host_effect(self, record: HostEffectRecord) -> None:
+        if self._direct is None:
+            await self._session.record_host_effect(record)
+            return
+        await self.ensure_open()
+        async with self.refusals(self._active_turn_id):
+            await self.transport.request(
+                "app_server/session/hostEffect/record",
+                HostEffectRecordParams(
+                    session_id=self._session.session_id,
+                    id=record.id,
+                    title=record.title,
+                    turn_id=record.turn_id,
+                    created_at=record.created_at,
+                    updated_at=record.updated_at,
+                    detail=record.detail,
+                    state=record.state,
+                ),
+                HostEffectRecordResponse,
+            )
 
     async def stop_background_process(
         self, session_id: str, process_id: str

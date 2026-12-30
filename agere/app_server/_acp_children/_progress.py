@@ -22,6 +22,9 @@ from agere.app_server.models import (
     FileSearchEffectDetail,
     FileSearchEffectInput,
     GenericEffectDetail,
+    ImageAttachment,
+    ImageContentBlock,
+    InlineImageSource,
     PublicEffectEntry,
     PublicEntryGenerationStatus,
     PublicError,
@@ -46,6 +49,7 @@ type PublishActivity = Callable[[str, str, list[PublicHistoryEntry]], Awaitable[
 
 _MAX_TOOLS = 256
 _PUBLISH_INTERVAL_S = 0.05
+_TERMINAL_TOOL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _TOOL_VERBS: dict[str, tuple[str, str]] = {
     "read": ("Reading", "Read"),
     "search": ("Searching", "Searched"),
@@ -158,6 +162,7 @@ class TurnProgress:
     turn_id: str
     publish: PublishProgress
     _tools: dict[str, ChildToolActivity] = field(default_factory=dict, init=False)
+    _number: int = 0
     _steps: int = 0
     _completed: int = 0
     _last: ChildProgress | None = None
@@ -169,14 +174,16 @@ class TurnProgress:
         elif item.kind == "tool" and item.tool_call_id:
             key = item.tool_call_id
             if key not in self._tools and len(self._tools) >= _MAX_TOOLS:
-                raise ValueError("Adapter tool activity limit reached")
+                self._tools.pop(next(iter(self._tools)))
             previous = self._tools.get(key)
             if previous and previous.status in {"failed", "completed"}:
                 return
+            if previous is None:
+                self._number += 1
             # Keep stable numbers but show the three most recently active calls.
             self._tools.pop(key, None)
             self._tools[key] = ChildToolActivity(
-                number=previous.number if previous else len(self._tools) + 1,
+                number=previous.number if previous else self._number,
                 kind=item.tool_kind or (previous.kind if previous else "other"),
                 status=item.status or (previous.status if previous else "pending"),
             )
@@ -266,6 +273,7 @@ class _ToolMeta:
     raw_input: object = None
     output_text: str = ""
     locations: tuple[str, ...] = ()
+    status: str = "pending"
 
 
 @dataclass(slots=True)
@@ -279,12 +287,12 @@ class ChildActivityFeed:
     _index_by_id: dict[str, int] = field(default_factory=dict, init=False)
     _tool_meta: dict[str, _ToolMeta] = field(default_factory=dict, init=False)
     _active_thought_id: str | None = field(default=None, init=False)
+    _image_seq: int = field(default=0, init=False)
     _thought_seq: int = field(default=0, init=False)
     _thought_text: list[str] = field(default_factory=list, init=False)
     _active_stream_id: str | None = field(default=None, init=False)
     _stream_seq: int = field(default=0, init=False)
     _stream_text: list[str] = field(default_factory=list, init=False)
-    _stream_created_at: int | None = field(default=None, init=False)
     _last_publish: float = field(default=0.0, init=False)
 
     def _upsert(self, entry: PublicHistoryEntry) -> None:
@@ -295,9 +303,29 @@ class ChildActivityFeed:
         else:
             self._entries[existing] = entry
 
+    def _materialize(self) -> None:
+        if self._active_thought_id and len(self._thought_text) > 1:
+            idx = self._index_by_id[self._active_thought_id]
+            text = "".join(self._thought_text)
+            self._entries[idx] = self._entries[idx].model_copy(
+                update={"text": text, "updated_at": now_ms()}
+            )
+            self._thought_text = [text]
+        if self._active_stream_id and len(self._stream_text) > 1:
+            idx = self._index_by_id[self._active_stream_id]
+            text = "".join(self._stream_text)
+            self._entries[idx] = self._entries[idx].model_copy(
+                update={
+                    "content": [TextContentBlock(text=text)],
+                    "updated_at": now_ms(),
+                }
+            )
+            self._stream_text = [text]
+
     def _close_thought(self) -> None:
         if self._active_thought_id is None:
             return
+        self._materialize()
         idx = self._index_by_id.get(self._active_thought_id)
         if idx is not None:
             entry = self._entries[idx]
@@ -314,6 +342,7 @@ class ChildActivityFeed:
     def _close_stream(self) -> None:
         if self._active_stream_id is None:
             return
+        self._materialize()
         idx = self._index_by_id.get(self._active_stream_id)
         if idx is not None:
             entry = self._entries[idx]
@@ -326,50 +355,57 @@ class ChildActivityFeed:
                 )
         self._active_stream_id = None
         self._stream_text = []
-        self._stream_created_at = None
 
     async def _flush(self, *, force: bool = False) -> None:
         now = time.monotonic()
         if not force and (now - self._last_publish) < _PUBLISH_INTERVAL_S:
             return
+        self._materialize()
         self._last_publish = now
         await self.publish(self.child_id, self.turn_id, list(self._entries))
 
     async def update(self, item: AcpUpdate) -> None:
         ts = now_ms()
-        if item.kind == "thought" and item.text:
+        if item.kind in {"plan", "usage"} or item.image is not None:
+            self._upsert(self._activity_message(item, ts))
+            await self._flush(force=True)
+        elif item.kind == "thought" and item.text:
             self._close_stream()
-            if self._active_thought_id is None:
-                self._thought_seq += 1
-                self._active_thought_id = (
-                    f"acp-thought-{self.turn_id}-{self._thought_seq}"
-                )
-                self._thought_text = [item.text]
-                created_at = ts
-            else:
+            if self._active_thought_id is not None:
                 self._thought_text.append(item.text)
-                existing_idx = self._index_by_id[self._active_thought_id]
-                created_at = self._entries[existing_idx].created_at
+                await self._flush()
+                return
+            self._thought_seq += 1
+            self._active_thought_id = f"acp-thought-{self.turn_id}-{self._thought_seq}"
+            self._thought_text = [item.text]
             self._upsert(
                 PublicReasoningEntry(
                     id=self._active_thought_id,
                     session_id=self.child_id,
                     turn_id=self.turn_id,
-                    created_at=created_at,
+                    created_at=ts,
                     updated_at=ts,
                     generation_status=PublicEntryGenerationStatus.IN_PROGRESS,
-                    text="".join(self._thought_text),
+                    text=item.text,
                 )
             )
-            await self._flush(force=len(self._thought_text) == 1)
+            await self._flush(force=True)
         elif item.kind == "tool" and item.tool_call_id:
             self._close_thought()
             self._close_stream()
             key = item.tool_call_id
             meta = self._tool_meta.get(key)
+            previous_status = meta.status if meta else None
             if meta is None:
                 if len(self._tool_meta) >= _MAX_TOOLS:
-                    return
+                    oldest = next(iter(self._tool_meta))
+                    del self._tool_meta[oldest]
+                    self._entries.pop(
+                        self._index_by_id[f"acp-tool-{self.turn_id}-{oldest}"]
+                    )
+                    self._index_by_id = {
+                        entry.id: i for i, entry in enumerate(self._entries)
+                    }
                 meta = _ToolMeta(
                     tool_kind=item.tool_kind or "other",
                     title=item.title.strip(),
@@ -380,6 +416,7 @@ class ChildActivityFeed:
                 )
                 self._tool_meta[key] = meta
             else:
+                self._tool_meta[key] = self._tool_meta.pop(key)
                 if item.tool_kind:
                     meta.tool_kind = item.tool_kind
                 if item.title.strip():
@@ -390,7 +427,13 @@ class ChildActivityFeed:
                     meta.output_text = item.output_text
                 if item.locations:
                     meta.locations = item.locations
-            status = item.status or "in_progress"
+            # ACP tool updates are incremental: a missing status keeps the
+            # one already known, and a settled tool never goes back to running.
+            if meta.status in _TERMINAL_TOOL_STATUSES:
+                status = meta.status
+            else:
+                status = item.status or meta.status
+                meta.status = status
             self._upsert(
                 _tool_entry(
                     child_id=self.child_id,
@@ -401,40 +444,84 @@ class ChildActivityFeed:
                     updated_at=ts,
                 )
             )
-            await self._flush(force=True)
+            # Coalesce bursts of tool completions. Publish failures, a newly
+            # running tool and the first settlement immediately.
+            await self._flush(
+                force=status in {"failed", "cancelled"}
+                or (
+                    (len(self._tool_meta) == 1 and status != previous_status)
+                    or (item.tool_started and status not in _TERMINAL_TOOL_STATUSES)
+                )
+            )
+
+    def _activity_message(self, item: AcpUpdate, ts: int) -> PublicMessageEntry:
+        if item.image is not None:
+            self._image_seq += 1
+            key = f"image-{self._image_seq}"
+            block = ImageContentBlock(
+                attachment=ImageAttachment(
+                    alias=key,
+                    mime_type=item.image.mime_type,
+                    source=InlineImageSource(data=item.image.data),
+                )
+            )
+        elif item.kind == "plan":
+            key = "plan"
+            lines = [
+                f"[{item.plan_statuses[i] if i < len(item.plan_statuses) else 'pending'}] {step}"
+                for i, step in enumerate(item.plan)
+            ]
+            block = TextContentBlock(text="\n".join(["Plan", *lines]))
+        else:
+            key = "usage"
+            parts = [f"{k}={v}" for k, v in (item.usage or {}).items()]
+            block = TextContentBlock(text="Token usage · " + " · ".join(parts))
+        entry_id = f"acp-{key}-{self.turn_id}"
+        idx = self._index_by_id.get(entry_id)
+        return PublicMessageEntry(
+            id=entry_id,
+            session_id=self.child_id,
+            turn_id=self.turn_id,
+            created_at=self._entries[idx].created_at if idx is not None else ts,
+            updated_at=ts,
+            generation_status=PublicEntryGenerationStatus.COMPLETED,
+            role="assistant" if item.image is not None else "system",
+            source="harness",
+            content=[block],
+        )
 
     async def append_text(self, chunk: str) -> None:
         if not chunk:
             return
         self._close_thought()
-        ts = now_ms()
-        if self._active_stream_id is None:
-            self._stream_seq += 1
-            self._active_stream_id = f"acp-msg-{self.turn_id}-{self._stream_seq}"
-            self._stream_created_at = ts
-            self._stream_text = [chunk]
-        else:
+        if self._active_stream_id is not None:
             self._stream_text.append(chunk)
+            await self._flush()
+            return
+        ts = now_ms()
+        self._stream_seq += 1
+        self._active_stream_id = f"acp-msg-{self.turn_id}-{self._stream_seq}"
+        self._stream_text = [chunk]
         self._upsert(
             PublicMessageEntry(
                 id=self._active_stream_id,
                 session_id=self.child_id,
                 turn_id=self.turn_id,
-                created_at=self._stream_created_at or ts,
+                created_at=ts,
                 updated_at=ts,
                 generation_status=PublicEntryGenerationStatus.IN_PROGRESS,
                 role="assistant",
                 source="harness",
-                content=[TextContentBlock(text="".join(self._stream_text))],
+                content=[TextContentBlock(text=chunk)],
             )
         )
-        await self._flush(force=len(self._stream_text) == 1)
+        await self._flush(force=True)
 
     async def finish(
         self,
         *,
         committed: bool,
-        status: Literal["completed", "cancelled", "failed"] = "completed",
+        status: Literal["completed", "partial", "cancelled", "failed"] = "completed",
     ) -> None:
         self._close_thought()
         self._close_stream()
@@ -458,7 +545,7 @@ class ChildActivityFeed:
                             success=False, verb="Cancelled", message=label
                         ),
                     )
-                elif status == "failed":
+                elif status in {"partial", "failed"}:
                     final_state = FailedEffectState(
                         error=PublicError(
                             code="tool_aborted",

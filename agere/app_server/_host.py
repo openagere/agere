@@ -892,9 +892,8 @@ class HostRequestHandler:
     ) -> CommandsListResponse:
         """The built-in commands, and the Session's own plugin commands.
 
-        A request that names no Session, or one this connection does not hold,
-        gets the built-in commands only: a project's commands stay with the
-        Session that has them, and an old client never learns them.
+        A request that names no Session gets the built-in commands only; naming
+        a Session this connection does not hold raises ``NOT_FOUND``.
         """
         commands = [
             CommandView(

@@ -3321,6 +3321,20 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             agent_name, agent_type, message, execution, prepare
         )
 
+    async def start_external_child_turn(
+        self,
+        root_session_id: str,
+        child_session_id: str,
+        message: str,
+        prepare: Callable[[str, str], Awaitable[None]],
+    ) -> str:
+        controller = self._subagent_controller(root_session_id)
+        if controller is None:
+            raise RuntimeError("The session does not support subagents")
+        return await controller.start_external_child_turn(
+            child_session_id, message, prepare
+        )
+
     async def message_idle_child(
         self,
         root_session_id: str,

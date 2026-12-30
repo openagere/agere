@@ -600,6 +600,8 @@ class SessionBackendQueuedTurnSteering(Protocol):
 class SessionBackendPluginCommands(Protocol):
     def session_plugin_commands(self) -> tuple[PluginCommand, ...]: ...
 
+    def listable_plugin_commands(self) -> tuple[PluginCommand, ...]: ...
+
 
 @runtime_checkable
 class SessionBackendWorktreeTrust(Protocol):

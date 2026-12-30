@@ -12,26 +12,34 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import time
+from types import CoroutineType
 from typing import Any, Literal, Never, Protocol
 
 import acp
 from acp import schema
+from pydantic import ValidationError
 
 from agere import __version__ as _AGERE_VERSION
+from agere.core.utils._windows_job_process import spawn_in_windows_job
+from agere.core.utils.async_subprocess import kill_async_subprocess
 from agere.observability.logging import logger
+from agere.utils.platform import is_windows
 
 _STDERR_MAX_LINES = 40
 _STDERR_MAX_LINE_CHARS = 300
 _MAX_TOOL_OUTPUT_CHARS = 4096
 _AUTH_REQUIRED_CODE = -32000
-_DEFAULT_TIMEOUT_SECONDS = 600.0
 
+type OnAuthenticate = Callable[
+    [tuple[schema.AuthMethodAgent, ...]], Awaitable[str | None]
+]
+type OnStatus = Callable[[str], Awaitable[None]]
 type OnUpdate = Callable[["AcpUpdate"], Awaitable[None]]
 
 
@@ -40,21 +48,27 @@ class _AcpConnection(Protocol):
         self, *, protocol_version: int, client_info: schema.Implementation
     ) -> schema.InitializeResponse: ...
 
-    async def new_session(
-        self, *, cwd: str, mcp_servers: Any = None
-    ) -> schema.NewSessionResponse: ...
+    async def authenticate(self, *, method_id: str) -> object: ...
+
+    async def new_session(self, *, cwd: str) -> schema.NewSessionResponse: ...
+
+    async def load_session(
+        self, *, cwd: str, session_id: str
+    ) -> schema.LoadSessionResponse | None: ...
 
     async def set_session_mode(self, *, session_id: str, mode_id: str) -> object: ...
 
     async def set_config_option(
         self, *, config_id: str, session_id: str, value: str | bool
-    ) -> object: ...
+    ) -> schema.SetSessionConfigOptionResponse: ...
 
     async def prompt(
         self, *, session_id: str, prompt: Any
     ) -> schema.PromptResponse: ...
 
     async def cancel(self, *, session_id: str) -> object: ...
+
+    async def close_session(self, session_id: str) -> object: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,14 +95,19 @@ class AcpLaunch:
     arguments: tuple[str, ...]
     cwd: Path
     env: Mapping[str, str] | None = field(default=None, repr=False)
-    timeout_seconds: float = 600.0
+    timeout_seconds: float | None = None
+    probe_only: bool = False
+    load_session_id: str | None = field(default=None, repr=False)
     startup_timeout_seconds: float = 60.0
     idle_timeout_seconds: float = 180.0
     tool_idle_timeout_seconds: float = 600.0
     max_total_timeout_seconds: float = 1800.0
     max_output_bytes: int = 1_000_000
-    mcp_servers: tuple[schema.HttpMcpServer, ...] = field(default=(), repr=False)
     prompt_active: asyncio.Event | None = field(default=None, repr=False, compare=False)
+    on_authenticate: OnAuthenticate | None = field(
+        default=None, repr=False, compare=False
+    )
+    on_status: OnStatus | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +122,9 @@ class AcpUpdate:
     tool_kind: schema.ToolKind | None = None
     plan: tuple[str, ...] = ()
     completed_steps: int = 0
+    plan_statuses: tuple[str, ...] = ()
+    image: schema.ImageContentBlock | None = None
+    tool_started: bool = False
     raw_input: Any = None
     raw_output: Any = None
     output_text: str = ""
@@ -114,92 +136,138 @@ class AcpUpdate:
 class AcpResult:
     """How one prompt ended."""
 
-    status: Literal["completed", "cancelled", "failed"]
+    status: Literal["completed", "partial", "cancelled", "failed"]
     text: str = ""
     stop_reason: str | None = None
+    resumable_id: str | None = field(default=None, repr=False)
     error: str | None = None
     tool_calls: int = 0
     permission_denials: int = 0
-    stderr_tail: str = ""
+    completed_tools: int = 0
+    usage: dict[str, int] | None = None
 
 
 class AcpClientError(RuntimeError):
     """The adapter could not be started, or broke the protocol."""
 
 
-def _inherited_env() -> dict[str, str]:
-    """Copy the host environment so proxy, CA, and credential variables survive.
+_INHERITED_ENV_NAMES = frozenset({
+    # Base system and shell
+    "APPDATA",
+    "COMMONPROGRAMFILES",
+    "COMSPEC",
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LANG",
+    "LOCALAPPDATA",
+    "LOGNAME",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATH",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PUBLIC",
+    "SHELL",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TERM",
+    "TMP",
+    "TMPDIR",
+    "USER",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+    # Proxy and certificate trust
+    "ALL_PROXY",
+    "CURL_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NODE_EXTRA_CA_CERTS",
+    "NO_PROXY",
+    "REQUESTS_CA_BUNDLE",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+})
+_INHERITED_ENV_PREFIXES = ("XDG_", "LC_")
+_INHERITED_ENV_LOWER = frozenset({"all_proxy", "http_proxy", "https_proxy", "no_proxy"})
 
-    Note: ``acp.transports.spawn_stdio_transport`` always merges its narrow
-    ``default_environment()`` allowlist when ``env`` is ``None`` or ``{}``.
-    Passing an explicit snapshot of ``os.environ`` ensures variables such as
-    ``HTTP_PROXY``, ``HTTPS_PROXY``, ``SSL_CERT_FILE``, ``NODE_EXTRA_CA_CERTS``,
-    ``GOOGLE_APPLICATION_CREDENTIALS``, and ``XDG_CONFIG_HOME`` are preserved.
+
+def _inherited_env() -> dict[str, str]:
+    """The host environment an adapter process may see.
+
+    An explicit allowlist: the variables a CLI needs to find its files,
+    locale, terminal, proxy and certificate roots. Host credentials and
+    unrelated secrets (``MISTRAL_API_KEY``, cloud tokens, VCS tokens) stay in
+    the host process; a launcher that needs more sets it for its own adapter.
     """
     return {
         key: value
         for key, value in os.environ.items()
-        if not (key.startswith("AGERE_ACP_") and key.endswith("_RUNNER"))
+        if key in _INHERITED_ENV_NAMES
+        or key.lower() in _INHERITED_ENV_LOWER
+        or key.startswith(_INHERITED_ENV_PREFIXES)
     }
 
 
 def _extract_mode_config_option(
-    config_options: list[Any] | None, plan_mode: str
+    config_options: list[
+        schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean
+    ]
+    | None,
+    plan_mode: str,
 ) -> str | None:
-    """Return the config option id when ``config_options`` offers ``plan_mode``."""
-    if not config_options:
-        return None
-    for option in config_options:
-        if getattr(option, "category", None) != "mode":
+    matching: list[str] = []
+    for option in config_options or ():
+        if (
+            not isinstance(option, schema.SessionConfigOptionSelect)
+            or option.category != "mode"
+        ):
             continue
-        option_id = getattr(option, "id", None)
-        if not isinstance(option_id, str) or not option_id:
-            continue
-        choices = getattr(option, "options", None) or ()
-        matches = 0
-        for choice in choices:
-            if getattr(choice, "value", None) == plan_mode:
-                matches += 1
-                continue
-            nested = getattr(choice, "options", None) or ()
-            for sub in nested:
-                if getattr(sub, "value", None) == plan_mode:
-                    matches += 1
-        if matches == 1:
-            return option_id
-    return None
+        for choice in option.options:
+            items = (
+                choice.options
+                if isinstance(choice, schema.SessionConfigSelectGroup)
+                else [choice]
+            )
+            matching.extend(option.id for item in items if item.value == plan_mode)
+    return matching[0] if len(matching) == 1 and matching[0] else None
 
 
 def _text_from_content_block(content: object) -> str:
     if isinstance(content, schema.TextContentBlock):
         return content.text
-    resource_link = getattr(schema, "ResourceLink", None)
-    if resource_link is not None and isinstance(content, resource_link):
-        name = getattr(content, "name", "") or ""
-        uri = getattr(content, "uri", "") or ""
-        return f"[{name}]({uri})" if name and uri else (uri or name)
-    resource_block = getattr(schema, "ResourceContentBlock", None)
-    if resource_block is not None and isinstance(content, resource_block):
-        name = getattr(content, "name", "") or ""
-        uri = getattr(content, "uri", "") or ""
-        return f"[{name}]({uri})" if name and uri else (uri or name)
-    embedded = getattr(schema, "EmbeddedResourceContentBlock", None)
-    if embedded is not None and isinstance(content, embedded):
-        resource = getattr(content, "resource", None)
-        text = getattr(resource, "text", None)
-        uri = getattr(resource, "uri", "") or ""
-        if isinstance(text, str) and text:
-            return text[:_MAX_TOOL_OUTPUT_CHARS]
-        if uri:
-            return f"[resource: {uri}]"
+    if isinstance(content, schema.ResourceLink):
+        return f"[{content.name}]({content.uri})"
+    if isinstance(content, schema.ImageContentBlock | schema.AudioContentBlock):
+        return f"[{content.type}: {content.mime_type}]"
+    if isinstance(content, schema.EmbeddedResourceContentBlock):
+        resource = content.resource
+        if isinstance(resource, schema.TextResourceContents):
+            return resource.text
+        return f"[resource: {resource.uri}]"
+    return ""
+
+
+def _tool_content_text(item: object) -> str:
+    """The text of one ACP tool call content block, whatever its variant."""
+    if isinstance(item, schema.FileEditToolCallContent):
+        return f"[diff: {item.path}]\n{item.new_text}"
+    if isinstance(item, schema.TerminalToolCallContent):
+        return f"[terminal: {item.terminal_id}]"
+    if isinstance(item, schema.ContentToolCallContent):
+        return _text_from_content_block(item.content)
     return ""
 
 
 def _tool_output_text(update: schema.ToolCallStart | schema.ToolCallProgress) -> str:
     parts: list[str] = []
     for item in update.content or ():
-        nested = getattr(item, "content", None)
-        text = _text_from_content_block(nested) if nested is not None else ""
+        text = _tool_content_text(item)
         if text:
             parts.append(text)
     if not parts and update.raw_output is not None:
@@ -225,6 +293,15 @@ def _is_auth_error(exc: acp.RequestError) -> bool:
     return "authenticat" in lowered or "login required" in lowered
 
 
+def _unsupported_client_method(
+    method: str,
+) -> Callable[..., CoroutineType[Any, Any, Never]]:
+    async def handler(self: object, *args: object, **kwargs: object) -> Never:
+        raise acp.RequestError.method_not_found(method)
+
+    return handler
+
+
 class _HostClient(acp.Client):
     """What the adapter asks of the host while a prompt runs."""
 
@@ -244,16 +321,25 @@ class _HostClient(acp.Client):
         self.error: str | None = None
         self.required_mode: str | None = None
         self.required_mode_config_id: str | None = None
+        self.session_close_supported = False
+        self.can_load_session = False
         self.accepting = False
         self.failed = asyncio.Event()
         self.tool_calls_seen = 0
+        self.completed_tools = 0
         self.permission_denials = 0
         self.text_chunks: list[str] = []
         self.started_prompt = False
         self.last_activity_monotonic = time.monotonic()
         self.waiting_permission = 0
         self.active_tools: dict[str, str] = {}
+        self.finished_tools: set[str] = set()
+        self.usage: dict[str, int] | None = None
         self._delivery = asyncio.Lock()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel is not None and self._cancel.is_set()
 
     def touch_activity(self) -> None:
         self.last_activity_monotonic = time.monotonic()
@@ -271,56 +357,73 @@ class _HostClient(acp.Client):
     def on_connect(self, conn: acp.Agent) -> None:
         pass
 
-    async def _unsupported(self, *args: object, **kwargs: object) -> Never:
-        raise acp.RequestError.method_not_found("Unsupported client capability")
+    connect_mcp = _unsupported_client_method(acp.CLIENT_METHODS["mcp_connect"])
+    disconnect_mcp = _unsupported_client_method(acp.CLIENT_METHODS["mcp_disconnect"])
+    mcp_message = _unsupported_client_method(acp.CLIENT_METHODS["mcp_message"])
 
-    connect_mcp = disconnect_mcp = mcp_message = notify_mcp = _unsupported
-    read_text_file = write_text_file = _unsupported
-    create_terminal = terminal_output = release_terminal = _unsupported
-    wait_for_terminal_exit = kill_terminal = _unsupported
-    create_elicitation = complete_elicitation = _unsupported
-    ext_method = ext_notification = _unsupported
+    async def notify_mcp(self, *args: object, **kwargs: object) -> None:
+        """Notifications never carry a JSON-RPC error response."""
+        logger.debug("Ignored ACP mcp notification")
+
+    read_text_file = _unsupported_client_method(acp.CLIENT_METHODS["fs_read_text_file"])
+    write_text_file = _unsupported_client_method(
+        acp.CLIENT_METHODS["fs_write_text_file"]
+    )
+    create_terminal = _unsupported_client_method(acp.CLIENT_METHODS["terminal_create"])
+    terminal_output = _unsupported_client_method(acp.CLIENT_METHODS["terminal_output"])
+    release_terminal = _unsupported_client_method(
+        acp.CLIENT_METHODS["terminal_release"]
+    )
+    wait_for_terminal_exit = _unsupported_client_method(
+        acp.CLIENT_METHODS["terminal_wait_for_exit"]
+    )
+    kill_terminal = _unsupported_client_method(acp.CLIENT_METHODS["terminal_kill"])
+    create_elicitation = _unsupported_client_method(
+        acp.CLIENT_METHODS["elicitation_create"]
+    )
+    complete_elicitation = _unsupported_client_method(
+        acp.CLIENT_METHODS["elicitation_complete"]
+    )
+
+    async def ext_method(self, method: str, params: dict[str, Any]) -> Any:
+        raise acp.RequestError.method_not_found(method)
+
+    async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
+        """Unknown extension notifications are ignored, as ACP requires."""
+        logger.debug("Ignored ACP extension notification %s", method)
 
     def _check_config_mode_drift(self, update: object) -> bool:
-        config_update_cls = getattr(schema, "ConfigOptionUpdate", None)
-        if config_update_cls is None or not isinstance(update, config_update_cls):
+        if not isinstance(update, schema.ConfigOptionUpdate):
             return False
         if not self.required_mode:
             return True
-        for opt in getattr(update, "config_options", None) or ():
-            opt_id = getattr(opt, "id", None)
-            opt_cat = getattr(opt, "category", None)
-            if (
-                opt_id == self.required_mode_config_id or opt_cat == "mode"
-            ) and getattr(opt, "current_value", None) != self.required_mode:
-                self._fail("The adapter left the required planning mode.")
-                break
+        modes = [
+            opt
+            for opt in update.config_options
+            if opt.category == "mode" or opt.id == self.required_mode_config_id
+        ]
+        if (
+            self.required_mode_config_id is not None
+            and not any(opt.id == self.required_mode_config_id for opt in modes)
+        ) or any(opt.current_value != self.required_mode for opt in modes):
+            self._fail("The adapter left the required planning mode.")
         return True
 
     def _select_permission_response(
-        self,
-        chosen: str | None,
-        offered: set[str],
-        options: list[schema.PermissionOption],
+        self, chosen: str | None, options: list[schema.PermissionOption]
     ) -> schema.RequestPermissionResponse:
         cancelled = schema.RequestPermissionResponse(outcome=schema.DeniedOutcome())
-        if (
-            not self.active.is_set()
-            or self.error
-            or (self._cancel is not None and self._cancel.is_set())
-        ):
+        if not self.active.is_set() or self.error or self.cancelled:
             return cancelled
-        if chosen and chosen in offered:
+        allow_once_ids = {opt.option_id for opt in options if opt.kind == "allow_once"}
+        if chosen and chosen in allow_once_ids:
             return schema.RequestPermissionResponse(
                 outcome=schema.AllowedOutcome(option_id=chosen)
             )
         # Single-tool denial: select an explicit reject option so the adapter
         # can continue the turn instead of interpreting `cancelled` as turn abort.
         self.permission_denials += 1
-        reject = next(
-            (opt for opt in options if opt.kind == "reject_once"),
-            next((opt for opt in options if opt.kind == "reject_always"), None),
-        )
+        reject = next((opt for opt in options if opt.kind == "reject_once"), None)
         if reject is not None:
             return schema.RequestPermissionResponse(
                 outcome=schema.AllowedOutcome(option_id=reject.option_id)
@@ -340,23 +443,24 @@ class _HostClient(acp.Client):
             try:
                 item = public_update(update)
                 self.touch_activity()
-                self._remaining -= (
-                    len(item.text.encode())
-                    + len(item.title.encode())
-                    + len(item.output_text.encode())
-                    + len((item.tool_call_id or "").encode())
-                    + sum(len(s.encode()) + 1 for s in item.plan)
-                    + 1
-                )
+                self._remaining -= _update_bytes(item, update)
                 if self._remaining < 0:
                     self._fail("External output exceeds the approved limit")
                     return
                 if isinstance(update, schema.ToolCallStart):
                     self.tool_calls_seen += 1
+                if item.kind == "usage":
+                    self.usage = dict(item.usage) if item.usage else self.usage
                 if item.kind == "tool" and item.tool_call_id:
                     if item.status in {"completed", "failed"}:
+                        if (
+                            item.status == "completed"
+                            and item.tool_call_id not in self.finished_tools
+                        ):
+                            self.completed_tools += 1
+                        self.finished_tools.add(item.tool_call_id)
                         self.active_tools.pop(item.tool_call_id, None)
-                    else:
+                    elif item.tool_call_id not in self.finished_tools:
                         label = item.title.strip() or self.active_tools.get(
                             item.tool_call_id, ""
                         )
@@ -377,10 +481,16 @@ class _HostClient(acp.Client):
         **kwargs: Any,
     ) -> schema.RequestPermissionResponse:
         cancelled = schema.RequestPermissionResponse(outcome=schema.DeniedOutcome())
-        if not self.active.is_set() or session_id != self.session_id or self.error:
+        if (
+            not self.active.is_set()
+            or session_id != self.session_id
+            or self.error
+            or self.cancelled
+        ):
             return cancelled
         offered = {option.option_id for option in options}
         if not offered or len(offered) != len(options):
+            self.permission_denials += 1
             return cancelled
         locations = tuple(loc.path for loc in (tool_call.locations or ()))
         self.waiting_permission += 1
@@ -397,6 +507,7 @@ class _HostClient(acp.Client):
                 )
             )
         except Exception as exc:
+            self.permission_denials += 1
             logger.warning(
                 "ACP permission callback failed for tool_call_id=%s (%s)",
                 tool_call.tool_call_id,
@@ -406,12 +517,32 @@ class _HostClient(acp.Client):
         finally:
             self.waiting_permission = max(0, self.waiting_permission - 1)
             self.touch_activity()
-        return self._select_permission_response(chosen, offered, options)
+        return self._select_permission_response(chosen, options)
 
 
 def _content_update(kind: Literal["text", "thought"], content: object) -> AcpUpdate:
     text = _text_from_content_block(content)
-    return AcpUpdate(kind=kind, text=text) if text else AcpUpdate(kind="other")
+    image = (
+        content
+        if kind == "text" and isinstance(content, schema.ImageContentBlock)
+        else None
+    )
+    return (
+        AcpUpdate(kind=kind, text=text, image=image)
+        if text
+        else AcpUpdate(kind="other")
+    )
+
+
+def _update_bytes(item: AcpUpdate, update: object) -> int:
+    if isinstance(update, (schema.ToolCallStart, schema.ToolCallProgress)):
+        return len(update.model_dump_json(exclude_none=True).encode())
+    return (
+        len(item.text.encode())
+        + (len(item.image.data) if item.image else 0)
+        + sum(len(step.encode()) + 1 for step in item.plan)
+        + 1
+    )
 
 
 def public_update(update: object) -> AcpUpdate:
@@ -427,6 +558,7 @@ def public_update(update: object) -> AcpUpdate:
         return AcpUpdate(
             kind="tool",
             tool_call_id=update.tool_call_id,
+            tool_started=isinstance(update, schema.ToolCallStart),
             title=update.title or "",
             status=update.status,
             tool_kind=update.kind,
@@ -439,20 +571,13 @@ def public_update(update: object) -> AcpUpdate:
         return AcpUpdate(
             kind="plan",
             plan=tuple(entry.content for entry in update.entries),
+            plan_statuses=tuple(entry.status for entry in update.entries),
             completed_steps=sum(
                 entry.status == "completed" for entry in update.entries
             ),
         )
-    usage_cls = getattr(schema, "UsageUpdate", None)
-    if usage_cls is not None and isinstance(update, usage_cls):
-        usage: dict[str, int] = {}
-        used = getattr(update, "used", None)
-        size = getattr(update, "size", None)
-        if isinstance(used, int):
-            usage["used"] = used
-        if isinstance(size, int):
-            usage["size"] = size
-        return AcpUpdate(kind="usage", usage=usage or None)
+    if isinstance(update, schema.UsageUpdate):
+        return AcpUpdate(kind="usage", usage={"used": update.used, "size": update.size})
     return AcpUpdate(kind="other")
 
 
@@ -461,14 +586,73 @@ async def _drain_stderr(
 ) -> None:
     if stream is None:
         return
-    with suppress(asyncio.CancelledError, OSError):
-        while True:
-            raw = await stream.readline()
-            if not raw:
-                break
-            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-            if line:
-                buffer.append(line[:_STDERR_MAX_LINE_CHARS])
+    tail = b""
+    with suppress(OSError):
+        while chunk := await stream.read(8192):
+            lines = chunk.split(b"\n")
+            lines[0] = tail + lines[0]
+            tail = lines.pop()[: _STDERR_MAX_LINE_CHARS * 4]
+            for raw in lines:
+                if line := raw.decode("utf-8", errors="replace").rstrip("\r"):
+                    buffer.append(line[:_STDERR_MAX_LINE_CHARS])
+        if tail:
+            buffer.append(
+                tail.decode("utf-8", errors="replace")[:_STDERR_MAX_LINE_CHARS]
+            )
+
+
+@asynccontextmanager
+async def _adapter_process(
+    launch: AcpLaunch, env: Mapping[str, str]
+) -> AsyncIterator[asyncio.subprocess.Process]:
+    argv = (launch.program, *launch.arguments)
+    pipe = asyncio.subprocess.PIPE
+    limit = launch.max_output_bytes + 65536
+    if is_windows():
+        job = await spawn_in_windows_job(
+            argv,
+            cwd=launch.cwd,
+            env=env,
+            stdin=pipe,
+            stdout=pipe,
+            stderr=pipe,
+            limit=limit,
+        )
+        try:
+            yield job.process
+        finally:
+            try:
+                await job.terminate()
+            finally:
+                job.close()
+        return
+    process = await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=launch.cwd,
+        env=env,
+        stdin=pipe,
+        stdout=pipe,
+        stderr=pipe,
+        limit=limit,
+        start_new_session=True,
+    )
+    try:
+        yield process
+    finally:
+        await kill_async_subprocess(process)
+
+
+async def _shutdown_adapter(
+    close: Callable[[], Awaitable[None]], process: asyncio.subprocess.Process
+) -> None:
+    with suppress(TimeoutError, OSError):
+        async with asyncio.timeout(2):
+            await close()
+    if process.stdin:
+        process.stdin.close()
+    with suppress(TimeoutError):
+        async with asyncio.timeout(0.5):
+            await process.wait()
 
 
 async def run_prompt(
@@ -497,38 +681,38 @@ async def run_prompt(
     stderr_task: asyncio.Task[None] | None = None
     try:
         try:
-            async with acp.spawn_agent_process(
-                client,
-                launch.program,
-                *launch.arguments,
-                env=env,
-                transport_kwargs={
-                    "stderr": asyncio.subprocess.PIPE,
-                    "limit": launch.max_output_bytes + 65536,
-                },
-                cwd=str(launch.cwd),
-            ) as (connection, process):
+            async with _adapter_process(launch, env) as process:
                 stderr_task = asyncio.create_task(
                     _drain_stderr(process.stderr, stderr_lines)
                 )
-                pending = _prompt(
-                    client,
-                    connection,
-                    launch,
-                    message=message,
-                    plan_mode=plan_mode,
-                    cancel=cancel,
-                    client_name=client_name,
-                    client_version=client_version,
-                )
-                result = await _until_cancelled(
-                    client, connection, pending, cancel, launch
-                )
+                connection = acp.connect_to_agent(client, process.stdin, process.stdout)
+                try:
+                    pending = _prompt(
+                        client,
+                        connection,
+                        launch,
+                        message=message,
+                        plan_mode=plan_mode,
+                        cancel=cancel,
+                        client_name=client_name,
+                        client_version=client_version,
+                    )
+                    result = await _until_cancelled(
+                        client, connection, pending, cancel, launch
+                    )
+                finally:
+                    if client.session_close_supported and client.session_id is not None:
+                        await _close_session(connection, client.session_id)
+                    await _shutdown_adapter(connection.close, process)
         finally:
             if stderr_task is not None:
                 try:
                     await asyncio.wait_for(asyncio.shield(stderr_task), timeout=1.0)
-                except (TimeoutError, asyncio.CancelledError, OSError):
+                except asyncio.CancelledError:
+                    stderr_task.cancel()
+                    await asyncio.gather(stderr_task, return_exceptions=True)
+                    raise
+                except (TimeoutError, OSError):
                     stderr_task.cancel()
                     await asyncio.gather(stderr_task, return_exceptions=True)
         stderr_tail = "\n".join(stderr_lines)
@@ -539,11 +723,15 @@ async def run_prompt(
         return replace(
             result,
             text=result.text or "".join(client.text_chunks),
+            resumable_id=client.session_id
+            if client.can_load_session and result.status in {"completed", "partial"}
+            else None,
             tool_calls=client.tool_calls_seen,
+            completed_tools=client.completed_tools,
             permission_denials=client.permission_denials,
-            stderr_tail=stderr_tail,
+            usage={**(client.usage or {}), **(result.usage or {})} or None,
         )
-    except (OSError, acp.RequestError):
+    except (OSError, acp.RequestError, ValidationError, ValueError):
         stderr_tail = "\n".join(stderr_lines)
         if stderr_tail:
             logger.warning(
@@ -556,9 +744,16 @@ async def run_prompt(
             text="".join(client.text_chunks),
             error="The adapter process could not start or disconnected.",
             tool_calls=client.tool_calls_seen,
+            completed_tools=client.completed_tools,
             permission_denials=client.permission_denials,
-            stderr_tail=stderr_tail,
         )
+
+
+async def _close_session(connection: _AcpConnection, session_id: str) -> None:
+    """Let an adapter that supports it release the Session before exit."""
+    with suppress(TimeoutError, acp.RequestError, OSError, ValidationError):
+        async with asyncio.timeout(2):
+            await connection.close_session(session_id)
 
 
 async def _configure_plan_mode(
@@ -567,24 +762,29 @@ async def _configure_plan_mode(
     session: schema.NewSessionResponse,
     plan_mode: str,
 ) -> None:
+    if not plan_mode:
+        raise AcpClientError("The requested planning mode is unavailable.")
+    config_id = _extract_mode_config_option(session.config_options, plan_mode)
+    if config_id is not None:
+        # Prefer ACP 1.0 configOptions because the reply echoes currentValue.
+        client.required_mode = plan_mode
+        client.required_mode_config_id = config_id
+        applied = await connection.set_config_option(
+            config_id=config_id, session_id=session.session_id, value=plan_mode
+        )
+        modes_by_id = [
+            option for option in applied.config_options if option.id == config_id
+        ]
+        if len(modes_by_id) != 1 or modes_by_id[0].current_value != plan_mode:
+            raise AcpClientError("The requested planning mode is unavailable.")
+        return
     modes = session.modes
     offered = [mode.id for mode in modes.available_modes] if modes is not None else []
-    if plan_mode and offered.count(plan_mode) == 1:
-        await connection.set_session_mode(
-            session_id=session.session_id, mode_id=plan_mode
-        )
-        client.required_mode = plan_mode
-        return
-    config_id = _extract_mode_config_option(
-        getattr(session, "config_options", None), plan_mode
-    )
-    if not plan_mode or config_id is None:
+    if offered.count(plan_mode) != 1:
         raise AcpClientError("The requested planning mode is unavailable.")
-    await connection.set_config_option(
-        config_id=config_id, session_id=session.session_id, value=plan_mode
-    )
+    # Set before the call: a drift notification can arrive while it runs.
     client.required_mode = plan_mode
-    client.required_mode_config_id = config_id
+    await connection.set_session_mode(session_id=session.session_id, mode_id=plan_mode)
 
 
 def _request_error_result(
@@ -601,6 +801,80 @@ def _request_error_result(
     return AcpResult(status="failed", error="The adapter rejected the request.")
 
 
+def _agent_auth_methods(
+    initialized: schema.InitializeResponse,
+) -> tuple[schema.AuthMethodAgent, ...]:
+    methods: list[schema.AuthMethodAgent] = []
+    for method in initialized.auth_methods or ():
+        if not method.id:
+            continue
+        if isinstance(method, schema.AuthMethodAgent):
+            methods.append(method)
+        elif not method.model_fields_set.intersection({"type", "args", "env"}):
+            # SDK 1.0 chooses the first union member (terminal) even for a
+            # legacy untagged agent method. Never execute terminal arguments.
+            methods.append(schema.AuthMethodAgent(id=method.id, name=method.name))
+    return tuple(methods)
+
+
+async def _new_or_loaded_session(
+    connection: _AcpConnection, launch: AcpLaunch
+) -> schema.NewSessionResponse:
+    session_id = launch.load_session_id
+    if not session_id:
+        return await connection.new_session(cwd=str(launch.cwd))
+    # Replay notifications are ignored until the selected read-only mode is confirmed.
+    restored = await connection.load_session(cwd=str(launch.cwd), session_id=session_id)
+    if restored is None:
+        raise AcpClientError("The adapter could not load the previous session.")
+    return schema.NewSessionResponse(
+        session_id=session_id,
+        modes=restored.modes,
+        config_options=restored.config_options,
+    )
+
+
+async def _open_session(
+    client: _HostClient,
+    connection: _AcpConnection,
+    launch: AcpLaunch,
+    initialized: schema.InitializeResponse,
+) -> schema.NewSessionResponse:
+    try:
+        return await _new_or_loaded_session(connection, launch)
+    except acp.RequestError as exc:
+        methods = _agent_auth_methods(initialized)
+        if (
+            exc.code != _AUTH_REQUIRED_CODE
+            or not methods
+            or launch.on_authenticate is None
+        ):
+            raise
+        client.waiting_permission += 1
+        try:
+            chosen = await launch.on_authenticate(methods)
+        finally:
+            client.waiting_permission -= 1
+            client.touch_activity()
+        if (
+            not chosen
+            or not any(m.id == chosen for m in methods)
+            or sum(m.id == chosen for m in initialized.auth_methods or ()) != 1
+        ):
+            raise
+    if client.cancelled:
+        raise asyncio.CancelledError
+    await connection.authenticate(method_id=chosen)
+    return await _new_or_loaded_session(connection, launch)
+
+
+async def _report_status(launch: AcpLaunch, text: str) -> None:
+    if launch.on_status is None:
+        return
+    with suppress(Exception):
+        await launch.on_status(text)
+
+
 async def _prompt(
     client: _HostClient,
     connection: _AcpConnection,
@@ -614,25 +888,28 @@ async def _prompt(
 ) -> AcpResult:
     auth_methods: tuple[str, ...] = ()
     try:
+        await _report_status(launch, f"Starting {launch.provider} adapter…")
         initialized = await connection.initialize(
             protocol_version=acp.PROTOCOL_VERSION,
             client_info=schema.Implementation(name=client_name, version=client_version),
         )
         if initialized.protocol_version != acp.PROTOCOL_VERSION:
             raise AcpClientError("Unsupported ACP protocol version.")
-        raw_auth = getattr(initialized, "auth_methods", None) or ()
         auth_methods = tuple(
-            str(getattr(m, "name", None) or getattr(m, "id", ""))
-            for m in raw_auth
-            if getattr(m, "name", None) or getattr(m, "id", None)
+            method.name or method.id for method in initialized.auth_methods or ()
         )
         agent_caps = initialized.agent_capabilities
-        mcp_caps = agent_caps.mcp_capabilities if agent_caps is not None else None
-        if launch.mcp_servers and not (mcp_caps and mcp_caps.http):
-            raise AcpClientError("Adapter does not support HTTP MCP")
-        session = await connection.new_session(
-            cwd=str(launch.cwd), mcp_servers=list(launch.mcp_servers)
+        client.can_load_session = bool(agent_caps and agent_caps.load_session)
+        if launch.load_session_id and not client.can_load_session:
+            raise AcpClientError("The adapter cannot load previous sessions.")
+        session_caps = (
+            agent_caps.session_capabilities if agent_caps is not None else None
         )
+        client.session_close_supported = (
+            session_caps is not None and session_caps.close is not None
+        )
+        await _report_status(launch, "Opening ACP session…")
+        session = await _open_session(client, connection, launch, initialized)
         if not session.session_id.strip():
             raise AcpClientError("Missing ACP session identity.")
         client.session_id = session.session_id
@@ -641,12 +918,25 @@ async def _prompt(
         if cancel is not None and cancel.is_set():
             return AcpResult(status="cancelled")
         if client.error:
-            return AcpResult(status="failed", error=client.error)
+            raise AcpClientError(client.error)
+        if launch.probe_only:
+            info = initialized.agent_info
+            name = f"{info.name} {info.version}" if info else launch.provider
+            return AcpResult(
+                status="completed",
+                text=(
+                    f"**{name}** · ACP {initialized.protocol_version}\n\n"
+                    f"- Session opened in {launch.cwd}\n"
+                    f"- Confirmed mode: {plan_mode}\n"
+                    f"- Session loading advertised: {bool(agent_caps and agent_caps.load_session)}"
+                ),
+            )
         client.accepting = True
         client.started_prompt = True
         client.touch_activity()
         client.active.set()
         try:
+            await _report_status(launch, f"Waiting for {launch.provider} response…")
             response = await connection.prompt(
                 session_id=session.session_id,
                 prompt=[schema.TextContentBlock(text=message)],
@@ -655,12 +945,19 @@ async def _prompt(
             client.active.clear()
         await client.drain()
         return _terminal_result(response, client.error, cancel)
-    except AcpClientError as exc:
-        return AcpResult(status="failed", error=str(exc))
+    except (AcpClientError, ValidationError) as exc:
+        return AcpResult(
+            status="failed",
+            error=(
+                "The adapter sent an invalid response."
+                if isinstance(exc, ValidationError)
+                else str(exc)
+            ),
+        )
     except TimeoutError:
         return AcpResult(
             status="failed",
-            error=f"The adapter did not answer within {launch.timeout_seconds} s",
+            error=f"The adapter did not answer within {_effective_timeouts(launch)[3]:g} s",
         )
     except acp.RequestError as exc:
         return _request_error_result(exc, launch.provider, auth_methods)
@@ -670,31 +967,44 @@ def _terminal_result(
     response: schema.PromptResponse, error: str | None, cancel: asyncio.Event | None
 ) -> AcpResult:
     reason = str(response.stop_reason)
+    usage = _prompt_usage(response)
     if reason == "cancelled" or (cancel is not None and cancel.is_set()):
-        return AcpResult(status="cancelled", stop_reason=reason)
+        return AcpResult(status="cancelled", stop_reason=reason, usage=usage)
+    if not error and reason == "max_turn_requests":
+        return AcpResult(status="partial", stop_reason=reason, usage=usage)
     if error or reason != "end_turn":
         return AcpResult(
             status="failed",
             stop_reason=reason,
             error=error or f"Prompt stopped: {reason}",
+            usage=usage,
         )
-    return AcpResult(status="completed", stop_reason=reason)
+    return AcpResult(status="completed", stop_reason=reason, usage=usage)
+
+
+def _prompt_usage(response: schema.PromptResponse) -> dict[str, int] | None:
+    usage = response.usage
+    if usage is None:
+        return None
+    dumped = usage.model_dump(mode="json", by_alias=False)
+    counts = {key: value for key, value in dumped.items() if isinstance(value, int)}
+    return counts or None
 
 
 def _effective_timeouts(launch: AcpLaunch) -> tuple[float, float, float, float]:
     cap = launch.timeout_seconds
-    if cap < _DEFAULT_TIMEOUT_SECONDS:
+    if cap is None:
         return (
-            min(launch.startup_timeout_seconds, cap),
-            min(launch.idle_timeout_seconds, cap),
-            min(launch.tool_idle_timeout_seconds, cap),
-            min(launch.max_total_timeout_seconds, cap),
+            launch.startup_timeout_seconds,
+            launch.idle_timeout_seconds,
+            launch.tool_idle_timeout_seconds,
+            launch.max_total_timeout_seconds,
         )
     return (
-        launch.startup_timeout_seconds,
-        launch.idle_timeout_seconds,
-        launch.tool_idle_timeout_seconds,
-        launch.max_total_timeout_seconds,
+        min(launch.startup_timeout_seconds, cap),
+        min(launch.idle_timeout_seconds, cap),
+        min(launch.tool_idle_timeout_seconds, cap),
+        min(launch.max_total_timeout_seconds, cap),
     )
 
 
@@ -730,7 +1040,10 @@ async def _watch_timeouts(client: _HostClient, launch: AcpLaunch) -> str:
     startup_limit, idle_limit, tool_idle_limit, max_total_limit = _effective_timeouts(
         launch
     )
-    poll = min(0.25, max(0.02, min(startup_limit, idle_limit) / 4))
+    poll = min(
+        0.25,
+        max(0.02, min(startup_limit, idle_limit, tool_idle_limit, max_total_limit) / 4),
+    )
     last_tick = time.monotonic()
     last_seen_activity = client.last_activity_monotonic
     idle_elapsed = 0.0
@@ -792,7 +1105,7 @@ async def _until_cancelled(
         client.accepting = False
         try:
             if client.session_id is not None and not prompt.done():
-                with suppress(TimeoutError, acp.RequestError, OSError):
+                with suppress(Exception):
                     async with asyncio.timeout(2):
                         await connection.cancel(session_id=client.session_id)
                         await asyncio.shield(prompt)
@@ -809,6 +1122,7 @@ __all__ = [
     "AcpResult",
     "AcpUpdate",
     "OnPermission",
+    "OnStatus",
     "OnUpdate",
     "PermissionRequest",
     "public_update",

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -21,6 +20,7 @@ from agere.app_server._acp_children._acp_client import (
     OnUpdate,
     run_prompt,
 )
+from agere.app_server._acp_children._handoff import TaskWrite
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,14 +52,14 @@ class ChildTurnResult:
     """What the child's Turn came to."""
 
     turn_id: str
-    status: Literal["completed", "cancelled", "failed"]
+    status: Literal["completed", "partial", "cancelled", "failed"]
     text: str = ""
     error: str | None = None
     tool_calls: int = 0
     permission_denials: int = 0
-
-
-type BindTools = Callable[[str], AbstractAsyncContextManager[AcpLaunch]]
+    completed_tools: int = 0
+    resumable_id: str | None = None
+    usage: dict[str, int] | None = None
 
 
 async def run_acp_child(
@@ -70,7 +70,6 @@ async def run_acp_child(
     plan_mode: str | None,
     on_permission: OnPermission,
     cancel: asyncio.Event | None = None,
-    bind_tools: BindTools | None = None,
     admitted_turn_id: str | None = None,
     on_activity: OnUpdate | None = None,
     on_text: Callable[[str], Awaitable[None]] | None = None,
@@ -83,6 +82,8 @@ async def run_acp_child(
         if update.kind == "text" and update.text:
             texts.append(update.text)
             await api.output(turn_id, update.text)
+            if update.image is not None and on_activity is not None:
+                await on_activity(update)
             if on_text is not None:
                 await on_text(update.text)
         elif on_activity is not None:
@@ -91,16 +92,17 @@ async def run_acp_child(
     finished = False
     reason = "External prompt interrupted"
     try:
-        async with bind_tools(turn_id) if bind_tools else nullcontext(launch) as bound:
-            result = await run_prompt(
-                bound,
-                message=message,
-                plan_mode=plan_mode,
-                on_update=on_update,
-                on_permission=on_permission,
-                cancel=cancel,
-            )
+        result = await run_prompt(
+            launch,
+            message=message,
+            plan_mode=plan_mode,
+            on_update=on_update,
+            on_permission=on_permission,
+            cancel=cancel,
+        )
         text = "".join(texts)
+        if result.usage and on_activity is not None:
+            await on_activity(AcpUpdate(kind="usage", usage=result.usage))
         if result.status == "cancelled" or (cancel and cancel.is_set()):
             reason = "cancelled"
             return ChildTurnResult(
@@ -109,6 +111,21 @@ async def run_acp_child(
                 error=reason,
                 tool_calls=result.tool_calls,
                 permission_denials=result.permission_denials,
+                usage=result.usage,
+            )
+        if result.status == "partial":
+            note = "\n\nPartial answer: the adapter reached its request limit."
+            await api.end(turn_id, note)
+            finished = True
+            return ChildTurnResult(
+                turn_id=turn_id,
+                status="partial",
+                resumable_id=result.resumable_id,
+                text=text,
+                error=note.strip(),
+                tool_calls=result.tool_calls,
+                permission_denials=result.permission_denials,
+                usage=result.usage,
             )
         if result.status != "completed" or not text.strip():
             reason = result.error or "External prompt returned no answer"
@@ -118,6 +135,7 @@ async def run_acp_child(
                 error=reason,
                 tool_calls=result.tool_calls,
                 permission_denials=result.permission_denials,
+                usage=result.usage,
             )
         await api.end(turn_id, "")
         finished = True
@@ -125,8 +143,11 @@ async def run_acp_child(
             turn_id=turn_id,
             status="completed",
             text=text,
+            completed_tools=result.completed_tools,
+            resumable_id=result.resumable_id,
             tool_calls=result.tool_calls,
             permission_denials=result.permission_denials,
+            usage=result.usage,
         )
     finally:
         if not finished:
@@ -157,7 +178,7 @@ class SessionApiChildTurn:
         )
         return snapshot.state.active_turn_id != turn_id
 
-    async def written_paths(self, turn_id: str) -> tuple[str, ...]:
+    async def task_writes(self, turn_id: str) -> tuple[TaskWrite, ...]:
         """Only completed native writes in the requested turn, never model prose."""
         from agere_local_harness.session_api.app_server.session.models import (
             PageRequest,
@@ -169,8 +190,8 @@ class SessionApiChildTurn:
             SessionHistoryListResponse,
         )
 
-        paths: dict[str, str] = {}
-        written: dict[str, None] = {}
+        calls: dict[str, ToolCallHistoryEntry] = {}
+        written: list[TaskWrite] = []
         cursor: str | None = None
         while True:
             history = await self._request(
@@ -191,53 +212,35 @@ class SessionApiChildTurn:
                     and entry.name.removeprefix("file_system.")
                     in {"write_file", "edit"}
                 ):
-                    path = (
-                        entry.arguments.get("path")
-                        if isinstance(entry.arguments, dict)
-                        else None
-                    )
-                    if isinstance(path, str):
-                        paths[entry.tool_call_id] = path
+                    calls[entry.tool_call_id] = entry
                 elif (
                     isinstance(entry, ToolResultHistoryEntry)
                     and entry.turn_id == turn_id
                     and entry.generation_status == "complete"
                     and entry.error is None
-                    and entry.tool_call_id in paths
                 ):
-                    written[paths[entry.tool_call_id]] = None
+                    call = calls.pop(entry.tool_call_id, None)
+                    if call is None or not isinstance(call.arguments, dict):
+                        continue
+                    # Local results may carry the annotation inside the tool
+                    # envelope instead of the Session API result metadata.
+                    meta = entry.meta
+                    if meta is None and isinstance(entry.result, dict):
+                        nested = entry.result.get("_meta")
+                        if isinstance(nested, dict):
+                            meta = nested
+                    write = await asyncio.to_thread(
+                        TaskWrite.from_result,
+                        call.name.removeprefix("file_system."),
+                        call.arguments,
+                        meta,
+                    )
+                    if write is not None:
+                        written.append(write)
             cursor = history.page.next_cursor
             if cursor is None:
                 break
         return tuple(written)
-
-    async def read_entry(self, turn_id: str, call_id: str) -> str | None:
-        """Resolve the original tool call identity from this turn's public history."""
-        from agere_local_harness.session_api.app_server.session.models import (
-            ToolCallHistoryEntry,
-        )
-        from agere_local_harness.session_api.app_server.session.procedures import (
-            SessionHistoryListParams,
-            SessionHistoryListResponse,
-        )
-
-        result = await self._request(
-            "app_server/session/history/list",
-            SessionHistoryListParams(session_id=self._session_id, turn_id=turn_id),
-            SessionHistoryListResponse,
-        )
-        return next(
-            (
-                entry.id
-                for entry in result.page.items
-                if isinstance(entry, ToolCallHistoryEntry)
-                and entry.tool_call_id == call_id
-                and entry.generation_status == "complete"
-                and entry.turn_id == turn_id
-                and entry.tool_kind == "local"
-            ),
-            None,
-        )
 
     async def start_external_turn(self, message: str) -> str:
         from agere_local_harness.session_api.app_server.session.procedures import (

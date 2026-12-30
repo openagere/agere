@@ -28,25 +28,29 @@ repos:
     rev: 35d1c990dba50abf6fabe1becfa0c289042b2073 # v1.1.407
     hooks:
       - id: pyright
-        # The synced harness/ is type-checked in dashboard CI against its own project.
-        exclude: ^((agere/)?client-e2e/|harness/).*\.py$
+        # Keep the app and tests on the developer's platform. The POSIX load
+        # bench runs under its own platform below so its stdlib stubs match.
+        exclude: ^((agere/)?(client-e2e|scripts/perf)/|harness/(?!session_api/)).*\.py$
         # One process, not one per CPU: each loads the whole import graph
         # (~2 GB), and a CI pod sees its node's CPUs, not its own limit.
+        require_serial: true
+      - id: pyright
+        name: pyright (POSIX load bench)
+        files: ^(agere/)?scripts/perf/.*\.py$
+        args: [--pythonplatform, Linux]
         require_serial: true
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     # Same ruff the lockfile pins, so a hook and `uv run ruff` agree on rules.
     rev: 38633d9dcfcefeec97cfd6ca7d3466f08dd696d4 # v0.17.7
     hooks:
-      # The synced harness/ is linted in dashboard CI against its own project,
-      # and the root [tool.ruff] include leaves it out. docs/ is left out for
-      # the same reason: the Harness guide's snippets keep their aligned
-      # comments, and `uv run ruff` never reads them.
+      # Lint the canonical contract. Its generated copy is checked by pytest.
+      # Keep the Harness guide's aligned examples out of formatting.
       - id: ruff-check
         args: [--fix, --unsafe-fixes]
-        exclude: ^(harness/|docs/)
+        exclude: ^(harness/(?!session_api/)|docs/)
       - id: ruff-format
-        exclude: ^(harness/|docs/)
+        exclude: ^(harness/(?!session_api/)|docs/)
         args: [--check]
 
   - repo: https://github.com/crate-ci/typos

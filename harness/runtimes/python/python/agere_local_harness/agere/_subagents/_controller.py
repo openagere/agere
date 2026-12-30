@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 import difflib
 import logging
@@ -1195,11 +1195,87 @@ class SubagentController:
                 prepare=prepare,
                 execution=execution,
             )
+        except BaseException:
+            await self._settle_failed_host_message(operation_key, agent_name)
+            raise
         finally:
             self._running_operations.discard(operation_key)
         await self._remove_receipt(operation_key)
         if output["type"] != "success":
             raise RuntimeError(f"External child admission failed: {output}")
+
+    async def start_external_child_turn(
+        self,
+        child_session_id: str,
+        message: str,
+        prepare: Callable[[str, str], Awaitable[None]],
+    ) -> str:
+        """Admit a subsequent host-driven turn through the parent controller."""
+        existing = next(
+            (
+                record
+                for record in self._subagents().children.values()
+                if record.child_session_id == child_session_id
+            ),
+            None,
+        )
+        if (
+            existing is not None
+            and existing.execution_kind is not None
+            and isinstance(existing.state, RunningChild)
+            and not await self._child_host.child_turn_in_flight(child_session_id)
+        ):
+            # A caller following external/end immediately may arrive before
+            # the parent watcher finishes committing IdleChild.
+            with suppress(TimeoutError):
+                async with asyncio.timeout(5.0), self._graph_changed:
+                    await self._graph_changed.wait_for(
+                        lambda: (
+                            self._closing
+                            or (
+                                (
+                                    current := self._subagents().children.get(
+                                        existing.agent_name
+                                    )
+                                )
+                                is None
+                                or not isinstance(current.state, RunningChild)
+                            )
+                        )
+                    )
+        admitted = await self._admit_host_message(child_session_id)
+        if isinstance(admitted, ChildMessageResult):
+            raise RuntimeError(admitted.error or "External child unavailable")
+        child, operation_key = admitted
+        if child.execution_kind is None:
+            raise RuntimeError("External execution requires a registered external child")
+        request = MessageInput(agentName=child.agent_name, message=message)
+        admitted_turn_id: list[str] = []
+
+        async def track_prepare(target_child_id: str, turn_id: str) -> None:
+            await prepare(target_child_id, turn_id)
+            admitted_turn_id.append(turn_id)
+
+        self._running_operations.add(operation_key)
+        try:
+            output = await self._send(
+                operation_key,
+                _host_operation_digest("send", child.agent_name),
+                request,
+                None,
+                allow_steer=False,
+                allow_external=True,
+                prepare=track_prepare,
+            )
+        except BaseException:
+            await self._settle_failed_host_message(operation_key, child.agent_name)
+            raise
+        finally:
+            self._running_operations.discard(operation_key)
+        await self._remove_receipt(operation_key)
+        if output["type"] != "success" or not admitted_turn_id:
+            raise RuntimeError(f"External child turn admission failed: {output}")
+        return admitted_turn_id[-1]
 
     async def _spawn(
         self,
@@ -1334,9 +1410,9 @@ class SubagentController:
             raise UnsafeSubagentRecovery(
                 "subagent_recovery_unsafe", "Spawn receipt target changed"
             )
-        child = await self._open_current_child(request.agent_name)
         if isinstance(receipt_state, PreparedReceipt):
             try:
+                child = await self._open_current_child(request.agent_name)
                 if prepare is not None:
                     await prepare(target.child_session_id, target.command.turn_id)
                 admission = await self._child_host.start_child_turn(
@@ -1345,10 +1421,18 @@ class SubagentController:
                     target=target,
                     operation_key=operation_key,
                 )
-            except Exception as exc:
-                return await self._fail_spawn(
-                    operation_key, request.agent_name, target, exc
+            except BaseException as exc:
+                failure_error = (
+                    exc
+                    if isinstance(exc, Exception)
+                    else RuntimeError("Subagent spawn cancelled")
                 )
+                failed = await self._fail_spawn(
+                    operation_key, request.agent_name, target, failure_error
+                )
+                if not isinstance(exc, Exception):
+                    raise
+                return failed
             if (
                 admission.target != target
                 or admission.turn_id != target.command.turn_id
@@ -1368,6 +1452,8 @@ class SubagentController:
                     state, operation_key, ChildCommandAcceptedReceipt(target=target)
                 )
                 await self._commit(state)
+        else:
+            child = await self._open_current_child(request.agent_name)
         await self._child_host.acknowledge_child_command(
             child, operation_key=operation_key
         )
@@ -1483,6 +1569,8 @@ class SubagentController:
         receipt: SubagentOperationReceipt | None,
         *,
         allow_steer: bool = True,
+        allow_external: bool = False,
+        prepare: Callable[[str, str], Awaitable[None]] | None = None,
         content_meta: JsonObject | None = None,
     ) -> dict[str, JsonValue]:
         async with self._send_locks(request.agent_name):
@@ -1491,7 +1579,7 @@ class SubagentController:
                     child = self._require_child(request.agent_name)
                     if not child_is_sendable(child):
                         return error_output(child_unavailable_failure(child))
-                    if child.execution_kind is not None:
+                    if child.execution_kind is not None and not allow_external:
                         return error_output(
                             failure(
                                 "external_child",
@@ -1545,7 +1633,11 @@ class SubagentController:
             else:
                 receipt_state = _active_receipt(receipt)
             return await self._resume_send(
-                operation_key, request, receipt_state, content_meta=content_meta
+                operation_key,
+                request,
+                receipt_state,
+                content_meta=content_meta,
+                prepare=prepare,
             )
 
     async def _resume_send(
@@ -1555,6 +1647,7 @@ class SubagentController:
         receipt_state: ActiveSubagentReceiptState,
         *,
         content_meta: JsonObject | None = None,
+        prepare: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> dict[str, JsonValue]:
         replay = _terminal_receipt_output(receipt_state)
         if replay is not None:
@@ -1576,10 +1669,16 @@ class SubagentController:
                     "subagent_recovery_unsafe",
                     "Prepared send already resolved its target",
                 )
+            known_generation = _require_current_generation(child)
+            expected_turn_id = (
+                f"{child.child_session_id}:turn:{known_generation.generation + 1}"
+            )
+            if prepare is not None:
+                await prepare(child.child_session_id, expected_turn_id)
             admission = await self._child_host.send_child_message(
                 handle,
                 message=request.message,
-                known_generation=_require_current_generation(child),
+                known_generation=known_generation,
                 operation_key=operation_key,
                 content_meta=content_meta,
             )
@@ -1587,6 +1686,14 @@ class SubagentController:
             if not isinstance(resolved, SendStartTarget | SendSteerTarget):
                 raise UnsafeSubagentRecovery(
                     "subagent_recovery_unsafe", "Child returned an invalid send target"
+                )
+            if prepare is not None and (
+                not isinstance(resolved, SendStartTarget)
+                or resolved.command.turn_id != expected_turn_id
+            ):
+                raise UnsafeSubagentRecovery(
+                    "subagent_recovery_unsafe",
+                    "External child rejected its expected Turn identity",
                 )
             async with self._graph_lock:
                 state = self._subagents()

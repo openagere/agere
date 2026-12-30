@@ -28,7 +28,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypeGuard, cast
 from uuid import uuid4
 
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 from agere.app_server._approval_prompts import APPROVAL_SHOWN, ApprovalPrompts
 from agere.app_server._earlier_inputs import EarlierInputs
@@ -106,7 +106,6 @@ from agere.app_server.events import HistoryEntryAdded, unchanged_prefix
 from agere.app_server.models import (
     AnsweredCallbackState,
     ApprovalCallbackOutput,
-    BlockedSessionStatus,
     ChildProgress,
     PublicCallbackEntry,
     PublicEntryGenerationStatus,
@@ -114,7 +113,6 @@ from agere.app_server.models import (
     PublicMessageEntry,
     PublicSessionState,
     PublicTurn,
-    RunningSessionStatus,
     UserInputCallbackDetail,
     UserInputCallbackOutput,
 )
@@ -137,6 +135,7 @@ from agere_local_harness.agere._session_api_extensions import (
     AgereExtensionEvent,
     AgereSessionReadResponse,
     StreamBatch,
+    StreamEvent,
 )
 from agere_local_harness.session_api.app_server.session.models import (
     CallbackOpenedEvent,
@@ -144,12 +143,14 @@ from agere_local_harness.session_api.app_server.session.models import (
     CheckpointHistoryEntry,
     ClientToolCallback,
     Event,
+    ExternalExecutionInfo,
     HistoryEntry,
     HistoryEntryAddedEvent,
     HistoryEntryCompletedEvent,
     Page,
     PageRequest as ApiPageRequest,
     SessionCallback,
+    SubagentRegisteredEvent,
     ToolCallHistoryEntry,
     ToolResultHistoryEntry,
     TreeCallback,
@@ -202,6 +203,30 @@ _CALLBACK_READ_ATTEMPTS = 20
 
 def _missing_classifier_route() -> NoReturn:
     raise RuntimeError("no classifier route adopted for this session")
+
+
+def _subagent_registration(
+    data: Mapping[str, object],
+) -> tuple[str, ExternalExecutionInfo | None] | None:
+    child_id = data.get("sessionId")
+    if not isinstance(child_id, str) or not child_id:
+        return None
+    if data.get("externalExecution") is None:
+        return child_id, None
+    try:
+        execution = ExternalExecutionInfo.model_validate(data["externalExecution"])
+    except ValidationError:
+        return child_id, None
+    return child_id, execution
+
+
+def _registration(item: StreamEvent) -> tuple[str, ExternalExecutionInfo | None] | None:
+    if isinstance(item, Event):
+        if isinstance(item.payload, SubagentRegisteredEvent):
+            return item.payload.session_id, item.payload.external_execution
+    elif item.type == SUBAGENT_REGISTERED:
+        return _subagent_registration(item.data)
+    return None
 
 
 def _is_scheduled_loop_fire(entry: PublicMessageEntry) -> bool:
@@ -2209,6 +2234,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         """Stop the session stream, subscribers, and approval gate."""
         self._closed = True
         self._child_activity.clear()
+        self._child_progress.clear()
         try:
             await self._stop()
         finally:
@@ -2549,6 +2575,8 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         self._states.pop(child_id, None)
         self._child_metadata.pop(child_id, None)
         self._child_activity.pop(child_id, None)
+        for key in [k for k in self._child_progress if k[0] == child_id]:
+            del self._child_progress[key]
         self._children_without_history.discard(child_id)
 
     def _start_index(self, hold: _CompactionHold, batch: SessionBatch) -> int | None:
@@ -3008,22 +3036,11 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         async with self._batch_lock:
             if not self._closed:
                 self._child_activity[child_id] = list(entries)
-            adapter = self._adapter
-            previous = adapter._translated_state
-            if self._closed or previous is None or not self._has_client_consumers():
+            if self._closed or not self._has_client_consumers():
                 return
-            children = list(previous.child_sessions)
-            for index, child in enumerate(children):
-                if child.id != child_id:
-                    continue
-                bumped = max(child.updated_at, now_ms())
-                children[index] = child.model_copy(update={"updated_at": bumped})
-                current = previous.model_copy(update={"child_sessions": children})
-                events, adapter._translated_state = adapter._child_summary_events(
-                    previous, current
-                )
+            events = self._adapter.child_activity_updated(child_id)
+            if events:
                 self._fan_out(events)
-                return
 
     async def publish_child_progress(
         self, child_id: str, turn_id: str, progress: ChildProgress | None
@@ -3035,25 +3052,11 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 self._child_progress.pop(key, None)
             elif not self._closed:
                 self._child_progress[key] = progress
-            adapter = self._adapter
-            previous = adapter._translated_state
-            if self._closed or previous is None or not self._has_client_consumers():
+            if self._closed or not self._has_client_consumers():
                 return
-            children = list(previous.child_sessions)
-            for index, child in enumerate(children):
-                if child.id != child_id or not isinstance(
-                    child.status, RunningSessionStatus | BlockedSessionStatus
-                ):
-                    continue
-                if child.status.active_turn_id != turn_id or child.progress == progress:
-                    return
-                children[index] = child.model_copy(update={"progress": progress})
-                current = previous.model_copy(update={"child_sessions": children})
-                events, adapter._translated_state = adapter._child_summary_events(
-                    previous, current
-                )
+            events = self._adapter.child_progress_updated(child_id, turn_id, progress)
+            if events:
                 self._fan_out(events)
-                return
 
     def _publish_announced(self, event: SessionBackendEvent) -> None:
         """Put a session event the Host announced, already numbered, behind
@@ -3317,14 +3320,10 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             return
         root_id = self._adapter.session_id
         for item in session_batch.batch.events:
-            if isinstance(item, AgereExtensionEvent):
-                if (
-                    item.type == SUBAGENT_REGISTERED
-                    and session_batch.session_id == root_id
-                ):
-                    child_id = item.data.get("sessionId")
-                    if isinstance(child_id, str):
-                        bridge.registered(child_id)
+            if session_batch.session_id == root_id and (
+                registration := _registration(item)
+            ):
+                bridge.registered(registration[0])
                 continue
             if isinstance(item, Event):
                 payload = item.payload
@@ -3458,13 +3457,11 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         ] = {}
         try:
             for item in session_batch.batch.events:
-                if not (
-                    isinstance(item, AgereExtensionEvent)
-                    and item.type == SUBAGENT_REGISTERED
-                ):
+                registration = _registration(item)
+                if registration is None:
                     continue
-                child_id = item.data.get("sessionId")
-                if not isinstance(child_id, str) or child_id in prefetched:
+                child_id = registration[0]
+                if child_id in prefetched:
                     continue
                 try:
                     prefetched[child_id] = await self._prepare_adopted_child(
@@ -4051,16 +4048,11 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         if not getattr(streams, "follow_children", True):
             return
         for signal in applied.signals:
-            if signal.type == SUBAGENT_REGISTERED:
-                child_id = cast(Mapping[str, object], signal.data).get("sessionId")
-                if isinstance(child_id, str):
-                    if isinstance(
-                        execution := signal.data.get("externalExecution"), dict
-                    ):
-                        self._adapter._observe_external_registration(
-                            child_id, execution, signal.emitted_at
-                        )
-                    await self._adopt_registered_subagent(streams, child_id)
+            if registration := _registration(signal):
+                self._adapter.observe_external_registration(
+                    registration[0], registration[1], signal.emitted_at
+                )
+                await self._adopt_registered_subagent(streams, registration[0])
 
     async def _apply_unsubscribed_batch(
         self,
@@ -4216,11 +4208,18 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         return [*translated, *goal_events], root_state
 
     async def _signal_events(
-        self, streams: SessionApiStreams, session_id: str, signal: AgereExtensionEvent
+        self, streams: SessionApiStreams, session_id: str, signal: StreamEvent
     ) -> list[SessionBackendEvent]:
-        """Client events for a ``agere.*`` item that carries no state."""
+        """Client events for a registration or stateless extension."""
         adapter = self._adapter
         root = session_id == adapter.session_id
+        if root and (registration := _registration(signal)):
+            adapter.observe_external_registration(
+                registration[0], registration[1], signal.emitted_at
+            )
+            return await self._adopt_registered_subagent(streams, registration[0])
+        if isinstance(signal, Event):
+            return []
         data = cast(Mapping[str, object], signal.data)
         events: list[SessionBackendEvent] = []
         if signal.type == NOTICE and root:
@@ -4233,23 +4232,15 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 events.append(authorization)
         elif signal.type == TOOL_GATE:
             adapter._record_gate(session_id, data)
-        elif signal.type == SUBAGENT_REGISTERED and root:
-            child_id = data.get("sessionId")
-            if isinstance(child_id, str):
-                if isinstance(execution := signal.data.get("externalExecution"), dict):
-                    adapter._observe_external_registration(
-                        child_id, execution, signal.emitted_at
-                    )
-                events.extend(await self._adopt_registered_subagent(streams, child_id))
         return events
 
     async def _closing_events(
         self,
         streams: SessionApiStreams,
         session_batch: SessionBatch,
-        signals: Sequence[AgereExtensionEvent],
+        signals: Sequence[StreamEvent],
     ) -> list[SessionBackendEvent]:
-        """The client events a batch ends with: its ``agere.*`` items'."""
+        """Publish stateless signals in stream order."""
         events: list[SessionBackendEvent] = []
         for signal in signals:
             events.extend(

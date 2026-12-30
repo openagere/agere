@@ -3,7 +3,7 @@
 ## Decision
 
 The app server reaches a Session's runtime through the Session API
-(`app_server/session/*`, models in `agere.harness.app_server.session`),
+(`app_server/session/*`, models in `harness/session_api/app_server/session/`),
 so the local runtime can be replaced by the target runtime without changing
 clients. Clients keep the app server's own routes; only the app server to
 runtime connection moves. Ownership stays as in
@@ -70,7 +70,13 @@ runtime connection moves. Ownership stays as in
   Target runtimes that do not implement the capability return
   `NOT_IMPLEMENTED` (`target_runtime_unsupported`). External child metadata
   (`externalExecution`) must be explicitly modeled in the event schema rather
-  than injected as an undeclared ad-hoc dictionary.
+  than injected as an undeclared ad-hoc dictionary. The local runtime emits
+  `subagent_registered` with the child Session ID and optional typed execution
+  metadata. Readers still accept `agere.subagent_registered` in older logs.
+- **Host effects.** A local Session on the Session API path records terminal
+  host-authored history through `app_server/session/hostEffect/record`. The
+  runtime owns persistence and entry identity. The direct path uses the same
+  runtime operation. Target Sessions retain their app-server-owned rows.
 
 ## Rationale
 
@@ -99,8 +105,12 @@ stops new target Sessions without stranding the ones that exist.
   such as pinning a closed Session the target runtime cannot read.
 - Translate Session API errors back to the runtime errors the adapter maps in
   `_session_api_commands.py`, rather than branching on the path elsewhere.
-- After a change to the Session API models, refresh the local runtime's copy
-  with its refresh script; never edit the copy by hand.
+- Agere maintains its Session API contract in `harness/session_api/`. Edit
+  that source and run `uv run scripts/refresh_session_api.py` to regenerate
+  `harness/runtimes/python/python/agere_local_harness/session_api/`. Commit
+  both together. Never edit the generated package by hand.
+- Run `uv run scripts/refresh_session_api.py --check` to detect drift and
+  `uv sync --all-extras` to stage the runtime before testing.
 
 ## Flag To User When
 

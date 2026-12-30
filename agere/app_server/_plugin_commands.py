@@ -13,17 +13,16 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from agere.app_server.protocol import CommandView
+from agere.core.builtin_commands import RESERVED_BUILTIN_COMMANDS
 from agere.core.plugins._native import PluginAgentDefinition, PluginDescriptor
 
 PLAN_SUBWORD = "plan"
 """The independent subword that asks for a read-only planning Turn."""
 REVIEW_SUBWORD = "review"
 """The independent subword that asks for a read-only review Turn."""
-
-_NON_USER_PREFIXES = ("```", "~~~", ">", "<!--")
-"""How text that quotes or embeds another text opens; it starts no command."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +57,24 @@ class TypedCommand:
     plan: bool
     task: str
     review: bool = False
+    action: Literal[
+        "auto",
+        "ask",
+        "implement",
+        "continue",
+        "resume",
+        "retry",
+        "refine",
+        "permissions",
+        "revoke",
+        "reset",
+        "doctor",
+    ] = "auto"
+    grant_id: str | None = None
+
+    @property
+    def needs_runner(self) -> bool:
+        return bool(self.task or self.review or self.action in {"doctor", "retry"})
 
 
 def plugin_commands(
@@ -76,6 +93,19 @@ def plugin_commands(
         execution = definition.execution
         if execution is None:
             continue
+        if execution.command in RESERVED_BUILTIN_COMMANDS:
+            issues.append(
+                f"Command {execution.command!r} of {definition.name} collides with"
+                " a built-in command; it is disabled"
+            )
+            continue
+        revision = revisions.get(definition.plugin_name, "")
+        if not revision:
+            issues.append(
+                f"Command {execution.command!r} of {definition.name} is missing a"
+                " plugin revision; it is disabled"
+            )
+            continue
         owner = claimed.get(execution.command)
         if owner is not None:
             issues.append(
@@ -89,7 +119,7 @@ def plugin_commands(
                 command_id=definition.name,
                 command=execution.command,
                 description=definition.profile.description,
-                revision=revisions.get(definition.plugin_name, ""),
+                revision=revision,
                 plan_subword=PLAN_SUBWORD if execution.plan_mode else None,
                 plan_mode=execution.plan_mode,
                 purposes=execution.purposes,
@@ -115,6 +145,17 @@ def command_views(commands: Sequence[PluginCommand]) -> list[CommandView]:
             hints.append(f"{command.plan_subword} <task>")
         if command.review_subword:
             hints.append(f"{command.review_subword} [scope]")
+        hints.extend([
+            "ask <task>",
+            "implement <task>",
+            "permissions [reset | revoke <id>]",
+            "continue <task>",
+            "resume <task>",
+            "refine <task>",
+            "retry",
+            "reset",
+            "doctor",
+        ])
         views.append(
             CommandView(
                 name=command.command,
@@ -127,6 +168,18 @@ def command_views(commands: Sequence[PluginCommand]) -> list[CommandView]:
     return views
 
 
+def _permission_command(command: PluginCommand, arguments: str) -> TypedCommand:
+    match arguments.split():
+        case []:
+            return TypedCommand(command, False, "", action="permissions")
+        case ["reset"]:
+            return TypedCommand(command, False, "", action="revoke")
+        case ["revoke", grant_id]:
+            return TypedCommand(command, False, "", action="revoke", grant_id=grant_id)
+        case _:
+            return TypedCommand(command, False, "", action="revoke", grant_id="")
+
+
 def typed_command(
     text: str, commands: Sequence[PluginCommand], *, injected: bool = False
 ) -> TypedCommand | None:
@@ -137,10 +190,8 @@ def typed_command(
     starts nothing, and neither does a text whose first word is not an enabled
     plugin's entry word.
     """
-    if injected:
-        return None
     stripped = text.strip()
-    if not stripped.startswith("/") or stripped.startswith(_NON_USER_PREFIXES):
+    if injected or not stripped.startswith("/"):
         return None
     first_line, _, later_lines = stripped.partition("\n")
     head_parts = first_line.strip().split(None, 1)
@@ -160,6 +211,13 @@ def typed_command(
     word_parts = rest.split(None, 1)
     word = word_parts[0] if word_parts else ""
     after = word_parts[1] if len(word_parts) > 1 else ""
+    if word == "permissions":
+        return _permission_command(command, after)
+    match word:
+        case "reset" | "doctor" | "retry" if not after:
+            return TypedCommand(command, False, "", action=word)
+        case "ask" | "implement" | "continue" | "resume" | "refine":
+            return TypedCommand(command, False, after.strip(), action=word)
     if command.plan_subword is not None and word == command.plan_subword:
         plan = True
         rest = after.strip()
@@ -175,7 +233,8 @@ def legacy_command_hint(text: str, commands: Sequence[PluginCommand]) -> str | N
     The old spelling is not a second way to start an adapter: the hint names
     the command and its plan subword instead, and sends nothing.
     """
-    head = text.strip().split(" ", 1)[0]
+    stripped = text.strip()
+    head = stripped.split(None, 1)[0] if stripped else ""
     for command in commands:
         if head == f"/{command.command}-plan" and command.plan_subword is not None:
             return (
@@ -231,6 +290,7 @@ def binding_matches(
 __all__ = [
     "PLAN_SUBWORD",
     "REVIEW_SUBWORD",
+    "CommandBindingRefused",
     "PluginCommand",
     "TypedCommand",
     "binding_matches",

@@ -19,11 +19,7 @@ from agere.app_server._session_api_streams import (
 from agere_local_harness.agere import UnifiedHarnessSessionBackendHost, _local_actions
 from agere_local_harness.agere._host import _core_config
 from agere_local_harness.agere._runtime_config import LocalRuntimeAdapterConfig
-from agere_local_harness.agere._session_api_extensions import (
-    SUBAGENT_REGISTERED,
-    AgereExtensionEvent,
-    StreamBatch,
-)
+from agere_local_harness.agere._session_api_extensions import StreamBatch
 from agere_local_harness.agere._session_api_transport import (
     LocalSessionApiTransport,
     session_api_view_of,
@@ -32,6 +28,7 @@ from agere_local_harness.protocol import RustEnabledAgentTools
 from agere_local_harness.session_api.app_server.session.models import (
     Event,
     PageRequest,
+    SubagentRegisteredEvent,
     TextContentBlock,
     TurnTerminatedEvent,
 )
@@ -169,7 +166,7 @@ def _ends_turn_of(session_id: str) -> Callable[[SessionBatch], bool]:
 
 def _registers_subagent(item: SessionBatch) -> bool:
     return any(
-        isinstance(event, AgereExtensionEvent) and event.type == SUBAGENT_REGISTERED
+        isinstance(event, Event) and isinstance(event.payload, SubagentRegisteredEvent)
         for event in item.batch.events
     )
 
@@ -354,11 +351,12 @@ async def test_a_registered_subagent_is_opened_once_by_add_child(root: _Root) ->
 
     # Assert
     announced = [
-        event.data
+        event.payload
         for event in registered[-1].batch.events
-        if isinstance(event, AgereExtensionEvent) and event.type == SUBAGENT_REGISTERED
+        if isinstance(event, Event)
+        and isinstance(event.payload, SubagentRegisteredEvent)
     ]
-    assert announced == [{"sessionId": child_id}]
+    assert announced == [SubagentRegisteredEvent(session_id=child_id)]
     assert first is not None
     assert first[0].state.session.id == child_id
     assert second is None

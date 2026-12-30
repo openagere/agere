@@ -1467,7 +1467,7 @@ purposes = ["plan", "review"]
 
 - `adapter` names an approved adapter of the host, never a program of its own:
   the host resolves it to the program and fixed arguments it may start (today
-  `agy` → `agy acp`). `command` is the entry word, without its slash; the host
+  `agy` → `agy acp --sandbox --disable-telemetry`). `command` is the entry word, without its slash; the host
   registers `/<command>`, `/<command> plan`, and (when `"review"` is in
   `purposes`) `/<command> review` for the session and lists them in
   `commands/list` and the local runtime's `pluginCommands` menu with a
@@ -1482,8 +1482,10 @@ purposes = ["plan", "review"]
   `.exe`, `.cmd`, or `.bat`; on POSIX executable with `X_OK`). The host passes
   the fixed `acp --sandbox --disable-telemetry` arguments and starts the
   adapter directly in the workspace (`cwd = workspace`) in read-only mode with
-  inherited host environment (preserving proxies, CA bundles, and credentials).
-  The launcher is responsible for process isolation.
+  an allowlisted environment (system, locale, terminal, proxy, CA roots and
+  `XDG_*`; host API keys and other secrets stay in the host — a launcher that
+  needs more sets it itself). The launcher is responsible for process
+  isolation.
 - Bare `/agy` prints a status and usage card without starting the adapter and
   does not require a runnable native model. `/agy <task>`, `/agy plan <task>`,
   and `/agy review [scope]` run directly in read-only mode with no upfront
@@ -1496,24 +1498,71 @@ purposes = ["plan", "review"]
   workspace and outside sensitive patterns, and pure read-only pipelines without
   PowerShell script blocks) are auto-approved; mutating tools (`edit`,
   `delete`, `move`, `switch_mode`) are denied via `reject_once` so the turn can
-  continue; unsafe `execute`/`fetch`/`other` requests prompt interactively with
-  the specific command/target in the question text (**Allow once**, **Allow all
-  for this session**, **Deny**). Choosing **Allow all for this session**
-  approves subsequent non-mutating requests for the rest of the session
-  (mutations and mode switches remain hard-denied in read-only mode), while
-  `auto_approve` alone never skips the initial prompt. Cancelling interrupts the
-  Main turn cleanly.
+  continue. The host uses only one-shot ACP options, never an adapter's
+  permanent allow or reject. Choose **Allow once** or **Deny** for an
+  individual request. **Allow for this task** includes follow-up reviews for
+  the same eligible reader or web origin. **Allow this site for session** is
+  scoped to one origin. Web permissions treat hostnames case-insensitively
+  and match explicit and omitted default ports (HTTP 80, HTTPS 443).
+  Different schemes, subdomains and non-default ports remain separate.
+  **Deny for session** remembers the exact command or
+  origin and takes priority over broader task and session grants. The same
+  command text retains its decision across equivalent command fields, root
+  directory spellings and safe location metadata.
+  **Allow all for this session** covers subsequent
+  eligible web fetches. For eligible read-only commands, **Allow this command
+  for session** remembers the exact command, and **Allow this reader for
+  session** covers the same reader with different arguments. The host checks
+  options, workspace paths and sensitive patterns on every request. Arbitrary
+  scripts, unknown tools and sensitive or outside reads still require a decision.
+  A title alone cannot authorize a command. Automatic approval and saved
+  grants require an unambiguous command with no extra inputs and a working
+  directory that defaults to or resolves to the workspace root.
+- Use `/agy permissions` to see decisions, `/agy permissions revoke <id>` to remove one, and `/agy permissions reset` to clear
+  them. Grants are in memory for this session, workspace, plugin and launcher.
+  Closing, rewinding or changing that binding clears them.
+- `/agy ask <task>` forces a read-only answer. `/agy implement <task>` asks for
+  a plan and implementation choices. `/agy continue <task>` asks a read-only
+  follow-up in a fresh session with the initial public question and answer
+  plus the last two pairs (2,048 and 8,192 characters per pair respectively).
+  `/agy resume <task>` requests native session loading when supported, with
+  the read-only mode checked again. `/agy refine <task>` revises the plan
+  before asking about implementation. `/agy retry` repeats an incomplete or
+  failed read-only request up to 64 KiB without initiating implementation.
+  Repeated retries preserve the original question and follow-up context.
+  Retrying an automated review leaves ordinary chat and resume history intact.
+  `/agy reset` forgets that context and grants without deleting history.
+  `/agy doctor` checks session creation, protocol, mode and native model
+  availability without sending a task or starting interactive sign-in.
+- If session creation requires sign-in, select an advertised agent login method
+  or cancel. The host retries session creation once after authentication.
+  Terminal login commands are unsupported. Reaching the adapter request limit
+  leaves a partial answer and skips implementation and further review.
+- The child transcript includes plan updates, token usage and inline images.
+  Session logging keeps at most 256 tool summaries, excluding raw reasoning,
+  commands, arguments and output from the saved activity. Wildcards, shell expansions
+  and recursive PowerShell inspection require approval.
 - The user can cancel the ACP child. `/agy plan`, `/agy review`, and pure
   read-only analysis/question tasks end after displaying the response.
   For explicit change/fix/implement tasks, the host offers **Implement once**
-  (recommended first), **Implement and review** (when `review` is declared),
-  and **Done** last (results up to 16 KiB; review reports up to 64 KiB). After
-  confirmation it verifies native model availability, rechecks the workspace and
-  command, and returns the same turn to the native model under existing tool
-  permissions. **Implement and review** starts a separate read-only review turn
-  after success if still idle, combining paginated `written_paths` with git
-  baseline diff; blockers require separate approval to fix, and **Fix and
-  re-review** requests a second and final review. Interrupted delegations do not
+  (recommended first) and **Done**. When review is enabled, **Implement and
+  review** asks before fixing blockers. **Implement, review and fix** requires
+  a reliable Git baseline and approves
+  this task once, including at most one native fix of verified blockers and
+  one final review. Normal tool approvals still apply. The host checks the
+  model, workspace, command and resolved launcher before implementation
+  (16 KiB plan limit, 64 KiB review limit). A changed or unavailable
+  launcher stops the handoff. Approval also binds the workspace's Git
+  index, including staged object IDs, modes, merge stages and whether an\n  empty file is marked intent-to-add or actually staged. Each review
+  takes a fresh index snapshot after implementation and checks it again
+  before any manual or automatic fix. Follow-ups require an idle session and the previous
+  successful turn. Both reviews consider cumulative task writes.
+  Automatic fixes require a change from the Git baseline and file contents
+  matching the last verified native write. Staged changes alone cannot
+  trigger a fix. Restored files, external overwrites
+  and files with missing write evidence remain read-only.
+  A final pass requires explicit resolution of
+  each previous blocker. Interrupted delegations do not
   restart automatically. Disable the plugin and reload to remove its entry.
 
 ### Foreign Plugin Formats

@@ -153,7 +153,16 @@ class _Peer:
         """The state once the checkpoint's terminal update, which follows the reply, landed."""
         while True:
             state = (await read_session(self.client, self.session_id)).state
-            if all(
+            # A read can see the terminal checkpoint before the client receives
+            # its notification. The caller bounds this wait, and check_stream
+            # still verifies every intervening event and its order.
+            delivered = (
+                self.notifications[-1].params["eventId"]
+                if self.notifications
+                else self.baseline.event_id
+            )
+            assert isinstance(delivered, int)
+            if delivered >= state.event_id and all(
                 getattr(entry, "generation_status", None) != "in_progress"
                 for entry in state.history or []
             ):

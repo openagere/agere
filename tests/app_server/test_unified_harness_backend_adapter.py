@@ -938,7 +938,7 @@ def _inert_adapter(
         mcp_authorization_adapter=mcp_authorization_adapter,
     )
     derivation = UnifiedRuntimeDerivation(
-        runtime=cast(Any, runtime if runtime is not None else object()),
+        runtime=cast(Any, runtime) if runtime is not None else _priced_runtime(),
         core_config=_stub_core_config(),
         adapter_config=cast(Any, adapter_config) or _stub_adapter_config(),
         skill_payloads={},

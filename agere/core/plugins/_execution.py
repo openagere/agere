@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Literal
 
 ExecutionKind = Literal["acp"]
@@ -27,14 +28,14 @@ class ExecutionAdapter:
     plan_mode: str
 
 
-APPROVED_EXECUTION_ADAPTERS: Mapping[str, ExecutionAdapter] = {
+APPROVED_EXECUTION_ADAPTERS: Mapping[str, ExecutionAdapter] = MappingProxyType({
     "agy": ExecutionAdapter(
         name="agy",
         program="agy",
         arguments=("acp", "--sandbox", "--disable-telemetry"),
         plan_mode="plan",
     )
-}
+})
 """The adapters a plugin agent may name, by the name its document uses."""
 
 

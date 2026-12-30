@@ -26,6 +26,7 @@ from ..models.common import (
     ProtocolError,
     SessionId,
     TurnId,
+    UnixMs,
 )
 from ..models.configuration import (
     AgentConfig,
@@ -33,7 +34,6 @@ from ..models.configuration import (
     InstructionsKey,
     KeyedInstructions,
     PartialAgentConfig,
-    ToolDefinition,
 )
 from ..models.content import ContentBlock, TextContentBlock, refuse_unsupported_blocks
 from ..models.events import EventBatch
@@ -129,6 +129,7 @@ type Procedure = Literal[
     "app_server/codeReview/hunks",
     "app_server/codeReview/approve",
     "app_server/codeReview/revert",
+    "app_server/session/hostEffect/record",
     "app_server/session/external/lead",
     "app_server/session/external/handoff",
     "app_server/session/external/create",
@@ -158,6 +159,7 @@ APP_SERVER_SESSION_IMPLEMENTED_PROCEDURES: tuple[Procedure, ...] = (
     "app_server/session/callback/result",
     "app_server/session/callbacks/tree",
     "app_server/session/events/read",
+    "app_server/session/hostEffect/record",
     "app_server/session/external/lead",
     "app_server/session/external/handoff",
     "app_server/session/external/create",
@@ -180,6 +182,7 @@ APP_SERVER_SESSION_PROTOCOL_PROCEDURES: tuple[Procedure, ...] = (
 
 APP_SERVER_CAPABILITY_PROCEDURES: dict[str, tuple[Procedure, ...]] = {
     "app_server/subagents": ("app_server/subagents/list",),
+    "app_server/session/hostEffect": ("app_server/session/hostEffect/record",),
     "app_server/session/external": (
         "app_server/session/external/lead",
         "app_server/session/external/handoff",
@@ -1088,6 +1091,30 @@ class BackgroundProcessStopResponse(SessionModel):
     last_event_id: EventId
 
 
+class HostEffectRecordParams(SessionModel):
+    """Persist a terminal history effect authored by the host."""
+
+    session_id: SessionId
+    id: HistoryEntryId = Field(min_length=1)
+    title: str
+    turn_id: TurnId | None = None
+    created_at: UnixMs
+    updated_at: UnixMs
+    detail: dict[str, JsonValue]
+    state: dict[str, JsonValue]
+
+    @field_validator("state")
+    @classmethod
+    def _terminal_state(cls, state: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if state.get("status") not in ("completed", "failed", "cancelled", "skipped"):
+            raise ValueError("A host effect must be terminal")
+        return state
+
+
+class HostEffectRecordResponse(SessionModel):
+    accepted: Literal[True] = True
+
+
 class ExternalChildCreateParams(SessionModel):
     """Create a native subagent with a host-driven first turn."""
 
@@ -1103,7 +1130,6 @@ class ExternalChildCreateParams(SessionModel):
 class ExternalChildCreateResponse(SessionModel):
     child_session_id: SessionId
     turn_id: str
-    native_tools: list[ToolDefinition] = Field(default_factory=list)
 
 
 class ExternalTurnStartParams(SessionModel):

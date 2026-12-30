@@ -892,6 +892,7 @@ _RG_NO_PATTERN_LONG = frozenset({"--files", "--type-list"})
 class _RgArguments(NamedTuple):
     files: list[str]
     reaches_hidden: bool
+    option_files: tuple[str, ...] = ()
 
 
 def _rg_arguments(args: list[str]) -> _RgArguments:
@@ -936,7 +937,11 @@ def _rg_arguments(args: list[str]) -> _RgArguments:
                         pending = "file" if letter == "f" else "value"
                     break
     files = positionals if pattern_given else positionals[1:]
-    return _RgArguments(files=[*read_files, *files], reaches_hidden=reaches_hidden)
+    return _RgArguments(
+        files=[*read_files, *files],
+        reaches_hidden=reaches_hidden,
+        option_files=tuple(read_files),
+    )
 
 
 def _rg_policy(args: list[str]) -> ShellCommandPolicy:
@@ -944,55 +949,182 @@ def _rg_policy(args: list[str]) -> ShellCommandPolicy:
     ``rg`` searches the directories it is given, the current one by default,
     but reaches hidden and ignored files only when told to.
     """
+    parsed = _rg_arguments(args)
     return ShellCommandPolicy(
         requires_approval=any(
             _matches_long_option(token, option)
             for token in _option_tokens(args)
             for option in ("--pre", "--hostname-bin")
         ),
-        reads_recursively=_rg_arguments(args).reaches_hidden,
+        reads_recursively=parsed.reaches_hidden,
+        option_path_values=parsed.option_files,
     )
 
 
 def _git_policy(args: list[str]) -> ShellCommandPolicy:
-    if not args or args[0] not in {"diff", "log", "status"}:
+    if not args:
         return ShellCommandPolicy()
     subcommand = args[0]
     subcommand_args = args[1:]
     options = _option_tokens(subcommand_args)
-    risky_options = {
-        "--ext-diff",
-        "--help",
-        "--output",
-        "--remerge-diff",
-        "--show-signature",
-        "--textconv",
-    }
-    requires_approval = any(
-        any(_matches_long_option(token, option) for option in risky_options)
-        for token in options
-    )
-    diff_merge_values = {
-        value.casefold()
-        for value in _long_option_values(subcommand_args, frozenset({"--diff-merges"}))
-    }
-    requires_approval = requires_approval or bool(diff_merge_values & {"r", "remerge"})
-    option_paths = _long_option_values(
-        subcommand_args, frozenset({"--pathspec-from-file"})
-    )
-    if subcommand in {"diff", "log"}:
-        option_paths += _short_option_values(
-            subcommand_args, frozenset({"O"}), preceding_value_options=frozenset()
+    if subcommand in {"diff", "log", "show", "status"}:
+        risky_options = {
+            "--ext-diff",
+            "--help",
+            "--output",
+            "--remerge-diff",
+            "--show-signature",
+            "--textconv",
+        }
+        requires_approval = any(
+            any(_matches_long_option(token, option) for option in risky_options)
+            for token in options
         )
-    return ShellCommandPolicy(
-        requires_approval=requires_approval,
-        inspect_positional_paths=(subcommand == "diff" and "--no-index" in options),
-        # Plain commands stay auto-approved for ordinary repositories. The
-        # permission resolver separately checks local Git configuration for
-        # executable helpers before granting ALWAYS.
-        inspect_git_repository=True,
-        option_path_values=option_paths,
-    )
+        diff_merge_values = {
+            value.casefold()
+            for value in _long_option_values(
+                subcommand_args, frozenset({"--diff-merges"})
+            )
+        }
+        requires_approval = requires_approval or bool(
+            diff_merge_values & {"r", "remerge"}
+        )
+        option_paths = _long_option_values(
+            subcommand_args, frozenset({"--pathspec-from-file"})
+        )
+        if subcommand in {"diff", "log", "show"}:
+            option_paths += _short_option_values(
+                subcommand_args, frozenset({"O"}), preceding_value_options=frozenset()
+            )
+        return ShellCommandPolicy(
+            requires_approval=requires_approval,
+            inspect_positional_paths=(subcommand == "diff" and "--no-index" in options),
+            # Plain commands stay auto-approved for ordinary repositories. The
+            # permission resolver separately checks local Git configuration for
+            # executable helpers before granting ALWAYS.
+            inspect_git_repository=True,
+            option_path_values=option_paths,
+        )
+    if subcommand == "grep":
+        requires_approval = any(
+            _git_grep_runs_program(token) or _matches_long_option(token, "--help")
+            for token in options
+        )
+        no_index = any(_matches_long_option(token, "--no-index") for token in options)
+        reads_recursively = any(
+            _matches_long_option(token, flag)
+            for token in options
+            for flag in (
+                "--no-index",
+                "--untracked",
+                "--no-exclude-standard",
+                "--recurse-submodules",
+            )
+        )
+        option_paths = (
+            *_long_option_values(subcommand_args, frozenset({"--pathspec-from-file"})),
+            *_short_option_values(
+                subcommand_args,
+                frozenset({"f"}),
+                preceding_value_options=frozenset({"A", "B", "C", "e", "m"}),
+            ),
+        )
+        return ShellCommandPolicy(
+            requires_approval=requires_approval,
+            inspect_positional_paths=no_index,
+            inspect_git_repository=True,
+            option_path_values=option_paths,
+            reads_recursively=reads_recursively,
+        )
+    if subcommand in {
+        "blame",
+        "branch",
+        "ls-files",
+        "merge-base",
+        "rev-parse",
+        "shortlog",
+        "tag",
+    }:
+        requires_approval = any(
+            _matches_long_option(token, "--help")
+            or _matches_long_option(token, "--output")
+            for token in options
+        )
+        option_paths = _long_option_values(
+            subcommand_args, frozenset({"--pathspec-from-file"})
+        )
+        if subcommand == "blame":
+            option_paths += (
+                *_long_option_values(
+                    subcommand_args, frozenset({"--contents", "--ignore-revs-file"})
+                ),
+                *_short_option_values(
+                    subcommand_args,
+                    frozenset({"S"}),
+                    preceding_value_options=frozenset({"L"}),
+                ),
+            )
+        elif subcommand == "ls-files":
+            option_paths += (
+                *_long_option_values(
+                    subcommand_args,
+                    frozenset({"--exclude-from", "--exclude-per-directory"}),
+                ),
+                *_short_option_values(
+                    subcommand_args,
+                    frozenset({"X"}),
+                    preceding_value_options=frozenset({"x"}),
+                ),
+            )
+        elif subcommand == "tag":
+            requires_approval = requires_approval or any(
+                any(
+                    _matches_long_option(token, flag)
+                    for flag in (
+                        "--verify",
+                        "--annotate",
+                        "--sign",
+                        "--local-user",
+                        "--delete",
+                        "--edit",
+                        "--force",
+                        "--create-reflog",
+                        "--file",
+                        "--message",
+                        "--cleanup",
+                    )
+                )
+                or _contains_short_option(
+                    token, frozenset("vasudefmF"), preceding_value_options=frozenset()
+                )
+                for token in options
+            )
+        elif subcommand == "branch":
+            requires_approval = requires_approval or any(
+                any(
+                    _matches_long_option(token, flag)
+                    for flag in (
+                        "--edit-description",
+                        "--delete",
+                        "--move",
+                        "--copy",
+                        "--force",
+                        "--set-upstream-to",
+                        "--unset-upstream",
+                        "--create-reflog",
+                    )
+                )
+                or _contains_short_option(
+                    token, frozenset("dDmMcCfFu"), preceding_value_options=frozenset()
+                )
+                for token in options
+            )
+        return ShellCommandPolicy(
+            requires_approval=requires_approval,
+            inspect_git_repository=True,
+            option_path_values=option_paths,
+        )
+    return ShellCommandPolicy()
 
 
 _FALSE_GIT_CONFIG_VALUES = frozenset({"", "0", "false", "no", "off"})
@@ -1235,19 +1367,21 @@ def git_repository_requires_approval(tokens: list[str], *, cwd: Path) -> bool:
     ):
         return True
 
-    if subcommand in {"diff", "status"}:
-        if any(
-            (section == "core" and key == "fsmonitor" and _git_value_is_active(value))
-            or (
-                section == "filter"
-                and key in {"clean", "process"}
-                and _git_value_is_active(value)
-            )
-            for section, key, value in entries
-        ):
-            return True
+    if subcommand in {"diff", "status", "blame", "ls-files", "grep"} and any(
+        section == "core" and key == "fsmonitor" and _git_value_is_active(value)
+        for section, key, value in entries
+    ):
+        return True
 
-    if subcommand in {"diff", "log", "status"} and any(
+    if subcommand in {"diff", "status", "blame", "ls-files"} and any(
+        section == "filter"
+        and key in {"clean", "process"}
+        and _git_value_is_active(value)
+        for section, key, value in entries
+    ):
+        return True
+
+    if subcommand in {"diff", "log", "show", "status"} and any(
         section == "diff"
         and key in {"command", "external", "textconv"}
         and _git_value_is_active(value)
@@ -1255,17 +1389,25 @@ def git_repository_requires_approval(tokens: list[str], *, cwd: Path) -> bool:
     ):
         return True
 
-    if subcommand == "log":
-        # Remerge output can invoke repository-owned merge drivers. A verifier
-        # can likewise be activated by local options/config or a user's global
-        # log.showSignature setting.
-        return any(
-            (section == "merge" and key == "driver" and _git_value_is_active(value))
-            or (section == "gpg" and key == "program" and _git_value_is_active(value))
-            for section, key, value in entries
+    # Remerge output can invoke repository-owned merge drivers. A verifier
+    # can likewise be activated by local options/config or a user's global
+    # log.showSignature setting; blame can invoke diff.textconv; tag -v runs
+    # gpg.program (including gpg.<format>.program).
+    return any(
+        _git_value_is_active(value)
+        and (
+            (subcommand == "blame" and section == "diff" and key == "textconv")
+            or (
+                subcommand in {"log", "show"}
+                and (
+                    (section == "merge" and key == "driver")
+                    or (section == "gpg" and key == "program")
+                )
+            )
+            or (subcommand == "tag" and section == "gpg" and key == "program")
         )
-
-    return False
+        for section, key, value in entries
+    )
 
 
 def _uniq_policy(args: list[str]) -> ShellCommandPolicy:

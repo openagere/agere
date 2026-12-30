@@ -97,3 +97,29 @@ def _build_commands() -> dict[str, AcpCommand]:
             kind=AcpCommandKind.DATA_RETENTION,
         ),
     }
+
+
+RESERVED_BUILTIN_COMMANDS: frozenset[str] = frozenset({
+    *_build_commands(),
+    "agents",
+    "clear",
+    "config",
+    "diff",
+    "exit",
+    "hooks",
+    "init",
+    "login",
+    "logout",
+    "model",
+    "new",
+    "permissions",
+    "plugins",
+    "quit",
+    "rename",
+    "resume",
+    "rewind",
+    "sessions",
+    "skills",
+    "status",
+    "theme",
+})

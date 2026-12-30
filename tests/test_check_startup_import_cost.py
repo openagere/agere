@@ -260,6 +260,13 @@ def _relative_venv_python() -> Path:
     return Path("venv") / "bin" / "python"
 
 
+def test_new_venv_uses_the_platform_interpreter_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mod, "_run", lambda *_: None)
+    assert mod._venv_python(tmp_path / "venv") == tmp_path / _relative_venv_python()
+
+
 def test_existing_venv_python_absolutizes_a_relative_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

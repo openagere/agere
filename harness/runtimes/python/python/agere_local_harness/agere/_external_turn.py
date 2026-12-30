@@ -78,6 +78,7 @@ class _Step:
 
 
 EXTERNAL_TURN_PREFIX = "turn-external-"
+_MAX_BUFFERED_TEXT_BYTES = 2_000_000
 
 
 class _Phase(Enum):
@@ -104,6 +105,7 @@ class ExternalTurnDriver:
             maxsize=4096
         )
         self._open_text: _TextBuffer | None = None
+        self._buffered_text_bytes = 0
         self._waiting: dict[str, asyncio.Future[ExternalToolResult]] = {}
         self._submitted: set[str] = set()
         self._last_result: str | None = None
@@ -114,6 +116,7 @@ class ExternalTurnDriver:
             return
         self._phase = _Phase.CLOSED
         self._open_text = None
+        self._buffered_text_bytes = 0
         while not self._steps.empty():
             self._steps.get_nowait()
         self._steps.put_nowait(None)
@@ -136,19 +139,23 @@ class ExternalTurnDriver:
             return
         if self._phase is not _Phase.DRIVING:
             raise ExternalTurnError("Turn no longer accepts input")
+        size = len(text.encode())
+        if self._buffered_text_bytes + size > _MAX_BUFFERED_TEXT_BYTES:
+            raise ExternalTurnError("External turn input limit reached")
         if self._open_text is not None:
             self._open_text.chunks.append(text)
         else:
             buf = _TextBuffer([text])
             self._enqueue(buf)
             self._open_text = buf
+        self._buffered_text_bytes += size
         self._pending_output = True
 
     def submit_tool(self, call: ExternalToolCall) -> asyncio.Future[ExternalToolResult]:
         if call.call_id in self._submitted:
             raise ExternalTurnError("Tool call already submitted")
-        self._open_text = None
         self._enqueue(_Step(text="", tool_call=call))
+        self._open_text = None
         self._pending_output = False
         self._last_result = None
         self._submitted.add(call.call_id)
@@ -159,8 +166,10 @@ class ExternalTurnDriver:
         return waiting
 
     def end(self, text: str) -> None:
-        self._open_text = None
+        if not text and not self._pending_output:
+            raise ExternalTurnError("An external turn needs a final answer")
         self._enqueue(_Step(text=text, tool_call=None))
+        self._open_text = None
         self._phase = _Phase.ENDING
 
     def reserve_handoff(self) -> str:
@@ -211,6 +220,9 @@ class ExternalTurnDriver:
             if self._open_text is step:
                 self._open_text = None
             text = "".join(step.chunks)
+            self._buffered_text_bytes = max(
+                0, self._buffered_text_bytes - len(text.encode())
+            )
             chunks.append(text)
             if delta_sink is not None:
                 await delta_sink(

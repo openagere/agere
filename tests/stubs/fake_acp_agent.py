@@ -35,35 +35,12 @@ def _updates(session_id: str, updates: list[dict[str, Any]]) -> None:
         _notify("session/update", {"sessionId": session_id, "update": update})
 
 
-def _read(server: dict[str, Any], path: str, query: str | None = None) -> str:
-    import httpx
-
-    assert server["url"].startswith("http://127.0.0.1:")
-    headers = {item["name"]: item["value"] for item in server["headers"]}
-    headers["Accept"] = "application/json, text/event-stream"
-    response = httpx.post(
-        server["url"],
-        headers=headers,
-        trust_env=False,
-        timeout=10,
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "read_file", "arguments": {"path": path}}
-            if query is None
-            else {"name": "search_file", "arguments": {"path": path, "query": query}},
-        },
-    )
-    return str(response.json()["result"]["content"][0]["text"])
-
-
 def main() -> int:
     scenario: dict[str, Any] = json.loads(os.environ.get("FAKE_ACP_SCENARIO", "{}"))
     log_path = os.environ.get("FAKE_ACP_LOG")
     log = open(log_path, "a", encoding="utf-8") if log_path else None
     session_id = "fake-session-1"
-    servers: list[dict[str, Any]] = []
+    signed_in = False
     pending_prompt: Any = None
     for line in sys.stdin:
         line = line.strip()
@@ -102,20 +79,41 @@ def main() -> int:
                 message["id"],
                 {
                     "protocolVersion": 1,
-                    "agentCapabilities": {"mcpCapabilities": {"http": True}},
-                    "authMethods": [],
+                    "agentCapabilities": scenario.get("capabilities", {}),
+                    "authMethods": scenario.get("authMethods", []),
                 },
             )
-        elif method == "session/new":
-            servers = message["params"].get("mcpServers", [])
-            if path := scenario.get("readBeforeMode"):
-                if _read(servers[0], path) != "Tool unavailable for this request":
-                    return 3
+        elif method == "authenticate":
+            signed_in = message["params"]["methodId"] == scenario.get("authId")
+            _reply(message["id"], {})
+        elif method == "session/close":
+            _reply(message["id"], {})
+        elif method == "session/set_config_option":
+            _reply(message["id"], {"configOptions": scenario.get("applied", [])})
+        elif method in {"session/new", "session/load"}:
+            if method == "session/load":
+                _updates(session_id, list(scenario.get("replay", [])))
+            if scenario.get("authId") and not signed_in:
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "error": {"code": -32000, "message": "Authentication required"},
+                })
+                continue
+            if "configOptions" in scenario:
+                _reply(
+                    message["id"],
+                    {
+                        "sessionId": session_id,
+                        "configOptions": scenario["configOptions"],
+                    },
+                )
+                continue
             modes = scenario.get("modes", ["ask", "plan"])
             _reply(
                 message["id"],
                 {
-                    "sessionId": session_id,
+                    **({"sessionId": session_id} if method == "session/new" else {}),
                     "modes": {
                         "currentModeId": modes[0],
                         "availableModes": [
@@ -127,20 +125,6 @@ def main() -> int:
         elif method == "session/set_mode":
             _reply(message["id"], {})
         elif method == "session/prompt":
-            _updates(session_id, list(scenario.get("beforeRead", [])))
-            if path := scenario.get("read"):
-                _updates(
-                    session_id,
-                    [
-                        {
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": {
-                                "type": "text",
-                                "text": _read(servers[0], path, scenario.get("query")),
-                            },
-                        }
-                    ],
-                )
             _updates(session_id, list(scenario.get("updates", [])))
             if scenario.get("permission"):
                 pending_prompt = message["id"]
@@ -174,7 +158,10 @@ def main() -> int:
             else:
                 _reply(
                     message["id"],
-                    {"stopReason": scenario.get("stopReason", "end_turn")},
+                    {
+                        "stopReason": scenario.get("stopReason", "end_turn"),
+                        "usage": scenario.get("usage"),
+                    },
                 )
         elif method == "session/cancel":
             if pending_prompt is not None:

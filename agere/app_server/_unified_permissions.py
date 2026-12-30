@@ -1704,6 +1704,15 @@ class UnifiedPermissionResolver:
             update={"reads_only": True, "session_pattern": pattern, "label": pattern}
         )
 
+    def inspection_sensitive_patterns(self) -> list[str]:
+        return list(
+            dict.fromkeys([
+                *self._sensitive_file_patterns("file_system.read_file"),
+                *self._sensitive_file_patterns("file_system.bash"),
+                *self._tools.get_tool_config("grep").sensitive_patterns,
+            ])
+        )
+
     def _sensitive_file_patterns(self, builtin: str) -> tuple[str, ...]:
         """The file globs the user marks sensitive for the tools behind
         ``builtin``: a shell's ``sensitive_file_patterns`` (its

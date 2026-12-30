@@ -47,6 +47,10 @@ def _message(text: str) -> dict[str, Any]:
     }
 
 
+async def _ignore(_update: AcpUpdate) -> None:
+    pass
+
+
 async def _deny(request: Any) -> str | None:
     return None
 
@@ -331,7 +335,7 @@ async def test_the_child_turn_speaks_the_session_api() -> None:
     assert calls[4][1]["reason"] == "cancelled"
 
 
-@pytest.mark.parametrize("reason", ["max_tokens", "max_turn_requests", "refusal"])
+@pytest.mark.parametrize("reason", ["max_tokens", "refusal"])
 @pytest.mark.asyncio
 async def test_incomplete_answer_cannot_complete(tmp_path: Path, reason: str) -> None:
     from agere.app_server._acp_children import run_acp_child
@@ -577,14 +581,175 @@ def test_env_inheritance_and_auth_error_code(monkeypatch: pytest.MonkeyPatch) ->
     )
 
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/cert.pem")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/home/user/.config")
     monkeypatch.setenv("AGERE_ACP_AGY_RUNNER", "C:/secret/runner.exe")
+    monkeypatch.setenv("MISTRAL_API_KEY", "sk-secret")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-secret")
     env = _inherited_env()
     assert env.get("HTTP_PROXY") == "http://127.0.0.1:8888"
+    assert env.get("SSL_CERT_FILE") == "/etc/ssl/cert.pem"
+    assert env.get("XDG_CONFIG_HOME") == "/home/user/.config"
     assert "AGERE_ACP_AGY_RUNNER" not in env
+    assert "MISTRAL_API_KEY" not in env
+    assert "GITHUB_TOKEN" not in env
 
     assert _is_auth_error(acp.RequestError(-32000, "登录已过期"))
     assert _is_auth_error(acp.RequestError(-32603, "Please authenticate first"))
     assert not _is_auth_error(acp.RequestError(-32602, "Invalid params"))
+
+
+def test_effective_timeouts_honor_an_explicit_cap() -> None:
+    from dataclasses import replace
+
+    from agere.app_server._acp_children._acp_client import _effective_timeouts
+
+    base = AcpLaunch("fake", "x", (), Path("."))
+    # No cap: the layered defaults stand, including the 30 minute total.
+    assert _effective_timeouts(base) == (60.0, 180.0, 600.0, 1800.0)
+    assert _effective_timeouts(replace(base, timeout_seconds=600.0)) == (
+        60.0,
+        180.0,
+        600.0,
+        600.0,
+    )
+    # An explicit cap below the defaults caps every layer.
+    assert _effective_timeouts(replace(base, timeout_seconds=30.0)) == (
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+    )
+    # A cap at or above the default total is no longer silently ignored.
+    assert _effective_timeouts(replace(base, timeout_seconds=900.0)) == (
+        60.0,
+        180.0,
+        600.0,
+        900.0,
+    )
+
+
+def test_tool_output_text_reads_diff_and_terminal_content() -> None:
+    from acp import schema
+
+    from agere.app_server._acp_children._acp_client import _tool_output_text
+
+    edit = schema.ToolCallStart(
+        tool_call_id="t1",
+        title="edit",
+        kind="edit",
+        content=[
+            schema.FileEditToolCallContent(
+                path="/repo/a.py", old_text="x = 1", new_text="x = 2"
+            )
+        ],
+    )
+    assert "[diff: /repo/a.py]" in _tool_output_text(edit)
+    assert "x = 2" in _tool_output_text(edit)
+
+    terminal = schema.ToolCallStart(
+        tool_call_id="t2",
+        title="shell",
+        kind="execute",
+        content=[schema.TerminalToolCallContent(terminal_id="term-1")],
+    )
+    assert _tool_output_text(terminal) == "[terminal: term-1]"
+
+    text = schema.ToolCallStart(
+        tool_call_id="t3",
+        title="read",
+        kind="read",
+        content=[
+            schema.ContentToolCallContent(content=schema.TextContentBlock(text="hello"))
+        ],
+    )
+    assert _tool_output_text(text) == "hello"
+
+
+@pytest.mark.asyncio
+async def test_extension_notification_is_ignored_and_extension_request_names_method(
+    tmp_path: Path,
+) -> None:
+    import acp
+
+    from agere.app_server._acp_children._acp_client import _HostClient
+
+    async def _noop(_item: AcpUpdate) -> None:
+        pass
+
+    async def _deny(_request: Any) -> str | None:
+        return None
+
+    client = _HostClient(_noop, _deny, AcpLaunch("fake", "x", (), tmp_path))
+    assert await client.ext_notification("vendor/note", {}) is None
+    with pytest.raises(acp.RequestError) as caught:
+        await client.ext_method("vendor/ask", {})
+    assert caught.value.data == {"method": "vendor/ask"}
+
+
+@pytest.mark.asyncio
+async def test_tool_progress_keeps_a_settled_status() -> None:
+    from acp import schema
+
+    from agere.app_server._acp_children._acp_client import _HostClient
+    from agere.app_server._acp_children._progress import ChildActivityFeed
+    from agere.app_server.models import CompletedEffectState, PublicEffectEntry
+
+    published: list[list[Any]] = []
+
+    async def publish(_child: str, _turn: str, entries: list[Any]) -> None:
+        published.append(entries)
+
+    async def _noop(_item: AcpUpdate) -> None:
+        pass
+
+    async def _deny(_request: Any) -> str | None:
+        return None
+
+    launch = AcpLaunch("fake", "x", (), Path("."))
+    client = _HostClient(_noop, _deny, launch)
+    client.session_id = "s1"
+    client.accepting = True
+    client.active.set()
+    await client.session_update(
+        "s1",
+        schema.ToolCallStart(
+            tool_call_id="t1", title="shell", kind="execute", status="in_progress"
+        ),
+    )
+    assert "t1" in client.active_tools
+    await client.session_update(
+        "s1", schema.ToolCallProgress(tool_call_id="t1", status="completed")
+    )
+    assert "t1" not in client.active_tools
+    # A later update without a status must not bring the tool back to running.
+    await client.session_update(
+        "s1", schema.ToolCallProgress(tool_call_id="t1", raw_output="done")
+    )
+    assert "t1" not in client.active_tools
+
+    feed = ChildActivityFeed("child-1", "turn-1", publish)
+    await feed.update(
+        AcpUpdate(
+            kind="tool",
+            tool_call_id="t1",
+            title="shell",
+            status="in_progress",
+            tool_kind="execute",
+        )
+    )
+    await feed.update(
+        AcpUpdate(kind="tool", tool_call_id="t1", title="shell", status="completed")
+    )
+    await feed.update(
+        AcpUpdate(kind="tool", tool_call_id="t1", title="shell", status=None)
+    )
+    entry = next(
+        item
+        for item in published[-1]
+        if isinstance(item, PublicEffectEntry) and item.tool_call_id == "t1"
+    )
+    assert isinstance(entry.state, CompletedEffectState)
 
 
 @pytest.mark.asyncio
@@ -702,7 +867,6 @@ async def test_watchdog_pauses_while_waiting_for_permission(tmp_path: Path) -> N
         arguments=base.arguments,
         cwd=base.cwd,
         env=base.env,
-        timeout_seconds=600.0,
         startup_timeout_seconds=10.0,
         idle_timeout_seconds=0.35,
         tool_idle_timeout_seconds=0.35,
@@ -753,7 +917,6 @@ async def test_streaming_updates_keep_idle_watchdog_alive(tmp_path: Path) -> Non
         arguments=base.arguments,
         cwd=base.cwd,
         env=base.env,
-        timeout_seconds=600.0,
         startup_timeout_seconds=10.0,
         idle_timeout_seconds=0.4,
         tool_idle_timeout_seconds=0.5,
@@ -786,7 +949,6 @@ async def test_silent_idle_hang_times_out_and_cancels(tmp_path: Path) -> None:
         arguments=base.arguments,
         cwd=base.cwd,
         env=base.env,
-        timeout_seconds=600.0,
         startup_timeout_seconds=10.0,
         idle_timeout_seconds=0.35,
         tool_idle_timeout_seconds=5.0,
@@ -807,3 +969,550 @@ async def test_silent_idle_hang_times_out_and_cancels(tmp_path: Path) -> None:
     assert result.error is not None
     assert "no activity for" in result.error
     assert "session/cancel" in _methods(log)
+
+
+def _mode(value: str) -> dict[str, Any]:
+    return {
+        "id": "policy",
+        "category": "mode",
+        "name": "Mode",
+        "type": "select",
+        "currentValue": value,
+        "options": [{"name": name, "value": name} for name in ("ask", "plan")],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_config", [False, True])
+async def test_config_mode_drift_stops_delivery(
+    tmp_path: Path, via_config: bool
+) -> None:
+    updates = [
+        {"sessionUpdate": "config_option_update", "configOptions": [_mode("ask")]},
+        _message("late"),
+    ]
+    scenario: dict[str, Any] = {"updates": updates}
+    if via_config:
+        scenario.update(configOptions=[_mode("ask")], applied=[_mode("plan")])
+    result = await run_prompt(
+        _launch(tmp_path, scenario),
+        message="test",
+        plan_mode="plan",
+        on_permission=_deny,
+        on_update=_ignore,
+    )
+    assert result.status == "failed"
+    assert result.error == "The adapter left the required planning mode."
+    assert not result.text
+
+
+@pytest.mark.asyncio
+async def test_wrong_config_echo_never_starts_prompt(tmp_path: Path) -> None:
+    log = tmp_path / "messages"
+    launch = _launch(
+        tmp_path, {"configOptions": [_mode("ask")], "applied": [_mode("ask")]}, log=log
+    )
+    result = await run_prompt(
+        launch, message="test", plan_mode="plan", on_permission=_deny, on_update=_ignore
+    )
+    assert result.status == "failed"
+    assert "session/prompt" not in _methods(log)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["browser", "other", "terminal", None])
+async def test_authentication_uses_only_selected_advertised_method(
+    tmp_path: Path, choice: str | None
+) -> None:
+    from dataclasses import replace
+
+    from acp import schema
+
+    async def choose(methods: tuple[schema.AuthMethodAgent, ...]) -> str | None:
+        assert [m.id for m in methods] == ["browser"]
+        return choice
+
+    log = tmp_path / "messages"
+    launch = _launch(
+        tmp_path,
+        {
+            "capabilities": {"sessionCapabilities": {"close": {}}},
+            "authMethods": [
+                {"id": "browser", "name": "Sign in"},
+                {"id": "terminal", "name": "Local", "type": "terminal"},
+            ],
+            "authId": "browser",
+            "updates": [_message("ready")],
+        },
+        log=log,
+    )
+    result = await run_prompt(
+        replace(launch, on_authenticate=choose),
+        message="test",
+        plan_mode=None,
+        on_permission=_deny,
+        on_update=_ignore,
+    )
+    if choice == "browser":
+        assert result.status == "completed"
+        assert _methods(log) == [
+            "initialize",
+            "session/new",
+            "authenticate",
+            "session/new",
+            "session/prompt",
+            "session/close",
+        ]
+    else:
+        assert result.status == "failed"
+        assert _methods(log) == ["initialize", "session/new"]
+
+
+@pytest.mark.asyncio
+async def test_partial_answer_retains_usage_and_media(tmp_path: Path) -> None:
+    from agere.app_server._acp_children import run_acp_child
+    from agere.app_server._acp_children._progress import ChildActivityFeed
+    from agere.app_server.models import PublicHistoryEntry, PublicMessageEntry
+
+    snapshots: list[list[PublicHistoryEntry]] = []
+
+    async def publish(
+        _child: str, _turn: str, entries: list[PublicHistoryEntry]
+    ) -> None:
+        snapshots.append(entries)
+
+    api = _ChildTurn()
+    activity = ChildActivityFeed("child", api.turn_id, publish)
+    usage = {"totalTokens": 10, "inputTokens": 8, "outputTokens": 2}
+    scenario = {
+        "updates": [
+            {"sessionUpdate": "usage_update", "used": 9, "size": 512},
+            {
+                "sessionUpdate": "plan",
+                "entries": [
+                    {"content": "Inspect", "status": "pending", "priority": "high"}
+                ],
+            },
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "image", "mimeType": "image/png", "data": "YQ=="},
+            },
+            _message("partial"),
+        ],
+        "usage": usage,
+        "stopReason": "max_turn_requests",
+    }
+    result = await run_acp_child(
+        api,
+        _launch(tmp_path, scenario),
+        message="test",
+        plan_mode=None,
+        on_permission=_deny,
+        on_activity=activity.update,
+    )
+    assert result.status == "partial"
+    assert api.calls[-1][0] == "end"
+    assert "partial" in result.text
+    assert result.usage and result.usage["used"] == 9
+    assert result.usage["total_tokens"] == 10
+    messages = [m for m in snapshots[-1] if isinstance(m, PublicMessageEntry)]
+    assert any("[pending] Inspect" in m.text for m in messages)
+    assert any(m.images and m.images[0].mime_type == "image/png" for m in messages)
+    assert any("Token usage" in m.text and "10" in m.text for m in messages)
+
+
+@pytest.mark.asyncio
+async def test_stderr_keeps_draining_after_long_line() -> None:
+    from collections import deque
+
+    from agere.app_server._acp_children._acp_client import _drain_stderr
+
+    stream = asyncio.StreamReader(limit=16)
+    stream.feed_data(b"x" * 40000 + b"\nnext\n")
+    stream.feed_eof()
+    lines: deque[str] = deque(maxlen=2)
+    await _drain_stderr(stream, lines)
+    assert list(lines) == ["x" * 300, "next"]
+    assert stream.at_eof()
+
+
+@pytest.mark.asyncio
+async def test_tool_window_evicts_oldest_without_aborting() -> None:
+    from agere.app_server._acp_children._progress import ChildActivityFeed, TurnProgress
+    from agere.app_server.models import ChildProgress, PublicHistoryEntry
+
+    progress: list[ChildProgress] = []
+    snapshot: list[PublicHistoryEntry] = []
+
+    async def publish(_child: str, _turn: str, value: ChildProgress | None) -> None:
+        if value:
+            progress.append(value)
+
+    async def activity(
+        _child: str, _turn: str, entries: list[PublicHistoryEntry]
+    ) -> None:
+        snapshot[:] = entries
+
+    feed = ChildActivityFeed("child", "turn", activity)
+    turn = TurnProgress("child", "turn", publish)
+    for i in range(300):
+        update = AcpUpdate(
+            kind="tool", tool_call_id=str(i), title="read", status="completed"
+        )
+        await turn.update(update)
+        await feed.update(update)
+    await feed.finish(committed=True)
+    assert progress[-1].tools[-1].number == 300
+    assert len(snapshot) == 256
+    assert snapshot[0].id == "acp-tool-turn-44"
+    assert snapshot[-1].id == "acp-tool-turn-299"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("windows", [True, False])
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_adapter_scope_reaps_owned_tree_on_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, windows: bool, cancel: bool
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from agere.app_server._acp_children import _acp_client as client
+    from agere.core.utils._windows_job_process import WindowsJobProcess
+
+    proc = Mock(spec=asyncio.subprocess.Process)
+    job = Mock(spec=WindowsJobProcess)
+    job.process = proc
+    spawn_job = AsyncMock(return_value=job)
+    spawn_posix = AsyncMock(return_value=proc)
+    kill_group = AsyncMock()
+    monkeypatch.setattr(client, "is_windows", lambda: windows)
+    monkeypatch.setattr(client, "spawn_in_windows_job", spawn_job)
+    monkeypatch.setattr(client.asyncio, "create_subprocess_exec", spawn_posix)
+    monkeypatch.setattr(client, "kill_async_subprocess", kill_group)
+    launch = AcpLaunch("fake", "launcher", (), tmp_path)
+    try:
+        async with client._adapter_process(launch, {"HOME": "example"}) as owned:
+            assert owned is proc
+            if cancel:
+                raise asyncio.CancelledError
+    except asyncio.CancelledError:
+        assert cancel
+    if windows:
+        job.terminate.assert_awaited_once()
+        job.close.assert_called_once()
+        assert spawn_job.call_args.kwargs["env"] == {"HOME": "example"}
+        kill_group.assert_not_awaited()
+    else:
+        assert spawn_posix.call_args.kwargs["start_new_session"]
+        kill_group.assert_awaited_once_with(proc)
+        spawn_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_on_status_reports_startup_phases_without_polluting_on_update(
+    tmp_path: Path,
+) -> None:
+    statuses: list[str] = []
+    updates: list[AcpUpdate] = []
+
+    async def on_status(text: str) -> None:
+        statuses.append(text)
+
+    async def on_update(update: AcpUpdate) -> None:
+        updates.append(update)
+
+    base = _launch(tmp_path, {"updates": [_message("ok")]})
+    launch = AcpLaunch(
+        provider="AGY",
+        program=base.program,
+        arguments=base.arguments,
+        cwd=base.cwd,
+        env=base.env,
+        on_status=on_status,
+    )
+    result = await run_prompt(
+        launch,
+        message="hello",
+        plan_mode="plan",
+        on_update=on_update,
+        on_permission=_deny,
+    )
+    assert result.status == "completed"
+    assert statuses == [
+        "Starting AGY adapter…",
+        "Opening ACP session…",
+        "Waiting for AGY response…",
+    ]
+    assert [u.text for u in updates if u.kind == "text"] == ["ok"]
+
+
+@pytest.mark.asyncio
+async def test_structured_tool_input_counts_toward_budget(tmp_path: Path) -> None:
+    from acp import schema
+
+    from agere.app_server._acp_children._acp_client import _HostClient
+
+    client = _HostClient(
+        _ignore, _deny, AcpLaunch("test", "fake", (), tmp_path, max_output_bytes=150)
+    )
+    client.accepting = True
+    client.session_id = "s"
+    await client.session_update(
+        "s",
+        schema.ToolCallStart(
+            tool_call_id="tool",
+            title="read",
+            kind="read",
+            raw_input={"path": "x" * 200},
+        ),
+    )
+    assert client.error == "External output exceeds the approved limit"
+
+
+@pytest.mark.asyncio
+async def test_partial_turn_flushes_buffered_content_and_aborts_pending_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agere.app_server._acp_children import _progress
+
+    monkeypatch.setattr(_progress, "_PUBLISH_INTERVAL_S", 60)
+    snapshots: list[list[Any]] = []
+
+    async def publish(_c: str, _t: str, entries: list[Any]) -> None:
+        snapshots.append(entries)
+
+    feed = _progress.ChildActivityFeed("child", "turn", publish)
+    for text in ("look", "ing"):
+        await feed.update(AcpUpdate(kind="thought", text=text))
+    for text in ("good", "bye"):
+        await feed.append_text(text)
+    await feed.update(
+        AcpUpdate(kind="tool", tool_call_id="t", title="inspect", status="pending")
+    )
+    await feed.finish(committed=True, status="partial")
+    assert snapshots[-2][1].content[0].text == "goodbye"
+    assert snapshots[-1][0].text == "looking"
+    assert snapshots[-1][1].state.status == "failed"
+    assert len(snapshots) == 4
+
+
+@pytest.mark.asyncio
+async def test_doctor_checks_mode_without_prompt_or_permission(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    log = tmp_path / "doctor.log"
+    launch = replace(
+        _launch(
+            tmp_path, {"capabilities": {"sessionCapabilities": {"close": {}}}}, log=log
+        ),
+        probe_only=True,
+    )
+    result = await run_prompt(
+        launch, message="", plan_mode="plan", on_update=_ignore, on_permission=_deny
+    )
+    assert result.status == "completed"
+    assert "Confirmed mode: plan" in result.text
+    assert _methods(log) == [
+        "initialize",
+        "session/new",
+        "session/set_mode",
+        "session/close",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("supported", "mode"), [(True, "plan"), (True, "chat"), (False, "plan")]
+)
+async def test_restore_session_checks_capabilities_and_ignores_replay(
+    tmp_path: Path, supported: bool, mode: str
+) -> None:
+    from dataclasses import replace
+
+    log = tmp_path / "resume.log"
+    launch = _launch(
+        tmp_path,
+        {
+            "capabilities": {"loadSession": supported},
+            "modes": [mode],
+            "replay": [_message("old reply")],
+            "updates": [_message("new reply")],
+        },
+        log=log,
+    )
+    result = await run_prompt(
+        replace(launch, load_session_id="fake-session-1"),
+        message="again",
+        plan_mode="plan",
+        on_update=_ignore,
+        on_permission=_deny,
+    )
+    assert "session/new" not in _methods(log)
+    if not supported or mode != "plan":
+        assert result.status == "failed"
+        assert "session/prompt" not in _methods(log)
+        return
+    assert _methods(log) == [
+        "initialize",
+        "session/load",
+        "session/set_mode",
+        "session/prompt",
+    ]
+    assert result.text == "new reply"
+    assert result.resumable_id == "fake-session-1"
+
+
+@pytest.mark.asyncio
+async def test_tool_bursts_coalesce_without_losing_final_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agere.app_server._acp_children import _progress
+
+    monkeypatch.setattr(_progress, "_PUBLISH_INTERVAL_S", 60)
+    sizes: list[int] = []
+
+    async def publish(_c: str, _t: str, entries: list[Any]) -> None:
+        sizes.append(len(entries))
+
+    feed = _progress.ChildActivityFeed("child", "turn", publish)
+    for i in range(200):
+        await feed.update(
+            AcpUpdate(
+                kind="tool", tool_call_id=str(i), title="inspect", status="completed"
+            )
+        )
+    await feed.finish(committed=True)
+    assert sizes == [1, 200]
+
+
+@pytest.mark.asyncio
+async def test_client_enforces_allow_once_and_ignores_notify_mcp(
+    tmp_path: Path,
+) -> None:
+    from acp import schema
+
+    from agere.app_server._acp_children._acp_client import (
+        AcpLaunch,
+        _configure_plan_mode,
+        _HostClient,
+    )
+
+    launch = AcpLaunch(provider="fake", program="fake", arguments=(), cwd=tmp_path)
+    client = _HostClient(_ignore, _deny, launch)
+    client.active.set()
+    client.session_id = "s"
+    options = [
+        schema.PermissionOption(option_id="always", name="Always", kind="allow_always"),
+        schema.PermissionOption(option_id="once", name="Once", kind="allow_once"),
+        schema.PermissionOption(option_id="no", name="No", kind="reject_once"),
+    ]
+    denied = client._select_permission_response("always", options)
+    assert isinstance(denied.outcome, schema.AllowedOutcome)
+    assert denied.outcome.option_id == "no"
+    assert client.permission_denials == 1
+
+    direct_reject = client._select_permission_response("no", options)
+    assert isinstance(direct_reject.outcome, schema.AllowedOutcome)
+    assert direct_reject.outcome.option_id == "no"
+    assert client.permission_denials == 2
+
+    allowed = client._select_permission_response("once", options)
+    assert isinstance(allowed.outcome, schema.AllowedOutcome)
+    assert allowed.outcome.option_id == "once"
+    assert client.permission_denials == 2
+
+    dup = await client.request_permission(
+        "s", schema.ToolCallUpdate(tool_call_id="tc"), [options[0], options[0]]
+    )
+    assert isinstance(dup.outcome, schema.DeniedOutcome)
+    assert client.permission_denials == 3
+
+    await client.notify_mcp()
+
+    calls: list[str] = []
+
+    class _FakeConn:
+        async def initialize(
+            self, *, protocol_version: int, client_info: schema.Implementation
+        ) -> schema.InitializeResponse:
+            raise AssertionError("unused")
+
+        async def authenticate(self, *, method_id: str) -> object:
+            raise AssertionError("unused")
+
+        async def new_session(self, *, cwd: str) -> schema.NewSessionResponse:
+            raise AssertionError("unused")
+
+        async def load_session(
+            self, *, cwd: str, session_id: str
+        ) -> schema.LoadSessionResponse | None:
+            raise AssertionError("unused")
+
+        async def prompt(
+            self, *, session_id: str, prompt: Any
+        ) -> schema.PromptResponse:
+            raise AssertionError("unused")
+
+        async def cancel(self, *, session_id: str) -> object:
+            raise AssertionError("unused")
+
+        async def close_session(self, session_id: str) -> object:
+            raise AssertionError("unused")
+
+        async def set_config_option(
+            self, *, config_id: str, session_id: str, value: str | bool
+        ) -> schema.SetSessionConfigOptionResponse:
+            calls.append(f"config:{config_id}={value}")
+            return schema.SetSessionConfigOptionResponse(
+                config_options=[
+                    schema.SessionConfigOptionSelect(
+                        id=config_id,
+                        name="Mode",
+                        category="mode",
+                        current_value=str(value),
+                        options=[
+                            schema.SessionConfigSelectOption(value="plan", name="Plan")
+                        ],
+                    )
+                ]
+            )
+
+        async def set_session_mode(self, *, session_id: str, mode_id: str) -> object:
+            calls.append(f"mode:{mode_id}")
+            return {}
+
+    session = schema.NewSessionResponse(
+        session_id="s",
+        modes=schema.SessionModeState(
+            current_mode_id="ask",
+            available_modes=[
+                schema.SessionMode(id="ask", name="Ask"),
+                schema.SessionMode(id="plan", name="Plan"),
+            ],
+        ),
+        config_options=[
+            schema.SessionConfigOptionSelect(
+                id="mode",
+                name="Mode",
+                category="mode",
+                current_value="ask",
+                options=[
+                    schema.SessionConfigSelectOption(value="ask", name="Ask"),
+                    schema.SessionConfigSelectOption(value="plan", name="Plan"),
+                ],
+            )
+        ],
+    )
+    await _configure_plan_mode(client, _FakeConn(), session, "plan")
+    assert calls == ["config:mode=plan"]
+
+
+def test_external_turn_driver_rejects_empty_end_synchronously() -> None:
+    from agere_local_harness.agere._external_turn import (
+        ExternalTurnDriver,
+        ExternalTurnError,
+    )
+
+    driver = ExternalTurnDriver("t1")
+    with pytest.raises(ExternalTurnError, match="final answer"):
+        driver.end("")

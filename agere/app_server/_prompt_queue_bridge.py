@@ -13,6 +13,7 @@ from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import Protocol
 
+from agere.app_server._dispatch import RequestFailure
 from agere.app_server._plugin_mention import is_plugin_hint_context_entry
 from agere.app_server._prompt_queue import QueuedItem, StartedTurn, TurnStartRefused
 from agere.app_server._session_backend_port import SessionBackendError
@@ -54,7 +55,9 @@ class QueueAdapter(Protocol):
 
     async def history_has_entry(self, entry_id: str) -> bool: ...
 
-    async def settle_before_queued_turn(self, queue_item_id: str) -> None: ...
+    async def settle_before_queued_turn(
+        self, queue_item_id: str, *, skip_model_check: bool = False
+    ) -> None: ...
 
     async def flush_client_events(self) -> None: ...
 
@@ -63,6 +66,8 @@ class QueueAdapter(Protocol):
         ...
 
     def publish_turn_queue(self, queue: PublicTurnQueue) -> None: ...
+
+    def publish_queue_notice(self, message: str) -> None: ...
 
     async def flush_host_events(self) -> None: ...
 
@@ -100,6 +105,14 @@ class QueueBridge:
             params = params.with_context_messages(context_messages)
         try:
             turn_id = await self.adapter.start_queued_turn_params(params)
+        except RequestFailure as exc:
+            if exc.code is ProtocolErrorCode.CONFLICT and (
+                not isinstance(exc.data, dict)
+                or exc.data.get("harnessCode")
+                in {None, "turn_conflict", "session_busy"}
+            ):
+                raise TurnStartRefused from exc
+            raise SessionBackendError(exc.code, str(exc), exc.data) from exc
         except SessionBackendError as exc:
             if exc.code is ProtocolErrorCode.CONFLICT and _turn_conflict(exc):
                 raise TurnStartRefused from exc
@@ -153,7 +166,12 @@ class QueueBridge:
     # -- QueueHost -------------------------------------------------------------
 
     async def settle_before_queued_turn(self, item: QueuedItem) -> None:
-        await self.adapter.settle_before_queued_turn(item.id)
+        await self.adapter.settle_before_queued_turn(
+            item.id,
+            skip_model_check=(
+                item.user_entry is not None and item.user_entry.command_ref is not None
+            ),
+        )
 
     async def wait_until_clients_saw_turn_end(self) -> None:
         await self.adapter.flush_client_events()
@@ -164,6 +182,9 @@ class QueueBridge:
     def publish(self, queue: PublicTurnQueue) -> Awaitable[None]:
         self.adapter.publish_turn_queue(queue)
         return self.adapter.flush_host_events()
+
+    def publish_notice(self, message: str) -> None:
+        self.adapter.publish_queue_notice(message)
 
     def queued_steer_landed(self) -> None:
         self.adapter.note_queued_steer()

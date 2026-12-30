@@ -93,6 +93,37 @@ def _resolver(
     return resolver, orchestrator
 
 
+@pytest.mark.parametrize(
+    ("path", "expected"), [("private-report.txt", "ask"), ("report.txt", "allow")]
+)
+def test_acp_search_respects_grep_sensitive_patterns(
+    tmp_path: Path, path: str, expected: str
+) -> None:
+    from agere.app_server._acp_children import PermissionRequest
+    from agere.app_server._acp_children._permissions import classify_with_grant
+
+    resolver, _ = _resolver(
+        tmp_path, grep={"sensitive_patterns": ["**/private-report.txt"]}
+    )
+    request = PermissionRequest(
+        "s",
+        "t",
+        "search",
+        (),
+        tool_kind="search",
+        raw_input={"path": path, "pattern": "hello"},
+        locations=(path,),
+    )
+    assert classify_with_grant(
+        request,
+        read_only=True,
+        auto_approve=False,
+        allowed_kinds=set(),
+        workspace=tmp_path,
+        sensitive_patterns=resolver.inspection_sensitive_patterns(),
+    ) == (expected, None)
+
+
 def _shell_resolver(
     tmp_path: Path, command_environment: CommandEnvironment
 ) -> UnifiedPermissionResolver:

@@ -691,7 +691,11 @@ def _read_result_location(value: FileReadEffectOutput) -> ToolCallLocation | Non
 def _resolved_path(value: str) -> str | None:
     # Tool-call paths come from model output and may be invalid for the OS.
     try:
-        return str(Path(value).resolve())
+        path = Path(value)
+        try:
+            return str(path.resolve(strict=True))
+        except (FileNotFoundError, NotADirectoryError):
+            return str(path.resolve())
     except (OSError, ValueError, RuntimeError):
         return None
 

@@ -135,8 +135,9 @@ def _wheel_to_measure(project: Path, prebuilt: Path | None, dist_dir: Path) -> P
 
 def _venv_python(root: Path) -> Path:
     _run(["uv", "venv", "--python", sys.executable, str(root)])
-    bin_dir = "Scripts" if sys.platform == "win32" else "bin"
-    return root / bin_dir / "python"
+    if sys.platform == "win32":
+        return root / "Scripts" / "python.exe"
+    return root / "bin" / "python"
 
 
 def _existing_venv_python(path: Path) -> Path:

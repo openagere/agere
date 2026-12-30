@@ -668,6 +668,18 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
     async def _promotion_failed(
         self, in_flight: InFlight, exc: Exception
     ) -> _Promotion:
+        if (
+            isinstance(exc, SessionBackendError)
+            and exc.code is ProtocolErrorCode.INVALID_PARAMS
+        ):
+            logger.warning(
+                "A queued prompt could not start: %s",
+                exc,
+                extra={"session_id": self.session_id},
+            )
+            await self._requeue(in_flight.item, pause=True)
+            self._host.publish_notice(f"Queued prompt could not start: {exc}")
+            return "stopped"
         refused = isinstance(exc, TurnStartRefused) or (
             isinstance(exc, SessionBackendError) and exc.code in _REFUSED_BEFORE_RUNNING
         )
@@ -677,7 +689,7 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
                 extra={"session_id": self.session_id},
                 exc_info=True,
             )
-            return await self._settle_failed_promotion(in_flight)
+            return await self._settle_failed_promotion(in_flight, reason=str(exc))
         # Refused before anything ran: back at the front. A locked model pauses;
         # anything else (another Turn, a compaction or a move under way) is
         # tried again, since no Turn end may follow to drain the queue.
@@ -686,6 +698,8 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
             and exc.code is ProtocolErrorCode.FORBIDDEN
         )
         await self._requeue(in_flight.item, pause=locked)
+        if locked and str(exc):
+            self._host.publish_notice(f"Queued prompt paused: {exc}")
         return "stopped" if locked else "refused"
 
     async def _mark_head_in_flight(self) -> InFlight | None:
@@ -750,7 +764,9 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
             await self._save_quietly()
         await self._publish()
 
-    async def _settle_failed_promotion(self, in_flight: InFlight) -> _Promotion:
+    async def _settle_failed_promotion(
+        self, in_flight: InFlight, *, reason: str = ""
+    ) -> _Promotion:
         """The start's outcome is unknown: ask the runtime whether it ran."""
         item = in_flight.item
         try:
@@ -770,6 +786,12 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
                 self._state.requeue_promotion(item.id, pause=True)
             await self._save_quietly()
         await self._publish()
+        if not taken:
+            self._host.publish_notice(
+                f"Queued prompt paused: {reason}"
+                if reason
+                else "Queued prompt paused after a start failure."
+            )
         return "started" if taken else "stopped"
 
     async def _was_taken(self, item: QueuedItem) -> bool:
@@ -798,8 +820,10 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
         head = self._state.peek_next()
         if turn_id is None or head is None or not self._only_waits():
             return
-        if head.user_entry is None or any(
-            entry.role == "context" for entry in head.entries
+        if (
+            head.user_entry is None
+            or head.user_entry.command_ref is not None
+            or any(entry.role == "context" for entry in head.entries)
         ):
             return
         try:

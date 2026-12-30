@@ -60,6 +60,7 @@ from agere_local_harness.agere._session_api_extensions import (
     AgereExtensionEvent,
     AgereSessionReadResponse,
     StreamBatch,
+    StreamEvent,
 )
 from agere_local_harness.agere._summary_checkpoint import (
     SUMMARY_CHECKPOINT_KIND,
@@ -96,6 +97,7 @@ from agere_local_harness.session_api.app_server.session.models import (
     SessionTokenUsage,
     SessionUpdatedEvent,
     SessionUsageUpdatedEvent,
+    SubagentRegisteredEvent,
     ToolCallHistoryEntry,
     TurnStartedEvent,
     TurnState,
@@ -126,9 +128,8 @@ class AppliedBatch:
 
     history_changes: list[EntryChange] = field(default_factory=list)
     runtime_notices: list[NoticeHistoryEntry] = field(default_factory=list)
-    signals: list[AgereExtensionEvent] = field(default_factory=list)
-    """``agere.*`` items that carry no state: notices, authorizations, Smart
-    Approve classifications, subagents."""
+    signals: list[StreamEvent] = field(default_factory=list)
+    """Registrations and extension events that carry no state, in stream order."""
     opened_callbacks: list[JsonObject] = field(default_factory=list)
     """Callbacks the batch opened, in the Runtime's callback entry format."""
     resolved_callbacks: list[JsonObject] = field(default_factory=list)
@@ -328,6 +329,8 @@ class ApiSessionState:
                     opened.append(callback_id)
             elif isinstance(item, AgereExtensionEvent):
                 self._apply_extension(item, applied)
+            elif isinstance(item.payload, SubagentRegisteredEvent):
+                applied.signals.append(item)
             else:
                 applied.state_changed = True
                 self._apply_api_event(item, applied, opened)

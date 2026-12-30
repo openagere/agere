@@ -1617,7 +1617,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 raw_params,
                 session_id=self._root.session_id if self._root is not None else None,
                 plugin_commands=(
-                    self._root.session_plugin_commands()
+                    self._root.listable_plugin_commands()
                     if method == "commands/list"
                     and isinstance(self._root, SessionBackendPluginCommands)
                     else ()

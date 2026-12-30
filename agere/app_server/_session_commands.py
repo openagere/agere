@@ -30,6 +30,7 @@ if TYPE_CHECKING:
         BackgroundProcessOutputRead,
         BackgroundProcessOutputResult,
         BackgroundProcessStopResult,
+        HostEffectRecord,
         JsonObject,
     )
 
@@ -66,6 +67,8 @@ class CommandResult[ReplyT]:
 
 class SessionCommands(Protocol):
     """The commands the adapter sends to one root Session and its subagents."""
+
+    async def record_host_effect(self, record: HostEffectRecord) -> None: ...
 
     async def start_turn(
         self, params: TurnStartParams, *, content_meta: JsonObject | None = None
@@ -140,6 +143,9 @@ class DirectCommands(SessionCommands):
     ) -> None:
         self._session = session
         self._host = host
+
+    async def record_host_effect(self, record: HostEffectRecord) -> None:
+        await self._session.record_host_effect(record)
 
     async def start_turn(
         self, params: TurnStartParams, *, content_meta: JsonObject | None = None

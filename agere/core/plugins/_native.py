@@ -25,6 +25,7 @@ from pydantic import (
 from agere.agents import AgentSafety, AgentType
 from agere.core.agents.models import AgentProfile
 from agere.core.agents.registry import apply_profile_overrides
+from agere.core.builtin_commands import RESERVED_BUILTIN_COMMANDS
 from agere.core.config import (
     AgereConfigSchema,
     MCPServer,
@@ -2101,6 +2102,20 @@ class PluginResolver:
                     file=source_file,
                     message=f"Adapter {adapter.name!r} requires purpose 'plan' and the approved mode {adapter.plan_mode!r}",
                     code="plugin.agent.invalid_plan_mode",
+                    source_format=plugin.source_format,
+                    component="agent",
+                )
+            )
+            return None, True
+        if binding.command in RESERVED_BUILTIN_COMMANDS:
+            self._issues.append(
+                PluginConfigIssue(
+                    file=source_file,
+                    message=(
+                        f"Command {binding.command!r} collides with a built-in"
+                        " command; the agent is disabled"
+                    ),
+                    code="plugin.agent.reserved_command",
                     source_format=plugin.source_format,
                     component="agent",
                 )
