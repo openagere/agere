@@ -1137,7 +1137,12 @@ if TYPE_CHECKING:
     # The Session API path imports these where it uses them, so a Session on
     # the direct path does not pay for them at startup.
     from agere.app_server._acp_children._review import ReviewRequest
-    from agere.app_server._acp_children._workflow import AcpHistory, PlanningTurn
+    from agere.app_server._acp_children._workflow import (
+        AcpAdapterPrefs,
+        AcpConfigCacheEntry,
+        AcpHistory,
+        PlanningTurn,
+    )
     from agere.app_server._process_services import StartupTiming
     from agere.app_server._sandbox_skills import SandboxSessionSkills
     from agere.app_server._session_api_commands import SessionApiCommands
@@ -10740,6 +10745,8 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         self._saved_acp_activity: dict[str, list[PublicHistoryEntry]] = {}
         self._acp_grant_workspace: Path | None = None
         self._acp_grant_binding: tuple[PluginCommand, Path | None] | None = None
+        self._acp_model_overrides: dict[str, AcpAdapterPrefs] = {}
+        self._acp_config_cache: dict[str, AcpConfigCacheEntry] = {}
         self._compaction_tasks: set[asyncio.Task[None]] = set()
         self._owed_since: float | None = None
         self._observing_turn_ends_for_actions = False
@@ -16903,6 +16910,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             )
         ):
             self.clear_acp_grants()
+            self._acp_config_cache.clear()
         self._acp_grant_workspace = workspace
         if runner is not None:
             self._acp_grant_binding = (command, runner)
@@ -17015,6 +17023,75 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         ):
             raise TurnStartRefused
 
+    def _acp_adapter_prefs(self, adapter_name: str) -> AcpAdapterPrefs:
+        from agere.app_server._acp_children._workflow import AcpAdapterPrefs
+
+        override = self._acp_model_overrides.get(adapter_name)
+        if override is not None:
+            return override
+        configured = self._context.config_orchestrator.config.acp_adapters.get(
+            adapter_name
+        )
+        return (
+            AcpAdapterPrefs(
+                model=configured.model, thought_level=configured.thought_level
+            )
+            if configured is not None
+            else AcpAdapterPrefs()
+        )
+
+    async def _persist_acp_adapter_prefs(
+        self, adapter_name: str, prefs: AcpAdapterPrefs
+    ) -> str | None:
+        # Always store the session override (including empty AcpAdapterPrefs on
+        # reset) so the active session honors the choice even if disk persistence
+        # fails or a higher config layer specifies defaults.
+        self._acp_model_overrides[adapter_name] = prefs
+        orchestrator = self._context.config_orchestrator
+
+        def _update_adapters(current: Any) -> dict[str, Any]:
+            updated = (
+                {
+                    key: dict(val)
+                    for key, val in current.items()
+                    if isinstance(key, str) and isinstance(val, dict)
+                }
+                if isinstance(current, dict)
+                else {}
+            )
+            entry = {
+                k: v
+                for k, v in (
+                    ("model", prefs.model),
+                    ("thought_level", prefs.thought_level),
+                )
+                if v is not None
+            }
+            if entry:
+                updated[adapter_name] = entry
+            else:
+                updated.pop(adapter_name, None)
+            return updated
+
+        try:
+            mutation = await orchestrator.mutate_field(
+                "/acp_adapters",
+                _update_adapters,
+                reason=f"update ACP adapter {adapter_name} model preference",
+                default={},
+                target_layer=orchestrator.writable_layer_name,
+            )
+            if mutation.failures:
+                return f"Could not persist to config ({type(mutation.failures[0]).__name__}); active for this session only."
+            return None
+        except Exception as exc:
+            logger.warning(
+                "Could not persist ACP adapter prefs for %s (%s)",
+                adapter_name,
+                type(exc).__name__,
+            )
+            return f"Could not persist to config ({type(exc).__name__}); active for this session only."
+
     async def _start_plan(
         self,
         params: TurnStartParams,
@@ -17072,6 +17149,12 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         reporter = AcpRunEffectReporter(
             self, turn_id=turn_id, provider_label=provider_label
         )
+        adapter_name = plugin_command.command.adapter
+        adapter_prefs = self._acp_adapter_prefs(adapter_name)
+
+        async def _save_adapter_prefs(prefs: AcpAdapterPrefs) -> str | None:
+            return await self._persist_acp_adapter_prefs(adapter_name, prefs)
+
         if self._acp_history is None:
             self._acp_history = AcpHistory()
         plan = PlanningTurn(
@@ -17093,6 +17176,9 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             session_allowed=self._acp_session_allowed,
             history=self._acp_history,
             sensitive_patterns=self._context.permissions.inspection_sensitive_patterns(),
+            adapter_prefs=adapter_prefs,
+            save_adapter_prefs=_save_adapter_prefs,
+            config_cache=self._acp_config_cache,
         )
         task = asyncio.create_task(self._supervise_plan(plan, turn_id))
         self._planning_tasks.add(task)

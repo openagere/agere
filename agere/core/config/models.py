@@ -743,6 +743,21 @@ class OtelRedactionMode(StrEnum):
     STRICT = auto()
 
 
+class AcpAdapterConfig(BaseModel):
+    """Per-adapter user preferences for ACP execution plugins (e.g. 'agy')."""
+
+    model_config = _GROUP_CONFIG
+
+    model: str | None = Field(
+        default=None,
+        description="Preferred ACP model option value advertised by the adapter.",
+    )
+    thought_level: str | None = Field(
+        default=None,
+        description="Preferred ACP thinking-level option value advertised by the adapter.",
+    )
+
+
 class OtelSpanExporterConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 

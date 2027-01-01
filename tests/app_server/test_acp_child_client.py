@@ -1516,3 +1516,214 @@ def test_external_turn_driver_rejects_empty_end_synchronously() -> None:
     driver = ExternalTurnDriver("t1")
     with pytest.raises(ExternalTurnError, match="final answer"):
         driver.end("")
+
+
+@pytest.mark.asyncio
+async def test_config_options_model_and_thought_level_extraction_and_selection() -> (
+    None
+):
+    from acp import schema
+
+    from agere.app_server._acp_children._acp_client import (
+        _configure_select_option,
+        _extract_configurable_choices,
+        _HostClient,
+    )
+
+    model_opt = schema.SessionConfigOptionSelect(
+        id="model",
+        name="Model",
+        category="model",
+        current_value="gemini-4-neon",
+        options=[
+            schema.SessionConfigSelectGroup(
+                group="default",
+                name="Default",
+                options=[
+                    schema.SessionConfigSelectOption(
+                        value="gemini-4-neon", name="Gemini Neon"
+                    ),
+                    schema.SessionConfigSelectOption(
+                        value="claude-opus-5-5", name="Claude Opus 5.5"
+                    ),
+                ],
+            )
+        ],
+    )
+    thought_opt = schema.SessionConfigOptionSelect(
+        id="thought_level",
+        name="Thinking Level",
+        category="thought_level",
+        current_value="high",
+        options=[
+            schema.SessionConfigSelectOption(value="low", name="Low"),
+            schema.SessionConfigSelectOption(value="high", name="High"),
+        ],
+    )
+    choices = _extract_configurable_choices([model_opt, thought_opt])
+    assert [c.category for c in choices] == ["model", "thought_level"]
+    assert [o.value for o in choices[0].options] == ["gemini-4-neon", "claude-opus-5-5"]
+    assert choices[1].current_value == "high"
+
+    set_calls: list[tuple[str, str]] = []
+
+    class _FakeConn:
+        async def initialize(self, **_kwargs: Any) -> schema.InitializeResponse:
+            raise AssertionError("unused")
+
+        async def authenticate(self, **_kwargs: Any) -> object:
+            raise AssertionError("unused")
+
+        async def new_session(self, **_kwargs: Any) -> schema.NewSessionResponse:
+            raise AssertionError("unused")
+
+        async def load_session(
+            self, **_kwargs: Any
+        ) -> schema.LoadSessionResponse | None:
+            raise AssertionError("unused")
+
+        async def prompt(self, **_kwargs: Any) -> schema.PromptResponse:
+            raise AssertionError("unused")
+
+        async def cancel(self, **_kwargs: Any) -> object:
+            raise AssertionError("unused")
+
+        async def close_session(self, session_id: str) -> object:
+            raise AssertionError("unused")
+
+        async def set_session_mode(self, **_kwargs: Any) -> object:
+            raise AssertionError("unused")
+
+        async def set_config_option(
+            self, *, config_id: str, session_id: str, value: str | bool
+        ) -> schema.SetSessionConfigOptionResponse:
+            assert session_id == "s1"
+            set_calls.append((config_id, str(value)))
+            updated: list[
+                schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean
+            ] = [
+                model_opt.model_copy(update={"current_value": str(value)})
+                if config_id == "model"
+                else model_opt,
+                thought_opt.model_copy(update={"current_value": str(value)})
+                if config_id == "thought_level"
+                else thought_opt,
+            ]
+            return schema.SetSessionConfigOptionResponse(config_options=updated)
+
+    conn = _FakeConn()
+    opts, applied_model = await _configure_select_option(
+        conn, "s1", [model_opt, thought_opt], "model", "claude-opus-5-5"
+    )
+    assert applied_model == "claude-opus-5-5"
+    assert set_calls == [("model", "claude-opus-5-5")]
+    opts, applied_thought = await _configure_select_option(
+        conn, "s1", opts, "thought_level", "high"
+    )
+    assert applied_thought == "high"
+    assert set_calls == [("model", "claude-opus-5-5")]
+
+    from agere.app_server._acp_children._acp_client import AcpClientError
+
+    with pytest.raises(AcpClientError, match="unavailable"):
+        await _configure_select_option(conn, "s1", opts, "model", "nonexistent-model")
+
+    # ConfigOptionUpdate for model/thought_level must NOT trigger mode drift.
+    client = _HostClient(_ignore, _deny, _launch(Path("."), {}))
+    client.required_mode = "plan"
+    client.required_mode_config_id = "mode"
+    mode_opt = schema.SessionConfigOptionSelect(
+        id="mode",
+        name="Mode",
+        category="mode",
+        current_value="plan",
+        options=[schema.SessionConfigSelectOption(value="plan", name="Plan")],
+    )
+    update = schema.ConfigOptionUpdate(
+        session_update="config_option_update",
+        config_options=[
+            mode_opt,
+            model_opt.model_copy(update={"current_value": "claude-opus-5-5"}),
+        ],
+    )
+    assert client._check_config_mode_drift(update) is True
+    assert client.error is None
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_probe_and_apply_model_via_config_options(
+    tmp_path: Path,
+) -> None:
+    model_opt = {
+        "id": "model",
+        "category": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": "gemini-4-neon",
+        "options": [
+            {"value": "gemini-4-neon", "name": "Gemini Neon"},
+            {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+        ],
+    }
+    thought_opt = {
+        "id": "thought_level",
+        "category": "thought_level",
+        "name": "Thinking Level",
+        "type": "select",
+        "currentValue": "high",
+        "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}],
+    }
+    mode_opt = _mode("plan")
+    base = _launch(
+        tmp_path,
+        {
+            "configOptions": [_mode("ask"), model_opt, thought_opt],
+            "applied": [
+                mode_opt,
+                {**model_opt, "currentValue": "claude-opus-5-5"},
+                {**thought_opt, "currentValue": "low"},
+            ],
+            "updates": [_message("ok")],
+        },
+    )
+    probe_result = await run_prompt(
+        AcpLaunch(
+            provider=base.provider,
+            program=base.program,
+            arguments=base.arguments,
+            cwd=base.cwd,
+            env=base.env,
+            probe_only=True,
+            model="claude-opus-5-5",
+        ),
+        message="",
+        plan_mode="plan",
+        on_update=_ignore,
+        on_permission=_deny,
+    )
+    assert probe_result.status == "completed"
+    assert [c.category for c in probe_result.config_choices] == [
+        "model",
+        "thought_level",
+    ]
+    assert "Adapter default model:" in probe_result.text
+    assert "Adapter default thinking level:" in probe_result.text
+
+    run_result = await run_prompt(
+        AcpLaunch(
+            provider=base.provider,
+            program=base.program,
+            arguments=base.arguments,
+            cwd=base.cwd,
+            env=base.env,
+            model="claude-opus-5-5",
+            thought_level="low",
+        ),
+        message="hello",
+        plan_mode="plan",
+        on_update=_ignore,
+        on_permission=_deny,
+    )
+    assert run_result.status == "completed"
+    assert run_result.applied_model == "claude-opus-5-5"
+    assert run_result.applied_thought_level == "low"

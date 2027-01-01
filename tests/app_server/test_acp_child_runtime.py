@@ -1289,7 +1289,7 @@ async def test_plugin_command_permission_bridge_deny_continues(
                 cb = callbacks[0]
                 question = cb.detail.request.questions[0].model_dump()  # type: ignore[attr-defined]
                 labels = [opt["label"] for opt in question["options"]]
-                assert labels == ["Allow once", "Deny"]
+                assert labels == ["Allow once", "Allow all for this session", "Deny"]
                 assert "python script.py" in question["question"]
                 reply = await adapter.respond_to_callback(
                     protocol.CallbackResultParams(
@@ -1394,7 +1394,7 @@ async def test_session_permission_grant_skips_subsequent_prompts(
     )
     mutating = PermissionRequest("s1", "t3", "edit file", opts, tool_kind="edit")
 
-    # Turn 1: the user chooses Allow once for execute.
+    # Turn 1: the user chooses Allow all for this session on execute.
     handler1 = _make_permission_handler(
         _FakeApi(),  # type: ignore[arg-type]
         "turn-1",
@@ -1408,28 +1408,14 @@ async def test_session_permission_grant_skips_subsequent_prompts(
     exec_labels = [
         opt["label"] for opt in calls[0]["arguments"]["questions"][0]["options"]
     ]
-    assert exec_labels == ["Allow once", "Deny"]
-    assert session_allowed == set()
-    # Fetch offers the session grant and grants only `fetch`.
+    assert exec_labels == ["Allow once", "Allow all for this session", "Deny"]
+    from agere.app_server._acp_children._permissions import SESSION_ALLOW_ALL_KEY
+
+    assert session_allowed == {SESSION_ALLOW_ALL_KEY}
+    # Fetch and subsequent execute/other are approved without prompting,
+    # while sensitive paths still ask and mutations stay hard-denied.
     assert await handler1(fetch) == "allow"
-    assert len(calls) == 2
-    fetch_labels = [
-        opt["label"] for opt in calls[1]["arguments"]["questions"][0]["options"]
-    ]
-    assert fetch_labels == [
-        "Allow once",
-        "Allow for this task",
-        "Allow this site for session",
-        "Allow all for this session",
-        "Deny for session",
-        "Deny",
-    ]
-    assert session_allowed == {"fetch"}
-    assert (
-        "https://example.org/docs" in calls[1]["arguments"]["questions"][0]["question"]
-    )
-    # Turn 2 reuses the same session_allowed set: fetch is approved without a
-    # prompt, while unsafe execute still asks and mutations stay hard-denied.
+    assert len(calls) == 1
     handler2 = _make_permission_handler(
         _FakeApi(),  # type: ignore[arg-type]
         "turn-2",
@@ -1438,11 +1424,29 @@ async def test_session_permission_grant_skips_subsequent_prompts(
         session_allowed=session_allowed,
     )
     assert await handler2(fetch) == "allow"
-    assert len(calls) == 2
     assert await handler2(req2) == "allow"
-    assert len(calls) == 3
+    other_req = PermissionRequest(
+        "s1",
+        "t5",
+        "inspect tree",
+        opts,
+        tool_kind="other",
+        raw_input={"target": "src/main.py"},
+    )
+    assert await handler2(other_req) == "allow"
+    assert len(calls) == 1
     assert await handler2(mutating) is None
-    assert len(calls) == 3
+    assert len(calls) == 1
+    env_read = PermissionRequest(
+        "s1",
+        "t6",
+        "read .env",
+        opts,
+        tool_kind="read",
+        locations=(str(tmp_path / ".env"),),
+    )
+    assert await handler2(env_read) == "allow"
+    assert len(calls) == 2
 
 
 def test_safe_readonly_pipelines(tmp_path: Path) -> None:
@@ -2691,3 +2695,258 @@ async def test_site_denial_survives_default_port_and_global_grant(
     assert await fetch("https://example.org:8080/d") == "ok"
     assert choose.await_count == 2
     assert all("private" not in key and "fragment" not in key for key in session)
+
+
+@pytest.mark.asyncio
+async def test_model_picker_selects_caches_refreshes_and_resets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from agere.app_server._acp_children import _workflow
+    from agere.app_server._acp_children._acp_client import (
+        AcpConfigChoice,
+        AcpResult,
+        AcpSelectOption,
+    )
+    from agere.app_server._plugin_commands import PluginCommand, typed_command
+    from agere.questions import UserQuestionResult
+
+    runner = tmp_path / "agy-runner.exe"
+    runner.write_text("", encoding="utf-8")
+    command = PluginCommand(
+        command_id="agy:agy",
+        command="agy",
+        description="AGY",
+        revision="rev-1",
+        plan_mode="plan",
+        plan_subword="plan",
+        purposes=("plan", "review"),
+        adapter="agy",
+        program="agy",
+        arguments=("acp",),
+        display_name="AGY",
+        review_subword="review",
+    )
+    choices = (
+        AcpConfigChoice(
+            config_id="model",
+            category="model",
+            name="Model",
+            current_value="gemini-4-neon",
+            options=(
+                AcpSelectOption(value="gemini-4-neon", name="Gemini Neon"),
+                AcpSelectOption(value="claude-opus-5-5", name="Claude Opus 5.5"),
+            ),
+        ),
+        AcpConfigChoice(
+            config_id="thought_level",
+            category="thought_level",
+            name="Thinking Level",
+            current_value="high",
+            options=(
+                AcpSelectOption(value="low", name="Low"),
+                AcpSelectOption(value="high", name="High"),
+            ),
+        ),
+    )
+    probe = AsyncMock(
+        return_value=AcpResult(status="completed", text="ok", config_choices=choices)
+    )
+    monkeypatch.setattr(_workflow, "run_prompt", probe)
+
+    saved: list[_workflow.AcpAdapterPrefs] = []
+    cache: dict[str, _workflow.AcpConfigCacheEntry] = {}
+
+    async def save_prefs(prefs: _workflow.AcpAdapterPrefs) -> str | None:
+        saved.append(prefs)
+        return None
+
+    class _PickerApi:
+        def __init__(self) -> None:
+            self.questions: list[dict[str, Any]] = []
+
+        async def tool(
+            self, _turn_id: str, *, call_id: str, name: str, arguments: dict[str, Any]
+        ) -> Any:
+            from agere.app_server._acp_children._child_run import ChildToolResult
+
+            assert name == "ask_user_question"
+            self.questions = arguments["questions"]
+            result = UserQuestionResult.model_validate({
+                "answers": [
+                    {
+                        "question": self.questions[0]["question"],
+                        "answer": "Claude Opus 5.5",
+                    },
+                    {"question": self.questions[1]["question"], "answer": "Low"},
+                ],
+                "cancelled": False,
+            })
+            return ChildToolResult(content=result.model_dump_json())
+
+    def make_turn(
+        raw: str, prefs: _workflow.AcpAdapterPrefs | None = None
+    ) -> _workflow.PlanningTurn:
+        typed = typed_command(raw, (command,))
+        assert typed is not None
+        return _workflow.PlanningTurn(
+            typed=typed,
+            workspace=tmp_path,
+            runner=runner if typed.needs_runner else None,
+            session_id="s1",
+            request=AsyncMock(),
+            current=lambda: True,
+            publish_progress=AsyncMock(),
+            adapter_prefs=prefs or _workflow.AcpAdapterPrefs(),
+            save_adapter_prefs=save_prefs,
+            config_cache=cache,
+        )
+
+    api = _PickerApi()
+    answer = await make_turn("/agy model")._plan(api, "t1")  # type: ignore[arg-type]
+    assert isinstance(answer, str)
+    assert "Claude Opus 5.5" in answer and "Low" in answer
+    assert len(api.questions) == 2
+    assert saved == [
+        _workflow.AcpAdapterPrefs(model="claude-opus-5-5", thought_level="low")
+    ]
+    assert probe.await_count == 1
+
+    # Second /agy model hits cache (no re-probe).
+    await make_turn("/agy model", saved[-1])._plan(api, "t2")  # type: ignore[arg-type]
+    assert probe.await_count == 1
+
+    # /agy model refresh bypasses cache.
+    await make_turn("/agy model refresh", saved[-1])._plan(api, "t3")  # type: ignore[arg-type]
+    assert probe.await_count == 2
+
+    # Direct switch by value/name persists without opening the picker.
+    api.questions = []
+    direct = await make_turn("/agy model gemini-4-neon", saved[-1])._plan(api, "t4")  # type: ignore[arg-type]
+    assert isinstance(direct, str) and "Gemini Neon" in direct
+    assert api.questions == []
+    assert saved[-1] == _workflow.AcpAdapterPrefs(
+        model="gemini-4-neon", thought_level="low"
+    )
+
+    # /agy model reset clears both fields without probing.
+    reset_msg = await make_turn("/agy model reset", saved[-1])._plan(api, "t5")  # type: ignore[arg-type]
+    assert isinstance(reset_msg, str) and "Reset" in reset_msg
+    assert saved[-1] == _workflow.AcpAdapterPrefs()
+    assert probe.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_acp_permissions_card_shows_and_revokes_session_allow_all(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from agere.app_server._acp_children import _workflow
+    from agere.app_server._acp_children._permissions import SESSION_ALLOW_ALL_KEY
+    from agere.app_server._plugin_commands import PluginCommand, typed_command
+
+    command = PluginCommand(
+        command_id="agy:agy",
+        command="agy",
+        description="AGY",
+        revision="rev-1",
+        plan_mode="plan",
+        plan_subword="plan",
+        purposes=("plan", "review"),
+        adapter="agy",
+        program="agy",
+        arguments=("acp",),
+        display_name="AGY",
+        review_subword="review",
+    )
+    grants = {SESSION_ALLOW_ALL_KEY}
+
+    def turn(raw: str) -> _workflow.PlanningTurn:
+        typed = typed_command(raw, (command,))
+        assert typed is not None
+        return _workflow.PlanningTurn(
+            typed=typed,
+            workspace=tmp_path,
+            runner=None,
+            session_id="s1",
+            request=AsyncMock(),
+            current=lambda: True,
+            publish_progress=AsyncMock(),
+            session_allowed=grants,
+        )
+
+    card = turn("/agy permissions")._permissions_card()
+    assert "Session allow-all: enabled" in card
+    grant_id = _workflow._grant_id(SESSION_ALLOW_ALL_KEY)
+    assert grant_id in card
+    revoked = turn(f"/agy permissions revoke {grant_id}")._permissions_card()
+    assert "Removed" in revoked
+    assert grants == set()
+    assert "Session allow-all: off" in turn("/agy permissions")._permissions_card()
+
+
+@pytest.mark.asyncio
+async def test_acp_adapter_prefs_round_trip_and_reset_override(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agere.app_server._acp_children._workflow import AcpAdapterPrefs
+    from agere.app_server._unified_harness_backend_adapter import (
+        UnifiedHarnessBackendAdapter,
+    )
+    from agere.core.config.agere_schema import AgereConfigSchema
+    from agere.core.config.layers.default import DefaultConfigLayer
+    from agere.core.config.layers.user import UserConfigLayer
+    from agere.core.config.models import AcpAdapterConfig
+    from agere.core.config.orchestrator import ConfigOrchestrator, FieldMutation
+
+    config_file = tmp_path / "config.toml"
+    config_file.write_text('theme = "dark"\n', encoding="utf-8")
+
+    async def make_orchestrator() -> ConfigOrchestrator[AgereConfigSchema]:
+        user_layer = UserConfigLayer(path=config_file)
+        return await ConfigOrchestrator.create(
+            schema=AgereConfigSchema,
+            layers=[DefaultConfigLayer(schema=AgereConfigSchema), user_layer],
+            default_layer_resolver=lambda: user_layer,
+        )
+
+    orchestrator = await make_orchestrator()
+
+    stub = UnifiedHarnessBackendAdapter.__new__(UnifiedHarnessBackendAdapter)
+    stub._context = SimpleNamespace(config_orchestrator=orchestrator)  # type: ignore[assignment]
+    stub._acp_model_overrides = {}
+
+    warning = await stub._persist_acp_adapter_prefs(
+        "agy", AcpAdapterPrefs(model="claude-opus-5-5", thought_level="low")
+    )
+    assert warning is None
+    assert stub._acp_adapter_prefs("agy") == AcpAdapterPrefs(
+        model="claude-opus-5-5", thought_level="low"
+    )
+    reloaded = await make_orchestrator()
+    assert reloaded.config.theme == "dark"
+    assert reloaded.config.acp_adapters["agy"] == AcpAdapterConfig(
+        model="claude-opus-5-5", thought_level="low"
+    )
+
+    # Reset clears disk entry while retaining other settings.
+    assert await stub._persist_acp_adapter_prefs("agy", AcpAdapterPrefs()) is None
+    reloaded2 = await make_orchestrator()
+    assert reloaded2.config.theme == "dark"
+    assert "agy" not in reloaded2.config.acp_adapters
+
+    # Failed disk reset still overrides in-session prefs so old model does not leak back.
+    await stub._persist_acp_adapter_prefs(
+        "agy", AcpAdapterPrefs(model="claude-opus-5-5", thought_level="high")
+    )
+    orchestrator.mutate_field = AsyncMock(  # type: ignore[method-assign]
+        return_value=FieldMutation(
+            previous={}, failures=[PermissionError("read-only config")]
+        )
+    )
+    fail_warning = await stub._persist_acp_adapter_prefs("agy", AcpAdapterPrefs())
+    assert fail_warning is not None and "PermissionError" in fail_warning
+    assert stub._acp_adapter_prefs("agy") == AcpAdapterPrefs()

@@ -116,7 +116,7 @@ def test_registered_provider() -> None:
     assert views[0].model_dump(by_alias=True)["commandId"] == "alpha:first"
     assert (
         views[0].input_hint
-        == "<task> | plan <task> | review [scope] | ask <task> | implement <task> | permissions [reset | revoke <id>] | continue <task> | resume <task> | refine <task> | retry | reset | doctor"
+        == "<task> | plan <task> | review [scope] | ask <task> | implement <task> | model [refresh | reset] | permissions [reset | revoke <id>] | continue <task> | resume <task> | refine <task> | retry | reset | doctor"
     )
     assert [(view.name, view.command_id, view.revision) for view in views] == [
         ("alpha", "alpha:first", "rev-1"),
@@ -130,6 +130,254 @@ def test_registered_provider() -> None:
     )
     assert len(issues) == 1
     assert "gamma:third" in issues[0] and "alpha:first" in issues[0]
+
+
+def test_typed_command_parses_model_subcommands() -> None:
+    commands = _registered([("agy", "agy", "agy")])
+    bare = typed_command("/agy model", commands)
+    assert bare is not None and bare.action == "model" and bare.model_arg is None
+    assert bare.needs_runner is True
+    refresh = typed_command("/agy model refresh", commands)
+    assert refresh is not None and refresh.action == "model"
+    assert refresh.model_arg == "refresh" and refresh.needs_runner is True
+    reset = typed_command("/agy model reset", commands)
+    assert reset is not None and reset.action == "model"
+    assert reset.model_arg == "reset" and reset.needs_runner is False
+    named = typed_command("/agy model claude-opus-5-5", commands)
+    assert named is not None and named.action == "model"
+    assert named.model_arg == "claude-opus-5-5" and named.needs_runner is True
+
+
+def test_session_allow_all_enforces_option_a_guardrails(tmp_path: Path) -> None:
+    from agere.app_server._acp_children import PermissionRequest
+    from agere.app_server._acp_children._permissions import (
+        SESSION_ALLOW_ALL_KEY,
+        classify_with_grant,
+    )
+
+    # Benign metadata keys on execute remain eligible for session allow-all.
+    exec_meta = PermissionRequest(
+        "s",
+        "t1",
+        "run pytest",
+        (),
+        tool_kind="execute",
+        raw_input={
+            "CommandLine": "pytest -q",
+            "Cwd": str(tmp_path),
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run tests",
+        },
+    )
+    decision, grant = classify_with_grant(
+        exec_meta,
+        read_only=True,
+        auto_approve=False,
+        allowed_kinds=set(),
+        workspace=tmp_path,
+    )
+    assert decision == "ask"
+    assert grant is not None and grant.allow_session_all is True
+    assert (
+        classify_with_grant(
+            exec_meta,
+            read_only=True,
+            auto_approve=False,
+            allowed_kinds={SESSION_ALLOW_ALL_KEY},
+            workspace=tmp_path,
+        )[0]
+        == "allow"
+    )
+
+    # Unknown tool kind 'other' with safe inputs becomes eligible for session allow-all.
+    other_safe = PermissionRequest(
+        "s",
+        "t2",
+        "inspect symbols",
+        (),
+        tool_kind="other",
+        raw_input={"target": "src/app.py"},
+    )
+    assert (
+        classify_with_grant(
+            other_safe,
+            read_only=True,
+            auto_approve=False,
+            allowed_kinds={SESSION_ALLOW_ALL_KEY},
+            workspace=tmp_path,
+        )[0]
+        == "allow"
+    )
+
+    # Option A guardrails: mutations stay hard-denied, sensitive/outside paths still ask.
+    for mutating in ("edit", "delete", "move", "switch_mode"):
+        assert classify_with_grant(
+            PermissionRequest("s", "m", mutating, (), tool_kind=mutating),
+            read_only=True,
+            auto_approve=False,
+            allowed_kinds={SESSION_ALLOW_ALL_KEY},
+            workspace=tmp_path,
+        ) == ("deny", None)
+    for guarded in (
+        PermissionRequest(
+            "s",
+            "g1",
+            "cat env",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "python -c 'open(\".env\")'"},
+        ),
+        PermissionRequest(
+            "s",
+            "g2",
+            "outside",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "python ../outside.py"},
+        ),
+        PermissionRequest(
+            "s",
+            "g3",
+            "outside cwd",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "pytest", "cwd": ".."},
+        ),
+        PermissionRequest(
+            "s",
+            "g4",
+            "read env",
+            (),
+            tool_kind="read",
+            locations=(str(tmp_path / ".env"),),
+        ),
+        PermissionRequest(
+            "s",
+            "g5",
+            "unknown key",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "pytest", "unknown": True},
+        ),
+        PermissionRequest(
+            "s", "g6", "other env", (), tool_kind="other", raw_input={"path": ".env"}
+        ),
+        PermissionRequest(
+            "s",
+            "g7",
+            "redirect write",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "echo bad > src/app.py"},
+        ),
+        PermissionRequest(
+            "s",
+            "g8",
+            "redirect append",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "python gen.py >> out.txt"},
+        ),
+        PermissionRequest(
+            "s",
+            "g9",
+            "rm file",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "rm src/app.py"},
+        ),
+        PermissionRequest(
+            "s",
+            "g10",
+            "ps remove",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "Remove-Item src/app.py"},
+        ),
+        PermissionRequest(
+            "s",
+            "g11",
+            "ps set-content",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "Set-Content src/app.py x"},
+        ),
+        PermissionRequest(
+            "s",
+            "g12",
+            "git commit",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "git commit -m x"},
+        ),
+        PermissionRequest(
+            "s",
+            "g13",
+            "git checkout",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "git checkout -- src/app.py"},
+        ),
+        PermissionRequest(
+            "s",
+            "g14",
+            "sed inplace",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "sed -i s/a/b/ src/app.py"},
+        ),
+        PermissionRequest(
+            "s",
+            "g15",
+            "env glob",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "cat .env*"},
+        ),
+        PermissionRequest(
+            "s",
+            "g16",
+            "pem glob",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "cat *.pem"},
+        ),
+        PermissionRequest(
+            "s",
+            "g17",
+            "ssh key glob",
+            (),
+            tool_kind="execute",
+            raw_input={"command": "cat id_rsa*"},
+        ),
+    ):
+        assert classify_with_grant(
+            guarded,
+            read_only=True,
+            auto_approve=False,
+            allowed_kinds={SESSION_ALLOW_ALL_KEY},
+            workspace=tmp_path,
+        ) == ("ask", None), guarded.title
+
+    # Quoted `>` inside a search pattern stays allowed under session allow-all.
+    quoted_gt = PermissionRequest(
+        "s",
+        "ok-gt",
+        "search arrow",
+        (),
+        tool_kind="execute",
+        raw_input={"command": 'rg "a -> b" src/', "description": "Find arrows"},
+    )
+    assert (
+        classify_with_grant(
+            quoted_gt,
+            read_only=True,
+            auto_approve=False,
+            allowed_kinds={SESSION_ALLOW_ALL_KEY},
+            workspace=tmp_path,
+        )[0]
+        == "allow"
+    )
 
 
 def test_queue_revision() -> None:
@@ -718,7 +966,12 @@ async def test_execute_requires_explicit_command_and_known_working_directory(
         assert await handler(request(raw)) is None
         choose.assert_awaited_once()
         prompt = choose.await_args_list[0].kwargs
-        assert [opt["label"] for opt in prompt["options"]] == ["Allow once", "Deny"]
+        expected_labels = (
+            ["Allow once", "Allow all for this session", "Deny"]
+            if raw == {"command": "git status", "cwd": "sub"}
+            else ["Allow once", "Deny"]
+        )
+        assert [opt["label"] for opt in prompt["options"]] == expected_labels
         if (
             not isinstance(raw, dict)
             or "command" not in raw

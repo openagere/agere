@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from agere.core.config.layers.discovered import DiscoveredConfigLayer
     from agere.core.config.models import (
         THINKING_LEVELS,
+        AcpAdapterConfig,
         MCPHttp,
         MCPOAuth,
         MCPServer,
@@ -99,6 +100,7 @@ __all__ = [
     "DEFAULT_THEME",
     "MISSING_BACKING_STORE_DATA_FINGERPRINT",
     "THINKING_LEVELS",
+    "AcpAdapterConfig",
     "AddOperationPatch",
     "AgentProfileLayer",
     "AgereConfigSchema",
@@ -198,6 +200,7 @@ _MAPPING: dict[str, tuple[str, str]] = {
         "DiscoveredConfigLayer",
     ),
     "THINKING_LEVELS": ("agere.core.config.models", "THINKING_LEVELS"),
+    "AcpAdapterConfig": ("agere.core.config.models", "AcpAdapterConfig"),
     "MCPHttp": ("agere.core.config.models", "MCPHttp"),
     "MCPOAuth": ("agere.core.config.models", "MCPOAuth"),
     "MCPServer": ("agere.core.config.models", "MCPServer"),

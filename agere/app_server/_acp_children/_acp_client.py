@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 import os
@@ -98,6 +98,8 @@ class AcpLaunch:
     timeout_seconds: float | None = None
     probe_only: bool = False
     load_session_id: str | None = field(default=None, repr=False)
+    model: str | None = None
+    thought_level: str | None = None
     startup_timeout_seconds: float = 60.0
     idle_timeout_seconds: float = 180.0
     tool_idle_timeout_seconds: float = 600.0
@@ -133,6 +135,26 @@ class AcpUpdate:
 
 
 @dataclass(frozen=True, slots=True)
+class AcpSelectOption:
+    """One selectable option advertised by an ACP ``select`` config option."""
+
+    value: str
+    name: str
+    description: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AcpConfigChoice:
+    """One configurable ACP ``select`` option (such as model or thought level)."""
+
+    config_id: str
+    category: str
+    name: str
+    current_value: str
+    options: tuple[AcpSelectOption, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class AcpResult:
     """How one prompt ended."""
 
@@ -145,6 +167,9 @@ class AcpResult:
     permission_denials: int = 0
     completed_tools: int = 0
     usage: dict[str, int] | None = None
+    config_choices: tuple[AcpConfigChoice, ...] = ()
+    applied_model: str | None = None
+    applied_thought_level: str | None = None
 
 
 class AcpClientError(RuntimeError):
@@ -212,6 +237,74 @@ def _inherited_env() -> dict[str, str]:
         or key.lower() in _INHERITED_ENV_LOWER
         or key.startswith(_INHERITED_ENV_PREFIXES)
     }
+
+
+def _flatten_select_options(
+    options: Sequence[
+        schema.SessionConfigSelectOption | schema.SessionConfigSelectGroup
+    ],
+) -> tuple[AcpSelectOption, ...]:
+    items: list[AcpSelectOption] = []
+    for entry in options:
+        entries = (
+            entry.options
+            if isinstance(entry, schema.SessionConfigSelectGroup)
+            else [entry]
+        )
+        for item in entries:
+            if item.value:
+                items.append(
+                    AcpSelectOption(
+                        value=item.value,
+                        name=item.name or item.value,
+                        description=item.description,
+                    )
+                )
+    return tuple(items)
+
+
+def _extract_select_config_option(
+    config_options: list[
+        schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean
+    ]
+    | None,
+    category: str,
+) -> AcpConfigChoice | None:
+    matches = [
+        option
+        for option in config_options or ()
+        if isinstance(option, schema.SessionConfigOptionSelect)
+        and option.category == category
+        and option.id
+    ]
+    if len(matches) != 1:
+        return None
+    option = matches[0]
+    flattened = _flatten_select_options(option.options)
+    if not flattened:
+        return None
+    return AcpConfigChoice(
+        config_id=option.id,
+        category=category,
+        name=option.name or category,
+        current_value=option.current_value,
+        options=flattened,
+    )
+
+
+def _extract_configurable_choices(
+    config_options: list[
+        schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean
+    ]
+    | None,
+) -> tuple[AcpConfigChoice, ...]:
+    choices: list[AcpConfigChoice] = []
+    for category in ("model", "thought_level"):
+        if (
+            choice := _extract_select_config_option(config_options, category)
+        ) is not None:
+            choices.append(choice)
+    return tuple(choices)
 
 
 def _extract_mode_config_option(
@@ -335,6 +428,9 @@ class _HostClient(acp.Client):
         self.active_tools: dict[str, str] = {}
         self.finished_tools: set[str] = set()
         self.usage: dict[str, int] | None = None
+        self.config_choices: tuple[AcpConfigChoice, ...] = ()
+        self.applied_model: str | None = None
+        self.applied_thought_level: str | None = None
         self._delivery = asyncio.Lock()
 
     @property
@@ -730,6 +826,10 @@ async def run_prompt(
             completed_tools=client.completed_tools,
             permission_denials=client.permission_denials,
             usage={**(client.usage or {}), **(result.usage or {})} or None,
+            config_choices=result.config_choices or client.config_choices,
+            applied_model=result.applied_model or client.applied_model,
+            applied_thought_level=result.applied_thought_level
+            or client.applied_thought_level,
         )
     except (OSError, acp.RequestError, ValidationError, ValueError):
         stderr_tail = "\n".join(stderr_lines)
@@ -761,7 +861,7 @@ async def _configure_plan_mode(
     connection: _AcpConnection,
     session: schema.NewSessionResponse,
     plan_mode: str,
-) -> None:
+) -> list[schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean]:
     if not plan_mode:
         raise AcpClientError("The requested planning mode is unavailable.")
     config_id = _extract_mode_config_option(session.config_options, plan_mode)
@@ -777,7 +877,7 @@ async def _configure_plan_mode(
         ]
         if len(modes_by_id) != 1 or modes_by_id[0].current_value != plan_mode:
             raise AcpClientError("The requested planning mode is unavailable.")
-        return
+        return list(applied.config_options)
     modes = session.modes
     offered = [mode.id for mode in modes.available_modes] if modes is not None else []
     if offered.count(plan_mode) != 1:
@@ -785,6 +885,35 @@ async def _configure_plan_mode(
     # Set before the call: a drift notification can arrive while it runs.
     client.required_mode = plan_mode
     await connection.set_session_mode(session_id=session.session_id, mode_id=plan_mode)
+    return list(session.config_options or ())
+
+
+async def _configure_select_option(
+    connection: _AcpConnection,
+    session_id: str,
+    config_options: list[
+        schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean
+    ],
+    category: str,
+    desired_value: str,
+) -> tuple[
+    list[schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean], str
+]:
+    label = category.replace("_", " ")
+    choice = _extract_select_config_option(config_options, category)
+    if choice is None or desired_value not in {opt.value for opt in choice.options}:
+        raise AcpClientError(f"The requested {label} ({desired_value}) is unavailable.")
+    if choice.current_value == desired_value:
+        return config_options, desired_value
+    applied = await connection.set_config_option(
+        config_id=choice.config_id, session_id=session_id, value=desired_value
+    )
+    updated = [
+        option for option in applied.config_options if option.id == choice.config_id
+    ]
+    if len(updated) != 1 or updated[0].current_value != desired_value:
+        raise AcpClientError(f"The requested {label} ({desired_value}) is unavailable.")
+    return list(applied.config_options), desired_value
 
 
 def _request_error_result(
@@ -875,6 +1004,91 @@ async def _report_status(launch: AcpLaunch, text: str) -> None:
         await launch.on_status(text)
 
 
+def _record_current_choices(
+    client: _HostClient,
+    config_options: list[
+        schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean
+    ],
+) -> tuple[AcpConfigChoice, ...]:
+    choices = _extract_configurable_choices(config_options)
+    client.config_choices = choices
+    if client.applied_model is None:
+        model_choice = _extract_select_config_option(config_options, "model")
+        client.applied_model = (
+            model_choice.current_value if model_choice is not None else None
+        )
+    if client.applied_thought_level is None:
+        thought_choice = _extract_select_config_option(config_options, "thought_level")
+        client.applied_thought_level = (
+            thought_choice.current_value if thought_choice is not None else None
+        )
+    return choices
+
+
+def _probe_result(
+    client: _HostClient,
+    launch: AcpLaunch,
+    initialized: schema.InitializeResponse,
+    plan_mode: str | None,
+    config_options: list[
+        schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean
+    ],
+) -> AcpResult:
+    agent_caps = initialized.agent_capabilities
+    choices = _record_current_choices(client, config_options)
+    model_choice = _extract_select_config_option(config_options, "model")
+    thought_choice = _extract_select_config_option(config_options, "thought_level")
+    info = initialized.agent_info
+    name = f"{info.name} {info.version}" if info else launch.provider
+    lines = [
+        f"**{name}** · ACP {initialized.protocol_version}",
+        "",
+        f"- Session opened in {launch.cwd}",
+        f"- Confirmed mode: {plan_mode}",
+        f"- Session loading advertised: {bool(agent_caps and agent_caps.load_session)}",
+    ]
+    if model_choice is not None:
+        lines.append(
+            f"- Adapter default model: {model_choice.current_value} ({len(model_choice.options)} available)"
+        )
+    if thought_choice is not None:
+        lines.append(
+            f"- Adapter default thinking level: {thought_choice.current_value} ({len(thought_choice.options)} available)"
+        )
+    return AcpResult(
+        status="completed",
+        text="\n".join(lines),
+        config_choices=choices,
+        applied_model=client.applied_model,
+        applied_thought_level=client.applied_thought_level,
+    )
+
+
+async def _apply_launch_choices(
+    client: _HostClient,
+    connection: _AcpConnection,
+    session_id: str,
+    launch: AcpLaunch,
+    config_options: list[
+        schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean
+    ],
+) -> list[schema.SessionConfigOptionSelect | schema.SessionConfigOptionBoolean]:
+    if launch.model is not None:
+        config_options, client.applied_model = await _configure_select_option(
+            connection, session_id, config_options, "model", launch.model
+        )
+    if launch.thought_level is not None:
+        config_options, client.applied_thought_level = await _configure_select_option(
+            connection,
+            session_id,
+            config_options,
+            "thought_level",
+            launch.thought_level,
+        )
+    _record_current_choices(client, config_options)
+    return config_options
+
+
 async def _prompt(
     client: _HostClient,
     connection: _AcpConnection,
@@ -913,24 +1127,22 @@ async def _prompt(
         if not session.session_id.strip():
             raise AcpClientError("Missing ACP session identity.")
         client.session_id = session.session_id
+        current_config_options = list(session.config_options or ())
         if plan_mode is not None:
-            await _configure_plan_mode(client, connection, session, plan_mode)
+            current_config_options = await _configure_plan_mode(
+                client, connection, session, plan_mode
+            )
         if cancel is not None and cancel.is_set():
             return AcpResult(status="cancelled")
         if client.error:
             raise AcpClientError(client.error)
         if launch.probe_only:
-            info = initialized.agent_info
-            name = f"{info.name} {info.version}" if info else launch.provider
-            return AcpResult(
-                status="completed",
-                text=(
-                    f"**{name}** · ACP {initialized.protocol_version}\n\n"
-                    f"- Session opened in {launch.cwd}\n"
-                    f"- Confirmed mode: {plan_mode}\n"
-                    f"- Session loading advertised: {bool(agent_caps and agent_caps.load_session)}"
-                ),
+            return _probe_result(
+                client, launch, initialized, plan_mode, current_config_options
             )
+        current_config_options = await _apply_launch_choices(
+            client, connection, session.session_id, launch, current_config_options
+        )
         client.accepting = True
         client.started_prompt = True
         client.touch_activity()
@@ -1118,8 +1330,10 @@ async def _until_cancelled(
 
 __all__ = [
     "AcpClientError",
+    "AcpConfigChoice",
     "AcpLaunch",
     "AcpResult",
+    "AcpSelectOption",
     "AcpUpdate",
     "OnPermission",
     "OnStatus",

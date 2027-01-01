@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from pathlib import Path
 import re
@@ -20,6 +20,7 @@ from agere.core.tools.builtins.web_fetch import ValidatedUrl, parse_and_validate
 from agere.core.tools.utils import DEFAULT_SENSITIVE_PATTERNS, matches_sensitive_pattern
 from agere.utils.platform import is_windows
 
+SESSION_ALLOW_ALL_KEY = "session:allow_all"
 _MAX_SESSION_COMMANDS = 128
 _COMMAND_FIELDS = frozenset({"command", "cmd", "CommandLine", "command_line"})
 _CWD_FIELDS = frozenset({
@@ -28,6 +29,61 @@ _CWD_FIELDS = frozenset({
     "working_directory",
     "workingDirectory",
     "Cwd",
+})
+_BENIGN_EXECUTE_META_FIELDS = frozenset({
+    "description",
+    "toolSummary",
+    "tool_summary",
+    "WaitMsBeforeAsync",
+    "wait_ms_before_async",
+    "timeout",
+    "timeout_seconds",
+    "SafeToAutoRun",
+    "safe_to_auto_run",
+})
+_COMPOUND_OPERATOR_SPLIT_RE = re.compile(r"[|;&(){}<\r\n]+")
+_EMBEDDED_SENSITIVE_SPLIT_RE = re.compile(r"[\s='\",;:()\[\]{}]+")
+_MUTATING_SHELL_COMMANDS = frozenset({
+    "ac",
+    "add-content",
+    "chgrp",
+    "chmod",
+    "chown",
+    "clc",
+    "clear-content",
+    "copy",
+    "copy-item",
+    "cp",
+    "cpi",
+    "dd",
+    "del",
+    "erase",
+    "install",
+    "ln",
+    "md",
+    "mi",
+    "mkdir",
+    "mktemp",
+    "move",
+    "move-item",
+    "mv",
+    "new-item",
+    "ni",
+    "out-file",
+    "patch",
+    "remove-item",
+    "rename-item",
+    "ri",
+    "rm",
+    "rmdir",
+    "rni",
+    "robocopy",
+    "sc",
+    "set-content",
+    "tee",
+    "touch",
+    "truncate",
+    "xcopy",
 })
 _MUTATING_TOOL_KINDS = frozenset({"edit", "delete", "move", "switch_mode"})
 _MIN_GIT_TOKENS = 2
@@ -266,6 +322,134 @@ def explicit_command(raw: object) -> str | None:
     if not isinstance(command, str) or not command.strip():
         return None
     return command
+
+
+def _extract_execute_command_for_display(raw: object) -> str | None:
+    """Return a command string when only command, cwd, and benign display/timeout keys exist."""
+    if isinstance(raw, str):
+        return raw if raw.strip() else None
+    if not isinstance(raw, dict):
+        return None
+    if raw.keys() - _COMMAND_FIELDS - _CWD_FIELDS - _BENIGN_EXECUTE_META_FIELDS:
+        return None
+    commands = _COMMAND_FIELDS.intersection(raw)
+    directories = _CWD_FIELDS.intersection(raw)
+    if len(commands) != 1 or len(directories) > 1:
+        return None
+    command = raw[next(iter(commands))]
+    if not isinstance(command, str) or not command.strip():
+        return None
+    return command
+
+
+def display_command(raw: object) -> str | None:
+    """Return an explicit command for user display, allowing benign metadata keys."""
+    return explicit_command(raw) or _extract_execute_command_for_display(raw)
+
+
+def _extract_execute_command_for_session_all(
+    raw: object, workspace: Path, patterns: list[str]
+) -> str | None:
+    command = _extract_execute_command_for_display(raw)
+    if command is None:
+        return None
+    if isinstance(raw, dict):
+        for key in _CWD_FIELDS.intersection(raw):
+            cwd_val = raw[key]
+            if not isinstance(cwd_val, str) or not _is_safe_path(
+                cwd_val, workspace, patterns
+            ):
+                return None
+        for key in _BENIGN_EXECUTE_META_FIELDS.intersection(raw):
+            val = raw[key]
+            if val is not None and not isinstance(val, (str, int, float, bool)):
+                return None
+            if isinstance(val, str) and not _string_value_safe(
+                val, workspace, patterns
+            ):
+                return None
+    return command
+
+
+def _has_output_redirection(command: str) -> bool:
+    """Return True when an unquoted ``>`` appears anywhere in ``command``."""
+    quote: str | None = None
+    escaped = False
+    for ch in command:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+        elif ch == ">":
+            return True
+    return False
+
+
+def _token_fragments_safe(token: str, workspace: Path, patterns: list[str]) -> bool:
+    if not _string_value_safe(token, workspace, patterns):
+        return False
+    return all(
+        _string_value_safe(fragment, workspace, patterns)
+        for fragment in _EMBEDDED_SENSITIVE_SPLIT_RE.split(token)
+        if fragment
+    )
+
+
+def _segment_safe_for_session_all(
+    segment: str, workspace: Path, patterns: list[str]
+) -> bool:
+    try:
+        raw_tokens = shlex.split(segment, posix=not is_windows())
+    except ValueError:
+        raw_tokens = segment.split()
+    if not raw_tokens:
+        return True
+    tokens = [_strip_quotes(tok) for tok in raw_tokens]
+    cmd = tokens[0].lower().removesuffix(".exe")
+    args = tokens[1:]
+    if cmd in _MUTATING_SHELL_COMMANDS:
+        return False
+    if cmd == "git" and (
+        not _is_safe_git_command(tokens)
+        or git_repository_requires_approval(tokens, cwd=workspace)
+    ):
+        return False
+    policy = analyze_shell_command_policy([cmd, *args])
+    if policy.requires_approval or not _option_paths_safe(
+        policy.option_path_values, workspace, patterns
+    ):
+        return False
+    return all(
+        _operand_is_safe(tok, workspace, patterns, cmd=cmd)
+        and _token_fragments_safe(tok, workspace, patterns)
+        for tok in tokens
+    )
+
+
+def _command_tokens_within_workspace_and_nonsensitive(
+    command: str, workspace: Path, patterns: list[str]
+) -> bool:
+    if any(ch in command for ch in "\r\n\x00\x0b\x0c") or _has_output_redirection(
+        command
+    ):
+        return False
+    segments = [
+        part.strip()
+        for part in _COMPOUND_OPERATOR_SPLIT_RE.split(command)
+        if part.strip()
+    ]
+    return bool(segments) and all(
+        _segment_safe_for_session_all(segment, workspace, patterns)
+        for segment in segments
+    )
 
 
 def _verified_command(raw: object, workspace: Path) -> str | None:
@@ -619,15 +803,26 @@ def extract_input_paths(raw_input: object) -> tuple[str, ...]:
     return tuple(extracted)
 
 
+_SENSITIVE_GLOB_MARKERS = (
+    "env",
+    "pem",
+    "key",
+    "id_rsa",
+    "id_ed25519",
+    ".ssh",
+    ".aws",
+    ".npmrc",
+    ".netrc",
+)
+
+
 def _string_value_safe(
     value: str, workspace: Path, sensitive_patterns: list[str]
 ) -> bool:
     lowered = value.lower()
     if any(char in value for char in "*?[]") and (
         _looks_like_path(value)
-        or "env" in lowered
-        or "pem" in lowered
-        or "key" in lowered
+        or any(marker in lowered for marker in _SENSITIVE_GLOB_MARKERS)
     ):
         return False
     if _looks_like_path(value):
@@ -671,13 +866,20 @@ class SessionGrant:
     key: str
     reader: str | None = None
     origin: str | None = None
+    allow_session_all: bool = False
+
+    @property
+    def is_session_all_only(self) -> bool:
+        return self.key == SESSION_ALLOW_ALL_KEY
 
     @property
     def task_key(self) -> str:
         return self.origin or self.reader or self.key
 
     @property
-    def denial(self) -> str:
+    def denial(self) -> str | None:
+        if self.is_session_all_only:
+            return None
         return "deny:" + (self.origin or self.key)
 
 
@@ -742,6 +944,60 @@ def fetch_target(request: PermissionRequest) -> str:
     return target.origin + urlsplit(target.url).path
 
 
+def _resolve_session_grant(
+    request: PermissionRequest,
+    kind: str,
+    workspace: Path,
+    patterns: list[str],
+    *,
+    locations_safe: bool,
+) -> SessionGrant | None:
+    if not locations_safe:
+        return None
+    grant: SessionGrant | None = None
+    if kind == "execute":
+        narrow = _command_grant(request, workspace, patterns)
+        if narrow is not None:
+            grant = replace(narrow, allow_session_all=True)
+        else:
+            cmd_text = _extract_execute_command_for_session_all(
+                request.raw_input, workspace, patterns
+            )
+            if (
+                cmd_text is not None
+                and _command_tokens_within_workspace_and_nonsensitive(
+                    cmd_text, workspace, patterns
+                )
+            ):
+                grant = SessionGrant(SESSION_ALLOW_ALL_KEY, allow_session_all=True)
+    elif kind == "fetch":
+        target = _validated_fetch_url(request)
+        if target and _raw_input_strings_safe(
+            request.raw_input if isinstance(request.raw_input, dict) else None,
+            workspace,
+            patterns,
+            skip_keys=frozenset({"url"}),
+        ):
+            grant = SessionGrant("fetch", origin=target.origin, allow_session_all=True)
+    else:
+        raw = request.raw_input
+        cwd_ok = not isinstance(raw, dict) or all(
+            isinstance(raw[key], str) and _is_safe_path(raw[key], workspace, patterns)
+            for key in _CWD_FIELDS.intersection(raw)
+        )
+        if cwd_ok and _raw_input_strings_safe(raw, workspace, patterns):
+            grant = SessionGrant(SESSION_ALLOW_ALL_KEY, allow_session_all=True)
+    return grant
+
+
+def _grant_allows(grant: SessionGrant | None, allowed_kinds: set[str]) -> bool:
+    if grant is None:
+        return False
+    if grant.key in allowed_kinds or grant.task_key in allowed_kinds:
+        return True
+    return grant.allow_session_all and SESSION_ALLOW_ALL_KEY in allowed_kinds
+
+
 def classify_with_grant(
     request: PermissionRequest,
     *,
@@ -756,7 +1012,7 @@ def classify_with_grant(
     if read_only and kind in _MUTATING_TOOL_KINDS:
         return "deny", None
     paths = request.locations
-    if kind in {"read", "search"}:
+    if kind in {"read", "search", "other"}:
         paths += extract_input_paths(request.raw_input)
     locations_safe = _locations_safe(paths, workspace, patterns)
     if kind in {"read", "search", "think"}:
@@ -769,29 +1025,14 @@ def classify_with_grant(
             )
         )
         return ("allow" if safe else "ask"), None
-    grant = None
-    if kind == "execute":
-        if _is_safe_readonly_command(request, workspace, patterns):
-            return "allow", None
-        if locations_safe:
-            grant = _command_grant(request, workspace, patterns)
-    elif (
-        kind == "fetch"
-        and locations_safe
-        and (target := _validated_fetch_url(request))
-        and _raw_input_strings_safe(
-            request.raw_input if isinstance(request.raw_input, dict) else None,
-            workspace,
-            patterns,
-            skip_keys=frozenset({"url"}),
-        )
-    ):
-        grant = SessionGrant("fetch", origin=target.origin)
-    if grant and grant.denial in allowed_kinds:
+    if kind == "execute" and _is_safe_readonly_command(request, workspace, patterns):
+        return "allow", None
+    grant = _resolve_session_grant(
+        request, kind, workspace, patterns, locations_safe=locations_safe
+    )
+    if grant and grant.denial and grant.denial in allowed_kinds:
         return "deny", None
-    if (grant and (grant.key in allowed_kinds or grant.task_key in allowed_kinds)) or (
-        not read_only and auto_approve
-    ):
+    if _grant_allows(grant, allowed_kinds) or (not read_only and auto_approve):
         return "allow", None
     if grant and len(allowed_kinds) >= _MAX_SESSION_COMMANDS:
         grant = None

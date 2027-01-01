@@ -69,12 +69,19 @@ class TypedCommand:
         "revoke",
         "reset",
         "doctor",
+        "model",
     ] = "auto"
     grant_id: str | None = None
+    model_arg: str | None = None
 
     @property
     def needs_runner(self) -> bool:
-        return bool(self.task or self.review or self.action in {"doctor", "retry"})
+        return bool(
+            self.task
+            or self.review
+            or self.action in {"doctor", "retry"}
+            or (self.action == "model" and self.model_arg != "reset")
+        )
 
 
 def plugin_commands(
@@ -148,6 +155,7 @@ def command_views(commands: Sequence[PluginCommand]) -> list[CommandView]:
         hints.extend([
             "ask <task>",
             "implement <task>",
+            "model [refresh | reset]",
             "permissions [reset | revoke <id>]",
             "continue <task>",
             "resume <task>",
@@ -166,6 +174,17 @@ def command_views(commands: Sequence[PluginCommand]) -> list[CommandView]:
             )
         )
     return views
+
+
+def _action_subcommand(
+    command: PluginCommand, word: str, after: str
+) -> TypedCommand | None:
+    match word:
+        case "reset" | "doctor" | "retry" if not after:
+            return TypedCommand(command, False, "", action=word)
+        case "ask" | "implement" | "continue" | "resume" | "refine":
+            return TypedCommand(command, False, after.strip(), action=word)
+    return None
 
 
 def _permission_command(command: PluginCommand, arguments: str) -> TypedCommand:
@@ -213,11 +232,12 @@ def typed_command(
     after = word_parts[1] if len(word_parts) > 1 else ""
     if word == "permissions":
         return _permission_command(command, after)
-    match word:
-        case "reset" | "doctor" | "retry" if not after:
-            return TypedCommand(command, False, "", action=word)
-        case "ask" | "implement" | "continue" | "resume" | "refine":
-            return TypedCommand(command, False, after.strip(), action=word)
+    if word == "model":
+        return TypedCommand(
+            command, False, "", action="model", model_arg=after.strip() or None
+        )
+    if subcommand := _action_subcommand(command, word, after):
+        return subcommand
     if command.plan_subword is not None and word == command.plan_subword:
         plan = True
         rest = after.strip()

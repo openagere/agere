@@ -56,6 +56,7 @@ from agere.core.config.harness_files import get_harness_files_manager
 from agere.core.config.models import (
     ACTIVE_MODEL_SELECTOR,
     THINKING_LEVELS,
+    AcpAdapterConfig,
     MCPServer,
     MissingAPIKeyError,
     ModelConfig,
@@ -986,6 +987,13 @@ class AgereConfigSchema(ConfigSchema):
             "Names of installed plugins to disable. A disabled plugin stays"
             " installed but contributes nothing to sessions. The highest config"
             " layer that lists a plugin here or in 'enabled_plugins' decides it."
+        ),
+    )
+    acp_adapters: Annotated[dict[str, AcpAdapterConfig], WithDeepMerge()] = Field(
+        default_factory=dict,
+        description=(
+            "Per-adapter user preferences for ACP execution plugins (keyed by"
+            " adapter name such as 'agy'), storing preferred model and thinking level."
         ),
     )
     experimental_enable_bash_descriptions: Annotated[bool, WithReplaceMerge()] = Field(

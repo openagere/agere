@@ -20,8 +20,9 @@
 - `/agy resume <task>` 请求适配器加载上一会话。只使用本次 Agere 会话中适配器返回的 ID，支持 `session/load` 且重新确认只读模式后才发送任务。回放消息不重复计入答复。若不支持恢复或会话失效，可用 `/agy continue <task>` 追问。
 - `/agy refine <task>` 使用公开问答和新约束调整计划，修改前再次展示实施选项。
 - `/agy retry` 在新只读会话中重试最近一次失败或未完成的请求。连续失败时保留原始问题和追问上下文，重试提示仅在内存中保存，最多 64 KiB。重试不恢复任务级授权，也不重复实施。自动复审的重试只返回审查结果，不覆盖普通问答上下文或恢复 ID。
-- `/agy doctor` 连接启动器并验证协议、创建会话和切换只读模式，同时显示原生实施模型可用性。不会发送任务或发起交互登录。
-- `/agy permissions` 列出会话授权与拒绝记录，`/agy permissions revoke <id>` 撤销一条决定，`/agy permissions reset` 清除授权。`/agy reset` 同时清除续问上下文、恢复 ID 和重试提示。已有会话历史保持原样。
+- `/agy doctor` 连接启动器并验证协议、创建会话和切换只读模式，同时显示原生实施模型可用性及适配器模型/思考深度信息。不会发送任务或发起交互登录。
+- `/agy model [refresh | reset | <model>]` 通过 ACP 1.0 `configOptions` 探测适配器支持的模型与思考深度（`model` / `thought_level`），并弹出原生多 Tab 选择器（`hideOther=true`）；选定后在当前会话立即生效并持久化到 `~/.agere/config.toml` 的 `[acp_adapters.<adapter>]`，后续 `/agy`、`/agy plan`、`/agy review`、`/agy resume` 与自动复审都会应用该配置。结果按 `(adapter, runner)` 缓存，`refresh` 强制重新探测，`reset` 恢复适配器默认值。
+- `/agy permissions` 列出会话授权（含 `Session allow-all` 状态）与拒绝记录，`/agy permissions revoke <id>` 撤销一条决定，`/agy permissions reset` 清除授权。`/agy reset` 同时清除续问上下文、恢复 ID 和重试提示。已有会话历史保持原样。
 
 ## 一次确认的两种范围
 
@@ -36,7 +37,7 @@
 
 只有当前任务的有效阻塞报告才能触发已授权的修复。取消、部分完成、证据不足、权限被拒、报告无效或任务已被其他工作取代时停止。手动确认实施或修复后、自动修复和后续复审开始前，宿主都会重新解析启动器。启动器路径发生变化、不可用，或工作区、插件版本发生变化时，停止旧任务的交接。重启后不会自动恢复执行。
 
-工具审批可选 **Allow once** 或 **Deny**。针对可记忆的请求，还可以选择以下范围。
+工具审批可选 **Allow once** 或 **Deny**。对于工作区内符合非写策略的请求（普通命令、网页抓取、其他只读工具），始终提供 **Allow all for this session**（只选一次，本会话后续符合条件的工作区内非写请求全部自动放行，但写操作仍然硬拒绝，敏感文件与工作区外路径仍保持拦截，显式 **Deny for session** 优先）。宿主对子进程依然只发送 `allow_once` / `reject_once`，不会在子进程里留下失控的永久授权。针对可记忆的细粒度请求，还可以选择以下范围。
 
 - **Allow for this task** 覆盖本任务的规划与后续复审，授权同一读取程序或同一网站。下个任务重新询问。
 - **Allow this site for session** 按协议、主机和实际端口限定。任务授权、会话授权和拒绝记录都忽略域名大小写，省略默认端口和显式指定默认端口（HTTP 80、HTTPS 443）视为同一网站。不同协议、子域名和非默认端口分别处理。

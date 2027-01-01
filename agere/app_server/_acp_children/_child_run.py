@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from agere.app_server._acp_children._acp_client import (
+    AcpConfigChoice,
     AcpLaunch,
     AcpUpdate,
     OnPermission,
@@ -60,6 +61,9 @@ class ChildTurnResult:
     completed_tools: int = 0
     resumable_id: str | None = None
     usage: dict[str, int] | None = None
+    config_choices: tuple[AcpConfigChoice, ...] = ()
+    applied_model: str | None = None
+    applied_thought_level: str | None = None
 
 
 async def run_acp_child(
@@ -112,6 +116,9 @@ async def run_acp_child(
                 tool_calls=result.tool_calls,
                 permission_denials=result.permission_denials,
                 usage=result.usage,
+                config_choices=result.config_choices,
+                applied_model=result.applied_model,
+                applied_thought_level=result.applied_thought_level,
             )
         if result.status == "partial":
             note = "\n\nPartial answer: the adapter reached its request limit."
@@ -126,6 +133,9 @@ async def run_acp_child(
                 tool_calls=result.tool_calls,
                 permission_denials=result.permission_denials,
                 usage=result.usage,
+                config_choices=result.config_choices,
+                applied_model=result.applied_model,
+                applied_thought_level=result.applied_thought_level,
             )
         if result.status != "completed" or not text.strip():
             reason = result.error or "External prompt returned no answer"
@@ -136,6 +146,9 @@ async def run_acp_child(
                 tool_calls=result.tool_calls,
                 permission_denials=result.permission_denials,
                 usage=result.usage,
+                config_choices=result.config_choices,
+                applied_model=result.applied_model,
+                applied_thought_level=result.applied_thought_level,
             )
         await api.end(turn_id, "")
         finished = True
@@ -148,6 +161,9 @@ async def run_acp_child(
             tool_calls=result.tool_calls,
             permission_denials=result.permission_denials,
             usage=result.usage,
+            config_choices=result.config_choices,
+            applied_model=result.applied_model,
+            applied_thought_level=result.applied_thought_level,
         )
     finally:
         if not finished:

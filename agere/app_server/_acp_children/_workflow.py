@@ -17,6 +17,7 @@ from uuid import uuid4
 from acp import schema
 
 from agere.app_server._acp_children._acp_client import (
+    AcpConfigChoice,
     AcpLaunch,
     OnAuthenticate,
     PermissionRequest,
@@ -40,10 +41,11 @@ from agere.app_server._acp_children._handoff import (
     review_scope,
 )
 from agere.app_server._acp_children._permissions import (
+    SESSION_ALLOW_ALL_KEY,
     SessionGrant,
     classify_with_grant,
     command_directory,
-    explicit_command,
+    display_command,
     extract_input_paths,
     fetch_target,
 )
@@ -59,6 +61,7 @@ from agere_local_harness.session_api.app_server.session.procedures import (
     ExternalTurnResultResponse,
 )
 
+_MIN_PICKER_OPTIONS = 2
 _MAX_CONFIRMATION_BYTES = 16_384
 _MAX_REVIEW_CONFIRMATION_BYTES = 65_536
 _MAX_QUESTION_TARGET_CHARS = 120
@@ -90,6 +93,8 @@ _PUBLIC_ERROR_PREFIXES = (
     "The adapter timed out while running ",
     "The adapter exceeded the ",
     "The adapter did not answer within ",
+    "The requested model ",
+    "The requested thought level ",
     "Prompt stopped: ",
 )
 
@@ -237,7 +242,7 @@ def _format_permission_question(provider_label: str, request: PermissionRequest)
 
 def _permission_target(request: PermissionRequest) -> str:
     if request.tool_kind == "execute":
-        return explicit_command(request.raw_input) or ""
+        return display_command(request.raw_input) or ""
     if request.tool_kind == "fetch":
         return fetch_target(request) or "unverified URL"
     paths = tuple(
@@ -298,6 +303,44 @@ def _is_readonly_analysis_task(task: str) -> bool:
     return not _WRITE_ACTION_RE.search(cleaned)
 
 
+async def _choose_multi(
+    api: SessionApiChildTurn,
+    turn_id: str,
+    *,
+    call_id: str,
+    questions: Sequence[dict[str, Any]],
+    footer_note: str | None = None,
+) -> list[str] | None:
+    valid_by_question: list[tuple[str, set[str]]] = [
+        (str(q["question"]), {str(opt["label"]) for opt in q["options"]})
+        for q in questions
+    ]
+    payload: dict[str, Any] = {
+        "questions": [
+            {**q, "header": str(q.get("header", ""))[:20], "hideOther": True}
+            for q in questions
+        ]
+    }
+    if footer_note:
+        payload["footerNote"] = footer_note
+    reply = await api.tool(
+        turn_id, call_id=call_id, name="ask_user_question", arguments=payload
+    )
+    if reply.is_error:
+        raise ValueError("Native confirmation unavailable")
+    result = UserQuestionResult.model_validate_json(reply.content)
+    if result.cancelled or len(result.answers) != len(valid_by_question):
+        return None
+    by_question = {ans.question: ans for ans in result.answers if not ans.is_other}
+    selected: list[str] = []
+    for q_text, valid_labels in valid_by_question:
+        ans = by_question.get(q_text)
+        if ans is None or ans.answer not in valid_labels:
+            return None
+        selected.append(ans.answer)
+    return selected
+
+
 async def _choose(
     api: SessionApiChildTurn,
     turn_id: str,
@@ -309,35 +352,21 @@ async def _choose(
     header: str = "",
     footer_note: str | None = None,
 ) -> str | None:
-    valid_labels = {str(opt["label"]) for opt in options}
-    payload: dict[str, Any] = {
-        "questions": [
+    answers = await _choose_multi(
+        api,
+        turn_id,
+        call_id=call_id,
+        questions=[
             {
                 "question": question,
                 "context": context,
-                "header": header[:20],
-                "hideOther": True,
+                "header": header,
                 "options": list(options),
             }
-        ]
-    }
-    if footer_note:
-        payload["footerNote"] = footer_note
-    reply = await api.tool(
-        turn_id, call_id=call_id, name="ask_user_question", arguments=payload
+        ],
+        footer_note=footer_note,
     )
-    if reply.is_error:
-        raise ValueError("Native confirmation unavailable")
-    result = UserQuestionResult.model_validate_json(reply.content)
-    if (
-        not result.cancelled
-        and len(result.answers) == 1
-        and not result.answers[0].is_other
-        and result.answers[0].answer in valid_labels
-        and result.answers[0].question == question
-    ):
-        return result.answers[0].answer
-    return None
+    return answers[0] if answers is not None else None
 
 
 def _authentication_handler(
@@ -371,24 +400,28 @@ def _grant_id(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
-def _grant_choices(grant: SessionGrant | None) -> dict[str, tuple[str, str]]:
+def _grant_choices(
+    grant: SessionGrant | None, provider_label: str = "ACP"
+) -> dict[str, tuple[str, str]]:
     if grant is None:
         return {}
-    target = grant.origin or grant.task_key.removeprefix("reader:")
-    choices = {
-        "Allow for this task": (
-            f"Allow eligible reads by {target} through this task's reviews only. Recheck every request.",
-            grant.task_key,
+    choices: dict[str, tuple[str, str]] = {}
+    if grant.allow_session_all:
+        choices[_ALLOW_SESSION_LABEL] = (
+            f"Approve this and future non-mutating workspace requests from {provider_label} in this session. Writes and sensitive files stay guarded.",
+            SESSION_ALLOW_ALL_KEY,
         )
-    }
+    if grant.is_session_all_only:
+        return choices
+    target = grant.origin or grant.task_key.removeprefix("reader:")
+    choices["Allow for this task"] = (
+        f"Allow eligible reads by {target} through this task's reviews only. Recheck every request.",
+        grant.task_key,
+    )
     if grant.origin:
         choices["Allow this site for session"] = (
             f"Allow web fetches from {target} only until reset or session close.",
             grant.origin,
-        )
-        choices[_ALLOW_SESSION_LABEL] = (
-            "Allow all eligible web fetches for this plugin and workspace until reset or session close.",
-            grant.key,
         )
     else:
         choices[_ALLOW_COMMAND_LABEL] = (
@@ -400,12 +433,13 @@ def _grant_choices(grant: SessionGrant | None) -> dict[str, tuple[str, str]]:
                 f"Allow read-only {target} commands after checking paths and options each time.",
                 grant.reader,
             )
-    choices["Deny for session"] = (
-        f"Reject further requests to {target}."
-        if grant.origin
-        else "Reject this exact command and arguments.",
-        grant.denial,
-    )
+    if grant.denial:
+        choices["Deny for session"] = (
+            f"Reject further requests to {target}."
+            if grant.origin
+            else "Reject this exact command and arguments.",
+            grant.denial,
+        )
     return choices
 
 
@@ -448,13 +482,13 @@ def _make_permission_handler(
                 return once
             if on_prompted is not None:
                 on_prompted()
-            choices = _grant_choices(grant)
+            choices = _grant_choices(grant, provider_label)
             options: list[dict[str, Any]] = [
                 {
                     "label": "Allow once",
                     "description": "Approve this single tool request.",
                     "recommended": request.tool_kind != "execute"
-                    or explicit_command(request.raw_input) is not None,
+                    or display_command(request.raw_input) is not None,
                 },
                 *(
                     {"label": label, "description": detail}
@@ -536,16 +570,30 @@ def _build_direct_prompt(
     )
 
 
-def _usage_card(typed: TypedCommand, workspace: Path) -> str:
+def _usage_card(
+    typed: TypedCommand, workspace: Path, adapter_prefs: AcpAdapterPrefs | None = None
+) -> str:
     command = typed.command
     label = _provider_label(command)
     runner, error = resolve_runner_status(command, workspace)
     status = f"Ready (`{runner}`)" if runner is not None else f"Unavailable ({error})"
+    model_label = (
+        f"`{adapter_prefs.model}`"
+        if adapter_prefs and adapter_prefs.model
+        else "adapter default"
+    )
+    thought_label = (
+        f"`{adapter_prefs.thought_level}`"
+        if adapter_prefs and adapter_prefs.thought_level
+        else "adapter default"
+    )
     lines = [
         f"**{label}** ACP Integration",
         "",
         f"- **Launcher**: {status}",
         f"- **Mode**: `{command.plan_mode or 'read-only'}` (direct workspace access)",
+        f"- **Model**: {model_label}",
+        f"- **Thinking level**: {thought_label}",
         "",
         "**Usage**",
         f"- `/{command.command} <task>` — Run {label} directly in the workspace (read-only)",
@@ -553,6 +601,7 @@ def _usage_card(typed: TypedCommand, workspace: Path) -> str:
     lines.extend([
         f"- `/{command.command} ask <task>` — Answer without an implementation prompt",
         f"- `/{command.command} implement <task>` — Plan and offer implementation options",
+        f"- `/{command.command} model [refresh | reset]` — Choose model and thinking level",
         f"- `/{command.command} continue <task>` — Ask about recent public ACP replies in this session",
         f"- `/{command.command} resume <task>` — Load the adapter's last session in read-only mode",
         f"- `/{command.command} refine <task>` — Revise the previous plan before choosing implementation",
@@ -570,6 +619,22 @@ def _usage_card(typed: TypedCommand, workspace: Path) -> str:
             f"- `/{command.command} {command.review_subword} [scope]` — Read-only code review (defaults to diff vs `main`)"
         )
     return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class AcpAdapterPrefs:
+    """User-selected model and thinking level for one ACP adapter."""
+
+    model: str | None = None
+    thought_level: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AcpConfigCacheEntry:
+    """Cached ACP ``configOptions`` choices for one resolved launcher path."""
+
+    runner: Path
+    choices: tuple[AcpConfigChoice, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -644,6 +709,9 @@ class PlanningTurn:
     session_allowed: set[str] | None = None
     history: AcpHistory = field(default_factory=AcpHistory)
     task_allowed: set[str] = field(default_factory=set, compare=False, repr=False)
+    adapter_prefs: AcpAdapterPrefs = field(default_factory=AcpAdapterPrefs)
+    save_adapter_prefs: Callable[[AcpAdapterPrefs], Awaitable[str | None]] | None = None
+    config_cache: dict[str, AcpConfigCacheEntry] | None = None
 
     async def completed(self, turn_id: str) -> bool:
         result = await self.request(
@@ -725,15 +793,19 @@ class PlanningTurn:
         )
         denied = sum(key.startswith("deny:") for key in grants or ())
         fetch = "allowed" if grants and "fetch" in grants else "ask"
+        allow_all = "enabled" if grants and SESSION_ALLOW_ALL_KEY in grants else "off"
         rows: list[str] = []
         for key in sorted(grants or ()):
-            label = (
-                key.split("execute:")[0] + "exact command" if "execute:" in key else key
-            )
+            if key == SESSION_ALLOW_ALL_KEY:
+                label = "all non-mutating workspace requests"
+            elif "execute:" in key:
+                label = key.split("execute:")[0] + "exact command"
+            else:
+                label = key
             rows.append(f"- {_grant_id(key)}  {label}")
         listing = "\n".join(rows)
         return (
-            f"**ACP session permissions**\n\n- Fetch: {fetch}\n- Sites: {', '.join(sites) or 'none'}\n- Denied: {denied}\n- Remembered commands: {commands}\n- Readers: {', '.join(readers) or 'none'}\n\n"
+            f"**ACP session permissions**\n\n- Session allow-all: {allow_all}\n- Fetch: {fetch}\n- Sites: {', '.join(sites) or 'none'}\n- Denied: {denied}\n- Remembered commands: {commands}\n- Readers: {', '.join(readers) or 'none'}\n\n"
             f"{listing}\n\nUse /{command.command} permissions revoke <id> to remove one decision "
             f"or /{command.command} permissions reset to remove all."
         )
@@ -749,6 +821,254 @@ class PlanningTurn:
             self.review.scope,
             written,
         )
+
+    async def _probe_config_choices(
+        self, runner: Path, *, force: bool = False
+    ) -> tuple[tuple[AcpConfigChoice, ...], str | None]:
+        command = self.typed.command
+        if not force and self.config_cache is not None:
+            cached = self.config_cache.get(command.adapter)
+            if cached is not None and cached.runner == runner:
+                return cached.choices, None
+
+        async def ignore(_item: object) -> None:
+            pass
+
+        async def deny(_request: PermissionRequest) -> None:
+            return None
+
+        result = await run_prompt(
+            AcpLaunch(
+                provider=_provider_label(command),
+                program=str(runner),
+                arguments=command.arguments,
+                cwd=self.workspace,
+                probe_only=True,
+            ),
+            message="",
+            plan_mode=command.plan_mode,
+            on_update=ignore,
+            on_permission=deny,
+        )
+        if result.status != "completed":
+            return (), result.error or "Probe cancelled."
+        if self.config_cache is not None and result.config_choices:
+            self.config_cache[command.adapter] = AcpConfigCacheEntry(
+                runner=runner, choices=result.config_choices
+            )
+        return result.config_choices, None
+
+    @staticmethod
+    def _choice_option_labels(
+        choice: AcpConfigChoice, effective_value: str
+    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        counts: dict[str, int] = {}
+        for opt in choice.options:
+            base = opt.name.strip() or opt.value
+            counts[base] = counts.get(base, 0) + 1
+        options: list[dict[str, Any]] = []
+        label_to_value: dict[str, str] = {}
+        for opt in choice.options:
+            base = opt.name.strip() or opt.value
+            label = f"{base} ({opt.value})" if counts[base] > 1 else base
+            is_current = opt.value == effective_value
+            parts = [opt.value]
+            if opt.description:
+                parts.append(opt.description)
+            if is_current:
+                parts.append("(current)")
+            options.append({
+                "label": label,
+                "description": " · ".join(parts),
+                "recommended": is_current,
+            })
+            label_to_value[label] = opt.value
+        return options, label_to_value
+
+    async def _save_prefs(self, prefs: AcpAdapterPrefs) -> str | None:
+        if self.save_adapter_prefs is None:
+            return None
+        return await self.save_adapter_prefs(prefs)
+
+    def _build_model_picker_questions(
+        self,
+        label: str,
+        model_choice: AcpConfigChoice,
+        thought_choice: AcpConfigChoice | None,
+        notice: str | None,
+    ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str] | None]:
+        effective_model = self.adapter_prefs.model or model_choice.current_value
+        model_options, model_map = self._choice_option_labels(
+            model_choice, effective_model
+        )
+        model_context = f"Select the model {label} should use for ACP sessions."
+        if notice:
+            model_context = f"{notice}\n{model_context}"
+        questions: list[dict[str, Any]] = [
+            {
+                "header": f"{label} · Model",
+                "question": f"Which model should {label} use?",
+                "context": model_context,
+                "options": model_options,
+            }
+        ]
+        thought_map: dict[str, str] | None = None
+        if (
+            thought_choice is not None
+            and len(thought_choice.options) >= _MIN_PICKER_OPTIONS
+        ):
+            effective_thought = (
+                self.adapter_prefs.thought_level or thought_choice.current_value
+            )
+            thought_options, thought_map = self._choice_option_labels(
+                thought_choice, effective_thought
+            )
+            questions.append({
+                "header": f"{label} · Thinking",
+                "question": f"Which thinking level should {label} use?",
+                "context": "Applies to subsequent ACP runs for this adapter.",
+                "options": thought_options,
+            })
+        return questions, model_map, thought_map
+
+    @staticmethod
+    def _format_model_update(
+        label: str,
+        model_choice: AcpConfigChoice,
+        thought_choice: AcpConfigChoice | None,
+        prefs: AcpAdapterPrefs,
+        warning: str | None,
+    ) -> str:
+        selected_model = prefs.model or model_choice.current_value
+        model_name = next(
+            (opt.name for opt in model_choice.options if opt.value == selected_model),
+            selected_model,
+        )
+        lines = [
+            f"Updated {label} ACP settings:",
+            f"- **Model**: {model_name} (`{selected_model}`)",
+        ]
+        if thought_choice is not None and prefs.thought_level is not None:
+            thought_name = next(
+                (
+                    opt.name
+                    for opt in thought_choice.options
+                    if opt.value == prefs.thought_level
+                ),
+                prefs.thought_level,
+            )
+            lines.append(
+                f"- **Thinking level**: {thought_name} (`{prefs.thought_level}`)"
+            )
+        lines.append(
+            f"- **Saved**: {'no (session only)' if warning else 'yes (`~/.agere/config.toml`)'}"
+        )
+        if warning:
+            lines.append(f"\n{warning}")
+        return "\n".join(lines)
+
+    async def _try_direct_model_match(
+        self, label: str, model_choice: AcpConfigChoice, arg: str
+    ) -> str | None:
+        if not arg or arg == "refresh":
+            return None
+        needle = arg.casefold()
+        matches = [
+            opt
+            for opt in model_choice.options
+            if opt.value.casefold() == needle or opt.name.casefold() == needle
+        ]
+        if len(matches) != 1:
+            return None
+        chosen = matches[0]
+        warning = await self._save_prefs(
+            AcpAdapterPrefs(
+                model=chosen.value, thought_level=self.adapter_prefs.thought_level
+            )
+        )
+        msg = f"Updated {label} model to **{chosen.name}** (`{chosen.value}`)."
+        return f"{msg}\n\n{warning}" if warning else msg
+
+    async def _pick_model_interactively(
+        self,
+        api: SessionApiChildTurn,
+        turn_id: str,
+        *,
+        label: str,
+        model_choice: AcpConfigChoice,
+        thought_choice: AcpConfigChoice | None,
+        notice: str | None,
+    ) -> str:
+        questions, model_map, thought_map = self._build_model_picker_questions(
+            label, model_choice, thought_choice, notice
+        )
+        answers = await _choose_multi(
+            api,
+            turn_id,
+            call_id=f"model-{uuid4().hex}",
+            questions=questions,
+            footer_note="Saved to ~/.agere/config.toml. Use /"
+            f"{self.typed.command.command} model reset to restore adapter defaults.",
+        )
+        if answers is None:
+            return "Model selection cancelled. Current settings unchanged."
+        next_prefs = AcpAdapterPrefs(
+            model=model_map[answers[0]],
+            thought_level=(
+                thought_map[answers[1]]
+                if thought_map is not None and len(answers) > 1
+                else self.adapter_prefs.thought_level
+            ),
+        )
+        warning = await self._save_prefs(next_prefs)
+        return self._format_model_update(
+            label, model_choice, thought_choice, next_prefs, warning
+        )
+
+    async def _configure_model(self, api: SessionApiChildTurn, turn_id: str) -> str:
+        label = _provider_label(self.typed.command)
+        arg = (self.typed.model_arg or "").strip()
+        if arg == "reset":
+            warning = await self._save_prefs(AcpAdapterPrefs())
+            msg = f"Reset {label} model and thinking level to adapter defaults."
+            return f"{msg}\n\n{warning}" if warning else msg
+        if self.runner is None:
+            return "No trusted ACP launcher is configured for this command."
+        choices, error = await self._probe_config_choices(
+            self.runner, force=arg == "refresh"
+        )
+        if error is not None:
+            return error
+        model_choice = next((c for c in choices if c.category == "model"), None)
+        if model_choice is None:
+            return f"{label} did not advertise any selectable models via ACP configOptions."
+        if (
+            direct := await self._try_direct_model_match(label, model_choice, arg)
+        ) is not None:
+            return direct
+        if len(model_choice.options) < _MIN_PICKER_OPTIONS:
+            only = model_choice.options[0]
+            result = (
+                f"{label} advertises only one model: **{only.name}** (`{only.value}`)."
+            )
+        else:
+            notice = (
+                f"Unknown model `{arg}`. Choose one of the models advertised by {label}."
+                if arg and arg != "refresh"
+                else None
+            )
+            thought_choice = next(
+                (c for c in choices if c.category == "thought_level"), None
+            )
+            result = await self._pick_model_interactively(
+                api,
+                turn_id,
+                label=label,
+                model_choice=model_choice,
+                thought_choice=thought_choice,
+                notice=notice,
+            )
+        return result
 
     async def _doctor(self) -> str:
         command = self.typed.command
@@ -777,13 +1097,31 @@ class PlanningTurn:
             on_update=ignore,
             on_permission=deny,
         )
+        if (
+            result.status == "completed"
+            and self.config_cache is not None
+            and result.config_choices
+        ):
+            self.config_cache[command.adapter] = AcpConfigCacheEntry(
+                runner=runner, choices=result.config_choices
+            )
         status = (
             result.text
             if result.status == "completed"
             else result.error or "Probe cancelled."
         )
         model_error = self.check_native_model() if self.check_native_model else None
-        return f"{status}\n\n- Native implementation model: {'unavailable' if model_error else 'ready'}"
+        extra: list[str] = []
+        if self.adapter_prefs.model:
+            extra.append(f"- Configured model override: `{self.adapter_prefs.model}`")
+        if self.adapter_prefs.thought_level:
+            extra.append(
+                f"- Configured thinking level override: `{self.adapter_prefs.thought_level}`"
+            )
+        extra.append(
+            f"- Native implementation model: {'unavailable' if model_error else 'ready'}"
+        )
+        return f"{status}\n\n" + "\n".join(extra)
 
     async def _plan(
         self, api: SessionApiChildTurn, turn_id: str
@@ -792,13 +1130,19 @@ class PlanningTurn:
             return self._permissions_card()
         if self.typed.action == "doctor":
             return await self._doctor()
+        if self.typed.action == "model":
+            return await self._configure_model(api, turn_id)
         if not self.typed.needs_runner:
-            return await asyncio.to_thread(_usage_card, self.typed, self.workspace)
+            return await asyncio.to_thread(
+                _usage_card, self.typed, self.workspace, self.adapter_prefs
+            )
         if unavailable := self._missing_context():
-            return unavailable
-        if self.runner is None:
-            return "No trusted ACP launcher is configured for this command."
-        return await self._delegate(api, turn_id, self.runner)
+            result: str | ReviewRequest | None = unavailable
+        elif self.runner is None:
+            result = "No trusted ACP launcher is configured for this command."
+        else:
+            result = await self._delegate(api, turn_id, self.runner)
+        return result
 
     def _missing_context(self) -> str | None:
         match self.typed.action:
@@ -890,6 +1234,8 @@ class PlanningTurn:
             load_session_id=self.history.resumable_id
             if self.typed.action == "resume"
             else None,
+            model=self.adapter_prefs.model,
+            thought_level=self.adapter_prefs.thought_level,
             on_authenticate=_authentication_handler(
                 api, turn_id, label, _mark_prompted
             ),
@@ -940,6 +1286,10 @@ class PlanningTurn:
                     observed_calls,
                 )
         assert delegation is not None
+        if self.config_cache is not None and delegation.result.config_choices:
+            self.config_cache[command.adapter] = AcpConfigCacheEntry(
+                runner=runner, choices=delegation.result.config_choices
+            )
         return await self._finish(
             api,
             turn_id,
@@ -1280,6 +1630,8 @@ class PlanningTurn:
 
 __all__ = [
     "AUTO_FIX_PROMPT",
+    "AcpAdapterPrefs",
+    "AcpConfigCacheEntry",
     "AcpHistory",
     "AcpRunReporter",
     "PlanningTurn",
