@@ -1136,6 +1136,7 @@ from agere_local_harness.session_protocol import (
 if TYPE_CHECKING:
     # The Session API path imports these where it uses them, so a Session on
     # the direct path does not pay for them at startup.
+    from agere.app_server._acp_children._approval import ApprovalContext
     from agere.app_server._acp_children._review import ReviewRequest
     from agere.app_server._acp_children._workflow import (
         AcpAdapterPrefs,
@@ -10745,7 +10746,6 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         self._saved_acp_activity: dict[str, list[PublicHistoryEntry]] = {}
         self._acp_grant_workspace: Path | None = None
         self._acp_grant_binding: tuple[PluginCommand, Path | None] | None = None
-        self._acp_model_overrides: dict[str, AcpAdapterPrefs] = {}
         self._acp_config_cache: dict[str, AcpConfigCacheEntry] = {}
         self._compaction_tasks: set[asyncio.Task[None]] = set()
         self._owed_since: float | None = None
@@ -11921,8 +11921,12 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
                 response = await self._dispatch_remembered_approvals(method, raw_params)
             case _ if method.startswith("session/"):
                 response = await self._dispatch_session_extension(method, raw_params)
-            case _ if method.startswith("plugin/"):
-                return await self._dispatch_plugin(method, raw_params)
+            case _ if method.startswith(("acp/", "plugin/")):
+                return await (
+                    self._dispatch_acp_models(method, raw_params)
+                    if method.startswith("acp/")
+                    else self._dispatch_plugin(method, raw_params)
+                )
             case "providerAuth/read":
                 response = await self._dispatch_session_reads(method, raw_params)
             case _ if method.startswith("loops/"):
@@ -12236,6 +12240,167 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         )
         self._merge_translated_entry(recorded)
         await self.record_host_effect(recorded, state)
+
+    def _acp_command_and_label(self, name: str) -> tuple[PluginCommand, str]:
+        command = next(
+            (cmd for cmd in self.session_plugin_commands() if cmd.command == name), None
+        )
+        if command is None:
+            raise RequestFailure(
+                ProtocolErrorCode.NOT_FOUND, f"Unknown plugin command: /{name}"
+            )
+        label = command.display_name.strip() or command.adapter.upper()
+        return command, label
+
+    async def _dispatch_acp_models(
+        self, method: str, raw_params: dict[str, Any]
+    ) -> DispatchResult:
+        if method == "acp/models/read":
+            return await self._read_acp_models(raw_params)
+        if method == "acp/models/update":
+            return await self._update_acp_models(raw_params)
+        raise RequestFailure(
+            ProtocolErrorCode.METHOD_NOT_FOUND, f"Unsupported method: {method}"
+        )
+
+    async def _read_acp_models(self, raw_params: dict[str, Any]) -> DispatchResult:
+        from agere.app_server._acp_children._model_picker import (
+            ModelPicker,
+            build_model_option_views,
+        )
+        from agere.app_server._acp_children._settings import adapter_prefs
+        from agere.app_server._acp_children._workflow import resolve_runner_status
+        from agere.app_server.protocol import AcpModelsReadParams, AcpModelsReadResponse
+
+        params = validate_wire(AcpModelsReadParams, raw_params)
+        self._require_session(params.session_id)
+        command, label = self._acp_command_and_label(params.command)
+        workspace = self._cwd_path()
+        prefs = adapter_prefs(self._context.config_orchestrator, command.adapter)
+        runner, error = await asyncio.to_thread(
+            resolve_runner_status, command, workspace
+        )
+        if runner is None:
+            return DispatchResult(
+                AcpModelsReadResponse(
+                    adapter=command.adapter,
+                    provider_label=label,
+                    current_model=prefs.model,
+                    current_thought_level=prefs.thought_level,
+                    error=error or "ACP launcher unavailable.",
+                )
+            )
+        picker = ModelPicker(
+            command=command,
+            runner=runner,
+            workspace=workspace,
+            label=label,
+            prefs=prefs,
+            cache=self._acp_config_cache,
+        )
+        entry = None if params.refresh else await asyncio.to_thread(picker.load_cached)
+        cached = entry is not None
+        if entry is None and not (params.cache_only and not params.refresh):
+            result = await picker.probe_catalog()
+            if result.status != "completed":
+                return DispatchResult(
+                    AcpModelsReadResponse(
+                        adapter=command.adapter,
+                        provider_label=label,
+                        current_model=prefs.model,
+                        current_thought_level=prefs.thought_level,
+                        error=result.error or "Probe cancelled.",
+                    )
+                )
+            entry = await asyncio.to_thread(picker.load_cached)
+        default_model, models = (
+            build_model_option_views(entry) if entry is not None else (None, [])
+        )
+        return DispatchResult(
+            AcpModelsReadResponse(
+                adapter=command.adapter,
+                provider_label=label,
+                current_model=prefs.model,
+                current_thought_level=prefs.thought_level,
+                default_model=default_model,
+                models=models,
+                cached=cached,
+            )
+        )
+
+    async def _update_acp_models(self, raw_params: dict[str, Any]) -> DispatchResult:
+        from agere.app_server._acp_children._model_picker import (
+            AcpAdapterPrefs,
+            ModelPicker,
+            resolve_model_query,
+        )
+        from agere.app_server._acp_children._settings import (
+            adapter_prefs,
+            save_adapter_prefs_detail,
+        )
+        from agere.app_server._acp_children._workflow import resolve_runner_status
+        from agere.app_server.protocol import (
+            AcpModelsUpdateParams,
+            AcpModelsUpdateResponse,
+        )
+
+        params = validate_wire(AcpModelsUpdateParams, raw_params)
+        self._require_session(params.session_id)
+        command, label = self._acp_command_and_label(params.command)
+        orchestrator = self._context.config_orchestrator
+        current_prefs = adapter_prefs(orchestrator, command.adapter)
+        if params.reset:
+            prefs = AcpAdapterPrefs()
+        elif params.query is not None:
+            runner, error = await asyncio.to_thread(
+                resolve_runner_status, command, self._cwd_path()
+            )
+            if runner is None:
+                raise RequestFailure(
+                    ProtocolErrorCode.INVALID_PARAMS,
+                    error or "ACP launcher unavailable.",
+                )
+            picker = ModelPicker(
+                command=command,
+                runner=runner,
+                workspace=self._cwd_path(),
+                label=label,
+                prefs=current_prefs,
+                cache=self._acp_config_cache,
+            )
+            entry = await asyncio.to_thread(picker.load_cached)
+            if entry is None:
+                result = await picker.probe_catalog()
+                if result.status != "completed":
+                    raise RequestFailure(
+                        ProtocolErrorCode.INVALID_PARAMS,
+                        result.error or "Probe cancelled.",
+                    )
+                entry = await asyncio.to_thread(picker.load_cached)
+            if entry is None:
+                raise RequestFailure(
+                    ProtocolErrorCode.INVALID_PARAMS,
+                    f"{label} did not advertise any selectable models.",
+                )
+            resolved = resolve_model_query(entry, params.query, current_prefs)
+            if isinstance(resolved, str):
+                raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, resolved)
+            prefs = resolved
+        else:
+            prefs = AcpAdapterPrefs(params.model, params.thought_level)
+        effective, message, summary = await save_adapter_prefs_detail(
+            orchestrator, command.adapter, prefs, provider_label=label
+        )
+        return DispatchResult(
+            AcpModelsUpdateResponse(
+                adapter=command.adapter,
+                provider_label=label,
+                model=effective.model,
+                thought_level=effective.thought_level,
+                summary=summary,
+                message=message,
+            )
+        )
 
     def publish_acp_effect(
         self, entry: PublicEffectEntry, previous: PublicEffectEntry | None = None
@@ -17023,74 +17188,49 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         ):
             raise TurnStartRefused
 
-    def _acp_adapter_prefs(self, adapter_name: str) -> AcpAdapterPrefs:
-        from agere.app_server._acp_children._workflow import AcpAdapterPrefs
+    def _acp_approval(self) -> ApprovalContext:
+        from agere.app_server._acp_children._approval import ApprovalContext
 
-        override = self._acp_model_overrides.get(adapter_name)
-        if override is not None:
-            return override
-        configured = self._context.config_orchestrator.config.acp_adapters.get(
-            adapter_name
+        config = self._adapter_config
+        enabled = self._context.config_orchestrator.config.enable_auto_approve
+        if enabled and config.bypass_approval:
+            policy = ApprovalPolicyName.AUTO_APPROVE
+        elif self._is_smart_approve_active():
+            policy = ApprovalPolicyName.SMART_APPROVE
+        elif self._active_selection_names()[1] == ApprovalPolicyName.ACCEPT_EDITS:
+            policy = ApprovalPolicyName.ACCEPT_EDITS
+        else:
+            policy = ApprovalPolicyName.ASK
+        disabled: set[str] = set()
+        if config.tool_modes.get("file_system.bash") == "deny":
+            disabled.add("execute")
+        if config.tool_modes.get("file_system.read_file") == "deny":
+            disabled.update(("read", "search"))
+        web_fetch_source = self._web_fetch_source()
+        if web_fetch_source == "off":
+            disabled.add("fetch")
+        web_fetch_cfg = self._context.config_orchestrator.config.tools.get("web_fetch")
+        if (
+            isinstance(web_fetch_cfg, Mapping)
+            and web_fetch_cfg.get("permission") == "never"
+        ):
+            disabled.add("fetch")
+        resolver = self._context.permissions.with_web_fetch_source(web_fetch_source)
+        return ApprovalContext(
+            policy=policy,
+            session_id=self.session_id,
+            resolve=resolver.resolve,
+            disabled=frozenset(disabled),
+            smart=self._api_path.approval_classifier
+            if self._api_path and policy == ApprovalPolicyName.SMART_APPROVE
+            else None,
+            roots=(
+                (str(self._cwd_path()),),
+                tuple(str(root) for root in self._context.harness_files.project_roots),
+            ),
+            allow_all_available=enabled,
+            sensitive_patterns=tuple(resolver.inspection_sensitive_patterns()),
         )
-        return (
-            AcpAdapterPrefs(
-                model=configured.model, thought_level=configured.thought_level
-            )
-            if configured is not None
-            else AcpAdapterPrefs()
-        )
-
-    async def _persist_acp_adapter_prefs(
-        self, adapter_name: str, prefs: AcpAdapterPrefs
-    ) -> str | None:
-        # Always store the session override (including empty AcpAdapterPrefs on
-        # reset) so the active session honors the choice even if disk persistence
-        # fails or a higher config layer specifies defaults.
-        self._acp_model_overrides[adapter_name] = prefs
-        orchestrator = self._context.config_orchestrator
-
-        def _update_adapters(current: Any) -> dict[str, Any]:
-            updated = (
-                {
-                    key: dict(val)
-                    for key, val in current.items()
-                    if isinstance(key, str) and isinstance(val, dict)
-                }
-                if isinstance(current, dict)
-                else {}
-            )
-            entry = {
-                k: v
-                for k, v in (
-                    ("model", prefs.model),
-                    ("thought_level", prefs.thought_level),
-                )
-                if v is not None
-            }
-            if entry:
-                updated[adapter_name] = entry
-            else:
-                updated.pop(adapter_name, None)
-            return updated
-
-        try:
-            mutation = await orchestrator.mutate_field(
-                "/acp_adapters",
-                _update_adapters,
-                reason=f"update ACP adapter {adapter_name} model preference",
-                default={},
-                target_layer=orchestrator.writable_layer_name,
-            )
-            if mutation.failures:
-                return f"Could not persist to config ({type(mutation.failures[0]).__name__}); active for this session only."
-            return None
-        except Exception as exc:
-            logger.warning(
-                "Could not persist ACP adapter prefs for %s (%s)",
-                adapter_name,
-                type(exc).__name__,
-            )
-            return f"Could not persist to config ({type(exc).__name__}); active for this session only."
 
     async def _start_plan(
         self,
@@ -17150,13 +17290,19 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             self, turn_id=turn_id, provider_label=provider_label
         )
         adapter_name = plugin_command.command.adapter
-        adapter_prefs = self._acp_adapter_prefs(adapter_name)
+        from agere.app_server._acp_children._settings import (
+            adapter_prefs,
+            save_adapter_prefs,
+        )
 
-        async def _save_adapter_prefs(prefs: AcpAdapterPrefs) -> str | None:
-            return await self._persist_acp_adapter_prefs(adapter_name, prefs)
+        orchestrator = self._context.config_orchestrator
+
+        async def _save_adapter_prefs(prefs: AcpAdapterPrefs) -> str:
+            return await save_adapter_prefs(orchestrator, adapter_name, prefs)
 
         if self._acp_history is None:
             self._acp_history = AcpHistory()
+        session_grants = self._acp_session_allowed
         plan = PlanningTurn(
             plugin_command,
             workspace,
@@ -17166,6 +17312,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             lambda: (
                 not self._closed
                 and workspace == self._cwd_path()
+                and self._acp_session_allowed is session_grants
                 and plugin_command.command in self.session_plugin_commands()
             ),
             publish_progress=self._api_path.publish_child_progress,
@@ -17175,8 +17322,8 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
             check_native_model=_check_native_model,
             session_allowed=self._acp_session_allowed,
             history=self._acp_history,
-            sensitive_patterns=self._context.permissions.inspection_sensitive_patterns(),
-            adapter_prefs=adapter_prefs,
+            approval=self._acp_approval,
+            adapter_prefs=adapter_prefs(orchestrator, adapter_name),
             save_adapter_prefs=_save_adapter_prefs,
             config_cache=self._acp_config_cache,
         )

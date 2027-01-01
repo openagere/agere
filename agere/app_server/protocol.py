@@ -142,6 +142,8 @@ SERVER_METHODS: tuple[str, ...] = (
     "artifacts/runAction",
     "artifacts/subscribe",
     "artifacts/sync",
+    "acp/models/read",
+    "acp/models/update",
     "callback/result",
     "commands/list",
     "config/effective/read",
@@ -2284,6 +2286,62 @@ class ArtifactsRunActionResponse(ProtocolModel):
     artifact: PublicSessionArtifact
 
 
+class AcpThinkingLevelOptionView(ProtocolModel):
+    value: str
+    name: str
+    description: str | None = None
+
+
+class AcpModelOptionView(ProtocolModel):
+    value: str
+    name: str
+    description: str | None = None
+    default_thought_level: str | None = None
+    thought_levels: list[AcpThinkingLevelOptionView] = Field(default_factory=list)
+
+
+class AcpModelsReadParams(ProtocolModel):
+    session_id: str
+    command: str
+    refresh: bool = False
+    cache_only: bool = False
+
+
+class AcpModelsReadResponse(ProtocolModel):
+    adapter: str
+    provider_label: str
+    current_model: str | None = None
+    current_thought_level: str | None = None
+    default_model: str | None = None
+    models: list[AcpModelOptionView] = Field(default_factory=list)
+    cached: bool = False
+    error: str | None = None
+
+
+class AcpModelsUpdateParams(ProtocolModel):
+    session_id: str
+    command: str
+    model: str | None = None
+    thought_level: str | None = None
+    reset: bool = False
+    query: str | None = None
+
+
+class AcpModelsUpdateResponse(ProtocolModel):
+    adapter: str
+    provider_label: str
+    model: str | None = None
+    thought_level: str | None = None
+    summary: str
+    message: str
+
+
+class CommandSubcommandView(ProtocolModel):
+    name: str = Field(min_length=1)
+    description: str
+    input_hint: str | None = None
+
+
 class CommandView(ProtocolModel):
     name: str = Field(min_length=1)
     description: str
@@ -2292,6 +2350,7 @@ class CommandView(ProtocolModel):
     # prompt sends back with its text, and the plugin content it was resolved at.
     command_id: str | None = None
     revision: str | None = None
+    subcommands: list[CommandSubcommandView] = Field(default_factory=list)
 
 
 class CommandsListParams(ProtocolModel):

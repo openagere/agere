@@ -1134,6 +1134,8 @@ async def test_plugin_command_starts_native_plan(
     ]
     assert len(prompts) == expected
     if handoff == "refine":
+        assert "Prefer structured read and search tools" in prompts[0]
+        assert "Respect denials" in prompts[-1]
         assert "previous plan" in prompts[0] and "keep the public API" in prompts[0]
     if expected == 3:
         assert "README.md:1 missing change" in prompts[-1]
@@ -1287,9 +1289,10 @@ async def test_plugin_command_permission_bridge_deny_continues(
             callbacks = await adapter.read_open_callbacks()
             if callbacks:
                 cb = callbacks[0]
-                question = cb.detail.request.questions[0].model_dump()  # type: ignore[attr-defined]
+                assert cb.detail.kind == "user_input"
+                question = cb.detail.request.questions[0].model_dump()
                 labels = [opt["label"] for opt in question["options"]]
-                assert labels == ["Allow once", "Allow all for this session", "Deny"]
+                assert labels == ["Allow once", "Deny"]
                 assert "python script.py" in question["question"]
                 reply = await adapter.respond_to_callback(
                     protocol.CallbackResultParams(
@@ -1336,6 +1339,8 @@ async def test_plugin_command_permission_bridge_deny_continues(
 async def test_session_permission_grant_skips_subsequent_prompts(
     tmp_path: Path,
 ) -> None:
+    from unittest.mock import AsyncMock
+
     from acp import schema
 
     from agere.app_server._acp_children._acp_client import PermissionRequest
@@ -1345,23 +1350,22 @@ async def test_session_permission_grant_skips_subsequent_prompts(
 
     calls: list[dict[str, Any]] = []
 
-    class _FakeApi:
-        async def tool(
-            self, _turn_id: str, *, call_id: str, name: str, arguments: dict[str, Any]
-        ) -> ChildToolResult:
-            calls.append({"call_id": call_id, "name": name, "arguments": arguments})
-            q = arguments["questions"][0]["question"]
-            labels = [opt["label"] for opt in arguments["questions"][0]["options"]]
-            answer = (
-                "Allow all for this session"
-                if "Allow all for this session" in labels
-                else "Allow once"
-            )
-            result = UserQuestionResult.model_validate({
-                "answers": [{"question": q, "answer": answer}],
-                "cancelled": False,
-            })
-            return ChildToolResult(content=result.model_dump_json())
+    async def tool(
+        _turn_id: str, *, call_id: str, name: str, arguments: dict[str, Any]
+    ) -> ChildToolResult:
+        calls.append({"call_id": call_id, "name": name, "arguments": arguments})
+        q = arguments["questions"][0]["question"]
+        labels = [opt["label"] for opt in arguments["questions"][0]["options"]]
+        answer = (
+            "Allow all for this session"
+            if "Allow all for this session" in labels
+            else "Allow once"
+        )
+        result = UserQuestionResult.model_validate({
+            "answers": [{"question": q, "answer": answer}],
+            "cancelled": False,
+        })
+        return ChildToolResult(content=result.model_dump_json())
 
     session_allowed: set[str] = set()
     opts = (
@@ -1371,10 +1375,10 @@ async def test_session_permission_grant_skips_subsequent_prompts(
     req1 = PermissionRequest(
         "s1",
         "t1",
-        "python first.py",
+        "jq . first.json",
         opts,
         tool_kind="execute",
-        raw_input={"command": "python first.py"},
+        raw_input={"command": "jq . first.json"},
     )
     req2 = PermissionRequest(
         "s1",
@@ -1382,7 +1386,7 @@ async def test_session_permission_grant_skips_subsequent_prompts(
         "jq . second.json",
         opts,
         tool_kind="execute",
-        raw_input={"command": "python second.py"},
+        raw_input={"command": "jq . second.json"},
     )
     fetch = PermissionRequest(
         "s1",
@@ -1396,35 +1400,51 @@ async def test_session_permission_grant_skips_subsequent_prompts(
 
     # Turn 1: the user chooses Allow all for this session on execute.
     handler1 = _make_permission_handler(
-        _FakeApi(),  # type: ignore[arg-type]
+        AsyncMock(tool=AsyncMock(side_effect=tool)),
         "turn-1",
         provider_label="AGY",
         workspace=tmp_path,
+        detailed=True,
         session_allowed=session_allowed,
     )
     assert await handler1(req1) == "allow"
     assert len(calls) == 1
-    assert "python first.py" in calls[0]["arguments"]["questions"][0]["question"]
+    assert "jq . first.json" in calls[0]["arguments"]["questions"][0]["question"]
     exec_labels = [
         opt["label"] for opt in calls[0]["arguments"]["questions"][0]["options"]
     ]
-    assert exec_labels == ["Allow once", "Allow all for this session", "Deny"]
+    assert "Allow all for this session" in exec_labels
     from agere.app_server._acp_children._permissions import SESSION_ALLOW_ALL_KEY
 
     assert session_allowed == {SESSION_ALLOW_ALL_KEY}
-    # Fetch and subsequent execute/other are approved without prompting,
+    # Fetch and verified readers are approved without prompting,
     # while sensitive paths still ask and mutations stay hard-denied.
     assert await handler1(fetch) == "allow"
     assert len(calls) == 1
     handler2 = _make_permission_handler(
-        _FakeApi(),  # type: ignore[arg-type]
+        AsyncMock(tool=AsyncMock(side_effect=tool)),
         "turn-2",
         provider_label="AGY",
         workspace=tmp_path,
+        detailed=True,
         session_allowed=session_allowed,
     )
     assert await handler2(fetch) == "allow"
     assert await handler2(req2) == "allow"
+    assert (
+        await handler2(
+            PermissionRequest(
+                "s1",
+                "inspect",
+                "inspect",
+                opts,
+                tool_kind="execute",
+                raw_input={"command": "git status; git diff --stat"},
+            )
+        )
+        == "allow"
+    )
+    assert len(calls) == 1
     other_req = PermissionRequest(
         "s1",
         "t5",
@@ -1434,9 +1454,12 @@ async def test_session_permission_grant_skips_subsequent_prompts(
         raw_input={"target": "src/main.py"},
     )
     assert await handler2(other_req) == "allow"
-    assert len(calls) == 1
+    assert len(calls) == 2
+    question = calls[-1]["arguments"]["questions"][0]
+    assert "Allow all is on." in question["context"]
+    assert not question["options"][0]["recommended"]
     assert await handler2(mutating) is None
-    assert len(calls) == 1
+    assert len(calls) == 2
     env_read = PermissionRequest(
         "s1",
         "t6",
@@ -1446,7 +1469,48 @@ async def test_session_permission_grant_skips_subsequent_prompts(
         locations=(str(tmp_path / ".env"),),
     )
     assert await handler2(env_read) == "allow"
-    assert len(calls) == 2
+    assert len(calls) == 3
+    assert (
+        await handler2(
+            PermissionRequest(
+                "s1",
+                "run",
+                "test",
+                opts,
+                tool_kind="execute",
+                raw_input={"command": "uv run pytest -q"},
+            )
+        )
+        == "allow"
+    )
+    question = calls[-1]["arguments"]["questions"][0]
+    assert (
+        "Allow all is on. This command could not be verified as read-only."
+        in question["context"]
+    )
+    assert [option["label"] for option in question["options"]] == ["Allow once", "Deny"]
+    assert not question["options"][0]["recommended"]
+    assert (
+        await handler2(
+            PermissionRequest(
+                "s1",
+                "post",
+                "post",
+                opts,
+                tool_kind="fetch",
+                raw_input={
+                    "url": "https://example.org/docs?token=private",
+                    "method": "POST",
+                    "body": "private",
+                },
+            )
+        )
+        == "allow"
+    )
+    question = calls[-1]["arguments"]["questions"][0]
+    assert "HTTP method: POST" in question["context"]
+    assert "private" not in str(question)
+    assert len(calls) == 5
 
 
 def test_safe_readonly_pipelines(tmp_path: Path) -> None:
@@ -2286,13 +2350,14 @@ async def test_queued_plugin_command_validates_runner_and_surfaces_promotion_not
 
 @pytest.mark.asyncio
 async def test_scoped_permissions_reset_and_rebind(
-    root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    asking_root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dataclasses import replace
 
+    from agere.app_server.protocol import ApprovalPolicySwitchParams
     from tests.app_server.test_acp_child_commands import _registered
 
-    adapter = root.api.adapter
+    adapter = asking_root.api.adapter
     commands = _registered([("alpha", "planner", "alpha")])
     command = commands[0]
     monkeypatch.setattr(adapter, "session_plugin_commands", lambda: commands)
@@ -2328,6 +2393,17 @@ async def test_scoped_permissions_reset_and_rebind(
     assert "Unknown" in await card(" revoke")
     assert "Removed" in await card(f" revoke {selected}")
     assert adapter._acp_session_allowed == {"fetch"}
+    await adapter.switch_approval_policy(
+        ApprovalPolicySwitchParams(
+            session_id=adapter.session_id, approval_policy="auto-approve"
+        )
+    )
+    auto_listing = await card("")
+    assert "Approval policy: auto-approve" in auto_listing
+    assert "Fetch: eligible reads via Auto Approve" in auto_listing
+    await adapter.switch_approval_policy(
+        ApprovalPolicySwitchParams(session_id=adapter.session_id, approval_policy="ask")
+    )
     assert "Cleared" in await card(" reset")
     assert not adapter._acp_session_allowed
     for workspace, binding, launcher in [
@@ -2351,6 +2427,7 @@ async def test_approval_scope_exact_command_and_no_permanent_fallback(
     from acp import schema
 
     from agere.app_server._acp_children import PermissionRequest, _workflow
+    from agere.app_server._acp_children._approval import ApprovalContext
 
     once = schema.PermissionOption(option_id="once", kind="allow_once", name="Once")
     always = schema.PermissionOption(
@@ -2374,8 +2451,9 @@ async def test_approval_scope_exact_command_and_no_permanent_fallback(
         "turn",
         provider_label="test",
         workspace=tmp_path,
+        detailed=True,
         session_allowed=allowed,
-        sensitive_patterns=["**/private.txt"],
+        approval=lambda: ApprovalContext(sensitive_patterns=("**/private.txt",)),
     )
     first = asyncio.ensure_future(handler(req))
     second = asyncio.ensure_future(handler(replace(req, tool_call_id="other")))
@@ -2613,6 +2691,7 @@ async def test_task_grants_site_isolation_and_denial_precedence(
             "turn",
             provider_label="test",
             workspace=tmp_path,
+            detailed=True,
             session_allowed=session,
             task_allowed=task,
         )
@@ -2677,6 +2756,7 @@ async def test_site_denial_survives_default_port_and_global_grant(
             "turn",
             provider_label="test",
             workspace=tmp_path,
+            detailed=True,
             session_allowed=session,
         )
         return await handler(
@@ -2701,9 +2781,10 @@ async def test_site_denial_survives_default_port_and_global_grant(
 async def test_model_picker_selects_caches_refreshes_and_resets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from dataclasses import replace
     from unittest.mock import AsyncMock
 
-    from agere.app_server._acp_children import _workflow
+    from agere.app_server._acp_children import _model_picker, _workflow
     from agere.app_server._acp_children._acp_client import (
         AcpConfigChoice,
         AcpResult,
@@ -2737,6 +2818,9 @@ async def test_model_picker_selects_caches_refreshes_and_resets(
             options=(
                 AcpSelectOption(value="gemini-4-neon", name="Gemini Neon"),
                 AcpSelectOption(value="claude-opus-5-5", name="Claude Opus 5.5"),
+                AcpSelectOption(
+                    value="gemini-pro-orchestrator-neon", name="Orchestrator (Neon)"
+                ),
             ),
         ),
         AcpConfigChoice(
@@ -2750,21 +2834,53 @@ async def test_model_picker_selects_caches_refreshes_and_resets(
             ),
         ),
     )
-    probe = AsyncMock(
-        return_value=AcpResult(status="completed", text="ok", config_choices=choices)
+    switched = (
+        replace(choices[0], current_value="claude-opus-5-5"),
+        AcpConfigChoice(
+            config_id="thought_level",
+            category="thought_level",
+            name="Thinking Level",
+            current_value="deep",
+            options=(
+                AcpSelectOption(value="minimal", name="Minimal"),
+                AcpSelectOption(value="deep", name="Deep"),
+            ),
+        ),
     )
-    monkeypatch.setattr(_workflow, "run_prompt", probe)
+    orchestrator_only = (
+        replace(choices[0], current_value="gemini-pro-orchestrator-neon"),
+    )
+    probed_models: list[str | None] = []
+    responses: dict[str | None, AcpResult] = {
+        None: AcpResult(status="completed", text="ok", config_choices=choices),
+        "claude-opus-5-5": AcpResult(
+            status="completed", text="ok", config_choices=switched
+        ),
+        "gemini-pro-orchestrator-neon": AcpResult(
+            status="completed", text="ok", config_choices=orchestrator_only
+        ),
+    }
+
+    async def fake_probe(launch: Any, **_kwargs: Any) -> AcpResult:
+        probed_models.append(launch.model)
+        return responses[launch.model]
+
+    probe = AsyncMock(side_effect=fake_probe)
+    monkeypatch.setattr(_model_picker, "run_prompt", probe)
 
     saved: list[_workflow.AcpAdapterPrefs] = []
     cache: dict[str, _workflow.AcpConfigCacheEntry] = {}
 
-    async def save_prefs(prefs: _workflow.AcpAdapterPrefs) -> str | None:
+    async def save_prefs(prefs: _workflow.AcpAdapterPrefs) -> str:
         saved.append(prefs)
-        return None
+        return "saved"
 
     class _PickerApi:
-        def __init__(self) -> None:
-            self.questions: list[dict[str, Any]] = []
+        def __init__(self, model_answer: str, thought_answer: str) -> None:
+            self.model_answer = model_answer
+            self.thought_answer = thought_answer
+            self.calls: list[list[dict[str, Any]]] = []
+            self.cancel_thought = False
 
         async def tool(
             self, _turn_id: str, *, call_id: str, name: str, arguments: dict[str, Any]
@@ -2772,15 +2888,22 @@ async def test_model_picker_selects_caches_refreshes_and_resets(
             from agere.app_server._acp_children._child_run import ChildToolResult
 
             assert name == "ask_user_question"
-            self.questions = arguments["questions"]
+            questions = arguments["questions"]
+            assert len(questions) == 1
+            self.calls.append(questions)
+            q_text = questions[0]["question"]
+            if "thinking level" in q_text:
+                if self.cancel_thought:
+                    result = UserQuestionResult.model_validate({
+                        "answers": [],
+                        "cancelled": True,
+                    })
+                    return ChildToolResult(content=result.model_dump_json())
+                answer = self.thought_answer
+            else:
+                answer = self.model_answer
             result = UserQuestionResult.model_validate({
-                "answers": [
-                    {
-                        "question": self.questions[0]["question"],
-                        "answer": "Claude Opus 5.5",
-                    },
-                    {"question": self.questions[1]["question"], "answer": "Low"},
-                ],
+                "answers": [{"question": q_text, "answer": answer}],
                 "cancelled": False,
             })
             return ChildToolResult(content=result.model_dump_json())
@@ -2803,38 +2926,116 @@ async def test_model_picker_selects_caches_refreshes_and_resets(
             config_cache=cache,
         )
 
-    api = _PickerApi()
-    answer = await make_turn("/agy model")._plan(api, "t1")  # type: ignore[arg-type]
-    assert isinstance(answer, str)
-    assert "Claude Opus 5.5" in answer and "Low" in answer
-    assert len(api.questions) == 2
-    assert saved == [
-        _workflow.AcpAdapterPrefs(model="claude-opus-5-5", thought_level="low")
+    picker = _PickerApi("Claude Opus 5.5", "Deep")
+    api = AsyncMock(tool=AsyncMock(side_effect=picker.tool))
+    answer = await make_turn("/agy model")._plan(api, "t1")
+    assert answer == "saved"
+    assert len(picker.calls) == 2
+    assert "model" in picker.calls[0][0]["question"]
+    assert "thinking level" in picker.calls[1][0]["question"]
+    assert [opt["label"] for opt in picker.calls[1][0]["options"]] == [
+        "Deep",
+        "Minimal",
     ]
-    assert probe.await_count == 1
+    assert saved == [
+        _workflow.AcpAdapterPrefs(model="claude-opus-5-5", thought_level="deep")
+    ]
+    assert probed_models == [None, "claude-opus-5-5"]
 
-    # Second /agy model hits cache (no re-probe).
-    await make_turn("/agy model", saved[-1])._plan(api, "t2")  # type: ignore[arg-type]
-    assert probe.await_count == 1
+    # Second /agy model for a cached model hits cache (no re-probe).
+    picker.calls.clear()
+    await make_turn("/agy model", saved[-1])._plan(api, "t2")
+    assert len(picker.calls) == 2
+    assert probed_models == [None, "claude-opus-5-5"]
 
-    # /agy model refresh bypasses cache.
-    await make_turn("/agy model refresh", saved[-1])._plan(api, "t3")  # type: ignore[arg-type]
-    assert probe.await_count == 2
+    # Switching to a model without thought_level skips the thinking prompt and clears thought_level.
+    picker.calls.clear()
+    picker.model_answer = "Orchestrator (Neon)"
+    orch_answer = await make_turn("/agy model", saved[-1])._plan(api, "t-orch")
+    assert orch_answer == "saved"
+    assert len(picker.calls) == 1
+    assert "model" in picker.calls[0][0]["question"]
+    assert saved[-1] == _workflow.AcpAdapterPrefs(
+        model="gemini-pro-orchestrator-neon", thought_level=None
+    )
+    assert probed_models == [None, "claude-opus-5-5", "gemini-pro-orchestrator-neon"]
 
-    # Direct switch by value/name persists without opening the picker.
-    api.questions = []
-    direct = await make_turn("/agy model gemini-4-neon", saved[-1])._plan(api, "t4")  # type: ignore[arg-type]
-    assert isinstance(direct, str) and "Gemini Neon" in direct
-    assert api.questions == []
+    # Switching back to gemini-4-neon hits per-model cache and still offers its thinking levels.
+    picker.calls.clear()
+    picker.model_answer = "Gemini Neon"
+    picker.thought_answer = "Low"
+    back_answer = await make_turn("/agy model", saved[-1])._plan(api, "t-back")
+    assert back_answer == "saved"
+    assert len(picker.calls) == 2
+    assert [opt["label"] for opt in picker.calls[1][0]["options"]] == ["High", "Low"]
     assert saved[-1] == _workflow.AcpAdapterPrefs(
         model="gemini-4-neon", thought_level="low"
     )
+    assert probed_models == [None, "claude-opus-5-5", "gemini-pro-orchestrator-neon"]
 
-    # /agy model reset clears both fields without probing.
-    reset_msg = await make_turn("/agy model reset", saved[-1])._plan(api, "t5")  # type: ignore[arg-type]
-    assert isinstance(reset_msg, str) and "Reset" in reset_msg
+    # Cancelling the thinking step leaves settings unchanged.
+    picker.calls.clear()
+    picker.model_answer = "Claude Opus 5.5"
+    picker.cancel_thought = True
+    count = len(saved)
+    cancelled = await make_turn("/agy model", saved[-1])._plan(api, "t-cancel")
+    assert cancelled == "Model selection cancelled. Current settings unchanged."
+    assert len(saved) == count
+    picker.cancel_thought = False
+
+    # /agy model refresh clears base and per-model cache and re-probes.
+    picker.calls.clear()
+    picker.model_answer = "Claude Opus 5.5"
+    picker.thought_answer = "Minimal"
+    probed_models.clear()
+    await make_turn("/agy model refresh", saved[-1])._plan(api, "t3")
+    assert probed_models == [None, "claude-opus-5-5"]
+
+    # Direct switch by value/name persists without opening the picker and clears thought_level on change.
+    picker.calls.clear()
+    direct = await make_turn("/agy model gemini-4-neon", saved[-1])._plan(api, "t4")
+    assert direct == "saved"
+    assert picker.calls == []
+    assert saved[-1] == _workflow.AcpAdapterPrefs(
+        model="gemini-4-neon", thought_level=None
+    )
+
+    # /agy model reset clears both preferences without probing and keeps catalog cache warm.
+    probed_models.clear()
+    reset_msg = await make_turn("/agy model reset", saved[-1])._plan(api, "t5")
+    assert reset_msg == "saved"
     assert saved[-1] == _workflow.AcpAdapterPrefs()
-    assert probe.await_count == 2
+    assert probed_models == []
+    assert "agy" in cache
+
+    cache.clear()
+    _model_picker._cache_file().unlink(missing_ok=True)
+    cache["agy"] = _workflow.AcpConfigCacheEntry(runner, choices)
+    responses[None] = AcpResult(status="completed", config_choices=())
+    empty = await make_turn("/agy model refresh")._plan(api, "empty")
+    assert isinstance(empty, str) and "did not advertise" in empty
+    assert not cache
+
+    _model_picker._cache_file().unlink(missing_ok=True)
+    single = replace(choices[0], options=choices[0].options[:1])
+    responses[None] = AcpResult(status="completed", config_choices=(single, choices[1]))
+    from agere.app_server._acp_children._child_run import ChildToolResult
+
+    response = UserQuestionResult.model_validate({
+        "answers": [
+            {"question": "Which thinking level should AGY use?", "answer": "Low"}
+        ]
+    })
+    single_api = AsyncMock()
+    single_api.tool.return_value = ChildToolResult(content=response.model_dump_json())
+    await make_turn("/agy model")._plan(single_api, "single")
+    assert len(single_api.tool.await_args.kwargs["arguments"]["questions"]) == 1
+    assert saved[-1] == _workflow.AcpAdapterPrefs("gemini-4-neon", "low")
+
+    cache.clear()
+    responses[None] = AcpResult(status="completed", config_choices=(single,))
+    only_model = await make_turn("/agy model refresh")._plan(single_api, "single-only")
+    assert isinstance(only_model, str) and "advertises only one model" in only_model
 
 
 @pytest.mark.asyncio
@@ -2877,8 +3078,12 @@ async def test_acp_permissions_card_shows_and_revokes_session_allow_all(
             session_allowed=grants,
         )
 
+    assert "Prompt: detailed" in turn("/agy permissions detailed")._permissions_card()
+    assert "Prompt: simple" in turn("/agy permissions simple")._permissions_card()
     card = turn("/agy permissions")._permissions_card()
+    assert "Approval policy: ask" in card
     assert "Session allow-all: enabled" in card
+    assert "Fetch: allowed" in card
     grant_id = _workflow._grant_id(SESSION_ALLOW_ALL_KEY)
     assert grant_id in card
     revoked = turn(f"/agy permissions revoke {grant_id}")._permissions_card()
@@ -2888,65 +3093,338 @@ async def test_acp_permissions_card_shows_and_revokes_session_allow_all(
 
 
 @pytest.mark.asyncio
-async def test_acp_adapter_prefs_round_trip_and_reset_override(tmp_path: Path) -> None:
-    from types import SimpleNamespace
+async def test_acp_adapter_prefs_round_trip_and_reset_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from unittest.mock import AsyncMock
 
-    from agere.app_server._acp_children._workflow import AcpAdapterPrefs
-    from agere.app_server._unified_harness_backend_adapter import (
-        UnifiedHarnessBackendAdapter,
+    from agere.app_server._acp_children._model_picker import AcpAdapterPrefs
+    from agere.app_server._acp_children._settings import (
+        adapter_prefs,
+        save_adapter_prefs,
     )
     from agere.core.config.agere_schema import AgereConfigSchema
     from agere.core.config.layers.default import DefaultConfigLayer
+    from agere.core.config.layers.managed import LocalManagedConfigLayer
+    from agere.core.config.layers.overrides import OverridesLayer
     from agere.core.config.layers.user import UserConfigLayer
-    from agere.core.config.models import AcpAdapterConfig
-    from agere.core.config.orchestrator import ConfigOrchestrator, FieldMutation
+    from agere.core.config.orchestrator import ConfigOrchestrator
+    from agere.core.config.types import LayerConfigSnapshot
 
     config_file = tmp_path / "config.toml"
     config_file.write_text('theme = "dark"\n', encoding="utf-8")
 
     async def make_orchestrator() -> ConfigOrchestrator[AgereConfigSchema]:
-        user_layer = UserConfigLayer(path=config_file)
+        user = UserConfigLayer(path=config_file)
         return await ConfigOrchestrator.create(
             schema=AgereConfigSchema,
-            layers=[DefaultConfigLayer(schema=AgereConfigSchema), user_layer],
-            default_layer_resolver=lambda: user_layer,
+            layers=[
+                DefaultConfigLayer(schema=AgereConfigSchema),
+                user,
+                OverridesLayer(data={}),
+            ],
+            default_layer_resolver=lambda: user,
         )
 
-    orchestrator = await make_orchestrator()
-
-    stub = UnifiedHarnessBackendAdapter.__new__(UnifiedHarnessBackendAdapter)
-    stub._context = SimpleNamespace(config_orchestrator=orchestrator)  # type: ignore[assignment]
-    stub._acp_model_overrides = {}
-
-    warning = await stub._persist_acp_adapter_prefs(
-        "agy", AcpAdapterPrefs(model="claude-opus-5-5", thought_level="low")
-    )
-    assert warning is None
-    assert stub._acp_adapter_prefs("agy") == AcpAdapterPrefs(
-        model="claude-opus-5-5", thought_level="low"
-    )
+    orch = await make_orchestrator()
+    prefs = AcpAdapterPrefs("user-model", "low")
+    assert f"`{config_file}`" in await save_adapter_prefs(orch, "agy", prefs)
+    assert adapter_prefs(orch, "agy") == prefs
     reloaded = await make_orchestrator()
     assert reloaded.config.theme == "dark"
-    assert reloaded.config.acp_adapters["agy"] == AcpAdapterConfig(
-        model="claude-opus-5-5", thought_level="low"
-    )
+    assert adapter_prefs(reloaded, "agy") == prefs
+    await save_adapter_prefs(orch, "agy", AcpAdapterPrefs())
+    assert "agy" not in (await make_orchestrator()).config.acp_adapters
 
-    # Reset clears disk entry while retaining other settings.
-    assert await stub._persist_acp_adapter_prefs("agy", AcpAdapterPrefs()) is None
-    reloaded2 = await make_orchestrator()
-    assert reloaded2.config.theme == "dark"
-    assert "agy" not in reloaded2.config.acp_adapters
+    await save_adapter_prefs(orch, "agy", prefs)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(
+            orch.get_layer(UserConfigLayer.NAME),
+            "_save_to_store",
+            AsyncMock(side_effect=PermissionError("read only")),
+        )
+        message = await save_adapter_prefs(orch, "agy", AcpAdapterPrefs())
+        assert "in memory only" in message
+        assert adapter_prefs(orch, "agy") == AcpAdapterPrefs()
+        assert adapter_prefs(await make_orchestrator(), "agy") == prefs
 
-    # Failed disk reset still overrides in-session prefs so old model does not leak back.
-    await stub._persist_acp_adapter_prefs(
-        "agy", AcpAdapterPrefs(model="claude-opus-5-5", thought_level="high")
+    managed = LocalManagedConfigLayer(path=tmp_path / "managed.toml")
+    managed_snapshot = LayerConfigSnapshot(
+        data={"acp_adapters": {"agy": {"model": "enforced"}}}, fingerprint="managed"
     )
-    orchestrator.mutate_field = AsyncMock(  # type: ignore[method-assign]
-        return_value=FieldMutation(
-            previous={}, failures=[PermissionError("read-only config")]
+    monkeypatch.setattr(
+        managed, "_build_config_snapshot", AsyncMock(return_value=managed_snapshot)
+    )
+    orch.insert_layer(managed, len(orch.layers))
+    await orch.arebuild()
+    for requested in (prefs, AcpAdapterPrefs()):
+        message = await save_adapter_prefs(orch, "agy", requested)
+        assert "did not take effect" in message
+        assert "enforced" in message
+        assert adapter_prefs(orch, "agy").model == "enforced"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supplied", [False, True])
+async def test_acp_model_reports_memory_only_for_ephemeral_targets(
+    supplied: bool,
+) -> None:
+    from agere.app_server._acp_children._model_picker import AcpAdapterPrefs
+    from agere.app_server._acp_children._settings import (
+        adapter_prefs,
+        save_adapter_prefs,
+    )
+    from agere.core.config.agere_schema import AgereConfigSchema
+    from agere.core.config.layers.default import DefaultConfigLayer
+    from agere.core.config.layers.overrides import OverridesLayer
+    from agere.core.config.layers.user import SuppliedUserConfigLayer
+    from agere.core.config.orchestrator import ConfigOrchestrator
+
+    target = SuppliedUserConfigLayer(data={}) if supplied else OverridesLayer(data={})
+    orch = await ConfigOrchestrator.create(
+        schema=AgereConfigSchema,
+        layers=[DefaultConfigLayer(schema=AgereConfigSchema), target],
+        default_layer_resolver=lambda: target,
+    )
+    for prefs in (AcpAdapterPrefs("test-model", "low"), AcpAdapterPrefs()):
+        message = await save_adapter_prefs(orch, "agy", prefs)
+        assert "in memory only" in message
+        assert "config.toml" not in message
+        assert adapter_prefs(orch, "agy") == prefs
+
+
+@pytest.mark.asyncio
+async def test_acp_live_native_policy(
+    asking_root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from acp import schema
+
+    from agere.app_server._acp_children import PermissionRequest, _workflow
+    from agere.app_server.protocol import ApprovalPolicySwitchParams
+    from agere.core.agents.models import ApprovalPolicyName
+
+    # api_host reuses its initial context, so exercise the switchable policy
+    # rather than pinning the fixture's raw session-wide bypass flag.
+    adapter = asking_root.api.adapter
+    assert adapter._acp_approval().policy == ApprovalPolicyName.ASK
+    await adapter.switch_approval_policy(
+        ApprovalPolicySwitchParams(
+            session_id=adapter.session_id, approval_policy="auto-approve"
         )
     )
-    fail_warning = await stub._persist_acp_adapter_prefs("agy", AcpAdapterPrefs())
-    assert fail_warning is not None and "PermissionError" in fail_warning
-    assert stub._acp_adapter_prefs("agy") == AcpAdapterPrefs()
+    assert adapter._acp_approval().policy == ApprovalPolicyName.AUTO_APPROVE
+    choose = AsyncMock(return_value="Deny")
+    monkeypatch.setattr(_workflow, "_choose", choose)
+    handler = _workflow._make_permission_handler(
+        AsyncMock(),
+        "turn",
+        provider_label="AGY",
+        workspace=tmp_path,
+        approval=adapter._acp_approval,
+    )
+    once = schema.PermissionOption(option_id="ok", kind="allow_once", name="Once")
+    for raw in ("git status", "jq . data.json", "git status; git diff --stat"):
+        assert (
+            await handler(
+                PermissionRequest(
+                    "s", "t", "inspect", (once,), tool_kind="execute", raw_input=raw
+                )
+            )
+            == "ok"
+        ), raw
+    choose.assert_not_awaited()
+
+    web = PermissionRequest(
+        "s",
+        "web",
+        "fetch",
+        (once,),
+        tool_kind="fetch",
+        raw_input={"url": "https://example.org/docs"},
+    )
+    assert await handler(web) == "ok"
+    choose.assert_not_awaited()
+    for policy in (ApprovalPolicyName.ASK, ApprovalPolicyName.ACCEPT_EDITS):
+        await adapter.switch_approval_policy(
+            ApprovalPolicySwitchParams(
+                session_id=adapter.session_id, approval_policy=policy.value
+            )
+        )
+        assert adapter._acp_approval().policy == policy
+        assert await handler(web) is None
+        assert policy.value in choose.await_args_list[-1].kwargs["context"]
+    assert choose.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_acp_model_disk_cache_and_rpc_round_trip(
+    asking_root: _Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from unittest.mock import AsyncMock
+
+    from agere.app_server._acp_children import _model_picker, _workflow
+    from agere.app_server._acp_children._acp_client import (
+        AcpConfigChoice,
+        AcpResult,
+        AcpSelectOption,
+    )
+    from agere.app_server._plugin_commands import PluginCommand
+    from agere.app_server.protocol import AcpModelsReadResponse, AcpModelsUpdateResponse
+
+    runner = tmp_path / "agy-runner.exe"
+    runner.write_text("v1", encoding="utf-8")
+    command = PluginCommand(
+        command_id="agy:agy",
+        command="agy",
+        description="AGY",
+        revision="rev-1",
+        plan_mode="plan",
+        plan_subword="plan",
+        purposes=("plan", "review"),
+        adapter="agy",
+        program="agy",
+        arguments=("acp",),
+        display_name="AGY",
+        review_subword="review",
+    )
+    base_choices = (
+        AcpConfigChoice(
+            config_id="model",
+            category="model",
+            name="Model",
+            current_value="gemini-4-neon",
+            options=(
+                AcpSelectOption(value="gemini-4-neon", name="Gemini Neon"),
+                AcpSelectOption(value="orchestrator", name="Orchestrator"),
+            ),
+        ),
+        AcpConfigChoice(
+            config_id="thought_level",
+            category="thought_level",
+            name="Thinking Level",
+            current_value="high",
+            options=(
+                AcpSelectOption(value="low", name="Low"),
+                AcpSelectOption(value="high", name="High"),
+            ),
+        ),
+    )
+    orch_choices = (
+        AcpConfigChoice(
+            config_id="model",
+            category="model",
+            name="Model",
+            current_value="orchestrator",
+            options=base_choices[0].options,
+        ),
+    )
+    entry = _model_picker.AcpConfigCacheEntry(
+        runner,
+        base_choices,
+        {"gemini-4-neon": base_choices, "orchestrator": orch_choices},
+    )
+    _model_picker.save_disk_cache("agy", runner, entry)
+    loaded = _model_picker.load_disk_cache("agy", runner)
+    assert loaded is not None
+    assert loaded.choices_for("gemini-4-neon") == base_choices
+    assert loaded.choices_for("orchestrator") == orch_choices
+
+    # Changing runner size/mtime invalidates disk cache.
+    runner.write_text("v2-updated", encoding="utf-8")
+    os.utime(runner, None)
+    assert _model_picker.load_disk_cache("agy", runner) is None
+
+    adapter = asking_root.api.adapter
+    monkeypatch.setattr(adapter, "session_plugin_commands", lambda: (command,))
+    monkeypatch.setattr(
+        _workflow, "resolve_runner_status", lambda *_args: (runner, None)
+    )
+    probe = AsyncMock(
+        return_value=AcpResult(
+            status="completed",
+            config_choices=base_choices,
+            model_choices=(
+                ("gemini-4-neon", base_choices),
+                ("orchestrator", orch_choices),
+            ),
+        )
+    )
+    monkeypatch.setattr(_model_picker, "run_prompt", probe)
+
+    cold = (
+        await adapter.dispatch_extension(
+            "acp/models/read",
+            {"sessionId": adapter.session_id, "command": "agy", "cacheOnly": True},
+        )
+    ).response
+    assert isinstance(cold, AcpModelsReadResponse)
+    assert cold.models == [] and cold.cached is False
+    probe.assert_not_awaited()
+
+    live = (
+        await adapter.dispatch_extension(
+            "acp/models/read",
+            {"sessionId": adapter.session_id, "command": "agy", "refresh": True},
+        )
+    ).response
+    assert isinstance(live, AcpModelsReadResponse)
+    assert live.cached is False
+    assert [m.value for m in live.models] == ["gemini-4-neon", "orchestrator"]
+    assert [t.value for t in live.models[0].thought_levels] == ["low", "high"]
+    assert live.models[1].thought_levels == []
+    assert probe.await_count == 1
+    assert probe.await_args is not None
+    assert probe.await_args.args[0].probe_all_models is True
+
+    cached = (
+        await adapter.dispatch_extension(
+            "acp/models/read",
+            {"sessionId": adapter.session_id, "command": "agy", "cacheOnly": True},
+        )
+    ).response
+    assert isinstance(cached, AcpModelsReadResponse)
+    assert cached.cached is True
+    assert len(cached.models) == 2
+    assert probe.await_count == 1
+
+    updated = (
+        await adapter.dispatch_extension(
+            "acp/models/update",
+            {
+                "sessionId": adapter.session_id,
+                "command": "agy",
+                "model": "gemini-4-neon",
+                "thoughtLevel": "low",
+            },
+        )
+    ).response
+    assert isinstance(updated, AcpModelsUpdateResponse)
+    assert updated.model == "gemini-4-neon"
+    assert updated.thought_level == "low"
+    assert "gemini-4-neon" in updated.summary
+
+    direct = (
+        await adapter.dispatch_extension(
+            "acp/models/update",
+            {
+                "sessionId": adapter.session_id,
+                "command": "agy",
+                "query": "Orchestrator",
+            },
+        )
+    ).response
+    assert isinstance(direct, AcpModelsUpdateResponse)
+    assert direct.model == "orchestrator"
+    assert direct.thought_level is None
+
+    reset = (
+        await adapter.dispatch_extension(
+            "acp/models/update",
+            {"sessionId": adapter.session_id, "command": "agy", "reset": True},
+        )
+    ).response
+    assert isinstance(reset, AcpModelsUpdateResponse)
+    assert reset.model is None and reset.thought_level is None

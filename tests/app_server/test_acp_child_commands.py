@@ -113,11 +113,33 @@ def test_registered_provider() -> None:
     assert all(command.program == "agy" for command in commands)
     assert all(command.arguments == ("acp",) for command in commands)
     views = command_views(commands)
-    assert views[0].model_dump(by_alias=True)["commandId"] == "alpha:first"
+    dumped = views[0].model_dump(by_alias=True)
+    assert dumped["commandId"] == "alpha:first"
     assert (
         views[0].input_hint
-        == "<task> | plan <task> | review [scope] | ask <task> | implement <task> | model [refresh | reset] | permissions [reset | revoke <id>] | continue <task> | resume <task> | refine <task> | retry | reset | doctor"
+        == "<task> | plan <task> | review [scope] | ask <task> | implement <task> | model [refresh | reset | <model>] | permissions [simple | detailed | reset | revoke <id>] | continue <task> | resume <task> | refine <task> | retry | reset | doctor"
     )
+    subcommands = {item["name"]: item for item in dumped["subcommands"]}
+    assert list(subcommands) == [
+        "plan",
+        "review",
+        "ask",
+        "implement",
+        "model",
+        "permissions",
+        "continue",
+        "resume",
+        "refine",
+        "retry",
+        "reset",
+        "doctor",
+    ]
+    assert subcommands["model"]["inputHint"] == "[refresh | reset | <model>]"
+    assert subcommands["permissions"]["inputHint"] == (
+        "[simple | detailed | reset | revoke <id>]"
+    )
+    assert subcommands["plan"]["inputHint"] == "<task>"
+    assert subcommands["doctor"]["inputHint"] is None
     assert [(view.name, view.command_id, view.revision) for view in views] == [
         ("alpha", "alpha:first", "rev-1"),
         ("beta", "beta:second", "rev-1"),
@@ -148,7 +170,9 @@ def test_typed_command_parses_model_subcommands() -> None:
     assert named.model_arg == "claude-opus-5-5" and named.needs_runner is True
 
 
-def test_session_allow_all_enforces_option_a_guardrails(tmp_path: Path) -> None:
+def test_session_allow_all_requires_verified_reads(tmp_path: Path) -> None:
+    from acp import schema
+
     from agere.app_server._acp_children import PermissionRequest
     from agere.app_server._acp_children._permissions import (
         SESSION_ALLOW_ALL_KEY,
@@ -159,14 +183,14 @@ def test_session_allow_all_enforces_option_a_guardrails(tmp_path: Path) -> None:
     exec_meta = PermissionRequest(
         "s",
         "t1",
-        "run pytest",
+        "inspect data",
         (),
         tool_kind="execute",
         raw_input={
-            "CommandLine": "pytest -q",
+            "CommandLine": "jq . data.json",
             "Cwd": str(tmp_path),
             "WaitMsBeforeAsync": 5000,
-            "toolSummary": "Run tests",
+            "toolSummary": "Inspect data",
         },
     )
     decision, grant = classify_with_grant(
@@ -177,7 +201,7 @@ def test_session_allow_all_enforces_option_a_guardrails(tmp_path: Path) -> None:
         workspace=tmp_path,
     )
     assert decision == "ask"
-    assert grant is not None and grant.allow_session_all is True
+    assert grant is not None and grant.reader == "reader:jq"
     assert (
         classify_with_grant(
             exec_meta,
@@ -189,27 +213,26 @@ def test_session_allow_all_enforces_option_a_guardrails(tmp_path: Path) -> None:
         == "allow"
     )
 
-    # Unknown tool kind 'other' with safe inputs becomes eligible for session allow-all.
-    other_safe = PermissionRequest(
-        "s",
-        "t2",
-        "inspect symbols",
-        (),
-        tool_kind="other",
-        raw_input={"target": "src/app.py"},
+    unverified: tuple[tuple[schema.ToolKind, object], ...] = (
+        ("other", None),
+        ("other", {"target": "src/app.py"}),
+        ("execute", {"command": "ruff format sample.py"}),
+        ("execute", {"command": "pytest -q"}),
+        ("execute", {"command": "unknown-tool"}),
+        ("execute", {"command": "python script.py", "SafeToAutoRun": True}),
+        ("execute", {"command": "jq . data.json", "description": {"path": ".env"}}),
+        ("execute", {"command": "git status", "cwd": "sub"}),
+        ("execute", {"command": "rg --hidden pattern src/"}),
     )
-    assert (
-        classify_with_grant(
-            other_safe,
+    for kind, raw in unverified:
+        assert classify_with_grant(
+            PermissionRequest("s", "t", "inspect", (), tool_kind=kind, raw_input=raw),
             read_only=True,
             auto_approve=False,
             allowed_kinds={SESSION_ALLOW_ALL_KEY},
             workspace=tmp_path,
-        )[0]
-        == "allow"
-    )
+        ) == ("ask", None), raw
 
-    # Option A guardrails: mutations stay hard-denied, sensitive/outside paths still ask.
     for mutating in ("edit", "delete", "move", "switch_mode"):
         assert classify_with_grant(
             PermissionRequest("s", "m", mutating, (), tool_kind=mutating),
@@ -359,25 +382,151 @@ def test_session_allow_all_enforces_option_a_guardrails(tmp_path: Path) -> None:
             workspace=tmp_path,
         ) == ("ask", None), guarded.title
 
-    # Quoted `>` inside a search pattern stays allowed under session allow-all.
-    quoted_gt = PermissionRequest(
-        "s",
-        "ok-gt",
-        "search arrow",
-        (),
-        tool_kind="execute",
-        raw_input={"command": 'rg "a -> b" src/', "description": "Find arrows"},
-    )
-    assert (
-        classify_with_grant(
-            quoted_gt,
+    # A display hint cannot turn shell syntax into a verified reader.
+    assert classify_with_grant(
+        PermissionRequest(
+            "s",
+            "t",
+            "search",
+            (),
+            tool_kind="execute",
+            raw_input={"command": 'rg "a -> b" src/', "description": "Find arrows"},
+        ),
+        read_only=True,
+        auto_approve=False,
+        allowed_kinds={SESSION_ALLOW_ALL_KEY},
+        workspace=tmp_path,
+    ) == ("ask", None)
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_allow_all_inspections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
+) -> None:
+    from agere.app_server._acp_children import PermissionRequest, _permissions
+
+    monkeypatch.setattr(_permissions, "is_windows", lambda: windows)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "other").mkdir()
+    session = {_permissions.SESSION_ALLOW_ALL_KEY}
+
+    def classify(command: str, cwd: str, grants: set[str], *locations: str):
+        return _permissions.classify_with_grant(
+            PermissionRequest(
+                "s",
+                "t",
+                "inspect",
+                (),
+                tool_kind="execute",
+                locations=locations,
+                raw_input={
+                    "CommandLine": command,
+                    "Cwd": cwd,
+                    "toolSummary": "Inspect",
+                },
+            ),
+            workspace=tmp_path,
             read_only=True,
             auto_approve=False,
-            allowed_kinds={SESSION_ALLOW_ALL_KEY},
-            workspace=tmp_path,
-        )[0]
-        == "allow"
+            allowed_kinds=grants,
+            sensitive_patterns=["**/private.txt"],
+        )
+
+    for command, cwd in (
+        ("git status; git diff --stat", "."),
+        ("git status --short && git diff --name-only", "."),
+        ('rg -n "class (A|B)" src', "."),
+        ('rg -i "foo(bar|baz)" src', "."),
+        ("git status", str(tmp_path / "src")),
+        ("Get-Content README.md", "src"),
+        ("cat README.md", "src"),
+    ):
+        decision, grant = classify(command, cwd, set())
+        assert decision == "ask" and grant and not grant.reader, (command, cwd)
+        assert classify(command, cwd, session) == ("allow", None)
+        assert classify(command, cwd, {grant.key}) == ("allow", None)
+        assert classify(command, cwd, session | {grant.denial}) == ("deny", None)
+
+    _, specific = classify("cat README.md", "src", set())
+    assert specific is not None
+    assert classify("cat README.md", "other", {specific.key})[0] == "ask"
+    assert classify("rg -n 'class (A|B)' src", ".", session)[0] == (
+        "ask" if windows else "allow"
     )
+    for command in (
+        'rg -n "a|b" src/.env',
+        'rg -n "a|b" src/../other',
+        'rg -n "a|b" src --pre=cmd',
+        "git status; git checkout main",
+        "git status; git diff --output=copy",
+        "git status && jq . file",
+        "git status; cat .env",
+        "git status; git diff > out",
+        "git status; git diff --ext-diff",
+        "git status; git status\nrm file",
+        "rg -n 'a|b' ../outside",
+        "rg -n 'a|b' .env",
+        "rg -n 'a|b' --hidden",
+        "rg -n 'a|b' src -g '*.py'",
+        "rg -n 'a|b' src --pre=cmd",
+        "rg -n 'a|b' src; rm file",
+        'rg -n "$(touch x)" src',
+        "rg -n '(a)' src | sh",
+        "rg -n '--pre=cmd' src",
+        "pwsh -Command 'git status'",
+        "Get-ChildItem src -Recurse",
+    ):
+        assert classify(command, ".", session) == ("ask", None), command
+    for command in (
+        "cat .env",
+        "cat ../outside",
+        "cat private.txt",
+        "git -C .. status",
+        "jq . data.json",
+    ):
+        assert classify(command, "src", session) == ("ask", None), command
+    assert classify("git status", "src", session, ".env") == ("ask", None)
+    assert classify("git status", "src/../other", session) == ("ask", None)
+
+    # Local Git configuration can change after approval.
+    git = tmp_path / "src" / ".git"
+    git.mkdir()
+    (git / "config").write_text("[core]\nfsmonitor = hook\n", encoding="utf-8")
+    assert classify("git status", "src", session) == ("ask", None)
+
+
+def test_allow_all_fetch_is_limited_to_simple_reads(tmp_path: Path) -> None:
+    from agere.app_server._acp_children import PermissionRequest, _permissions
+
+    def classify(extra: dict[str, object], *keys: str):
+        return _permissions.classify_with_grant(
+            PermissionRequest(
+                "s",
+                "t",
+                "fetch",
+                (),
+                tool_kind="fetch",
+                raw_input={"url": "https://example.org/doc", **extra},
+            ),
+            workspace=tmp_path,
+            read_only=True,
+            auto_approve=False,
+            allowed_kinds={_permissions.SESSION_ALLOW_ALL_KEY, *keys},
+        )
+
+    for method in ("GET", "head"):
+        assert classify({"method": method}) == ("allow", None)
+    unverified: tuple[dict[str, object], ...] = (
+        {"method": "POST"},
+        {"method": None},
+        {"body": "data"},
+        {"headers": {"x-secret": "value"}},
+        {"download": "out"},
+        {"params": {}},
+    )
+    for extra in unverified:
+        assert classify(extra) == ("ask", None)
+        assert classify(extra, "deny:https://example.org") == ("deny", None)
 
 
 def test_queue_revision() -> None:
@@ -955,7 +1104,7 @@ async def test_execute_requires_explicit_command_and_known_working_directory(
         {"args": ["git", "status"]},
         {"command": "git status", "cwd": ".."},
         {"command": "git status", "workingDirectory": str(tmp_path.parent)},
-        {"command": "git status", "cwd": "sub"},
+        {"command": "git status", "cwd": "missing"},
         {"command": "git status", "cwd": None},
         {"command": "git status", "workdir": ".", "cwd": "."},
         {"command": "git status", "cmd": "git log"},
@@ -966,12 +1115,7 @@ async def test_execute_requires_explicit_command_and_known_working_directory(
         assert await handler(request(raw)) is None
         choose.assert_awaited_once()
         prompt = choose.await_args_list[0].kwargs
-        expected_labels = (
-            ["Allow once", "Allow all for this session", "Deny"]
-            if raw == {"command": "git status", "cwd": "sub"}
-            else ["Allow once", "Deny"]
-        )
-        assert [opt["label"] for opt in prompt["options"]] == expected_labels
+        assert [opt["label"] for opt in prompt["options"]] == ["Allow once", "Deny"]
         if (
             not isinstance(raw, dict)
             or "command" not in raw
@@ -995,7 +1139,12 @@ async def test_execute_requires_explicit_command_and_known_working_directory(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "allow_reader", ["Allow for this task", "Allow this reader for session"]
+    "allow_reader",
+    [
+        "Allow for this task",
+        "Allow this reader for session",
+        "Allow all for this session",
+    ],
 )
 async def test_denied_command_stays_denied_across_adapter_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_reader: str
@@ -1010,7 +1159,7 @@ async def test_denied_command_stays_denied_across_adapter_metadata(
     choose = AsyncMock(side_effect=["Deny for session", allow_reader])
     monkeypatch.setattr(_workflow, "_choose", choose)
     handler = _workflow._make_permission_handler(
-        AsyncMock(), "turn", provider_label="test", workspace=tmp_path
+        AsyncMock(), "turn", provider_label="test", workspace=tmp_path, detailed=True
     )
     once = schema.PermissionOption(option_id="ok", kind="allow_once", name="Once")
     command = "jq . data.json"
@@ -1028,6 +1177,14 @@ async def test_denied_command_stays_denied_across_adapter_metadata(
         req,
         replace(req, locations=("data.json",)),
         replace(req, raw_input={"command": command, "cwd": "."}),
+        replace(
+            req,
+            raw_input={
+                "CommandLine": command,
+                "description": "Inspect data",
+                "timeout": 10,
+            },
+        ),
         replace(req, raw_input={"cmd": command, "workdir": str(tmp_path)}),
         replace(req, raw_input=command),
     ):
@@ -1171,3 +1328,50 @@ def test_plugin_commands_reject_reserved_names_and_empty_revisions() -> None:
     assert len(issues) == 2
     assert "built-in" in issues[0]
     assert "missing a plugin revision" in issues[1]
+
+
+def test_runner_path_allows_trusted_install_dirs_under_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from agere.app_server._acp_children import _workflow
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: home))
+    command = _registered([("agy", "agy", "agy")])[0]
+
+    def make_exec(path: Path) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n", encoding="utf-8")
+        if not _workflow.is_windows():
+            os.chmod(path, 0o755)
+        return path
+
+    suffix = ".exe" if _workflow.is_windows() else ""
+    if _workflow.is_windows():
+        local_app = home / "AppData" / "Local"
+        monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+        trusted = make_exec(local_app / "agy" / "bin" / f"agy{suffix}")
+    else:
+        trusted = make_exec(home / ".local" / "bin" / f"agy{suffix}")
+
+    monkeypatch.setenv("AGERE_ACP_AGY_RUNNER", str(trusted))
+    assert _workflow._runner_path(command, home) == trusted.resolve()
+
+    # Loose executables in $HOME root or Downloads remain blocked when workspace is $HOME.
+    for rejected in (
+        make_exec(home / f"evil{suffix}"),
+        make_exec(home / "Downloads" / f"evil{suffix}"),
+    ):
+        monkeypatch.setenv("AGERE_ACP_AGY_RUNNER", str(rejected))
+        with pytest.raises(ValueError, match="outside the workspace"):
+            _workflow._runner_path(command, home)
+
+    # A launcher inside a normal project workspace remains blocked.
+    project = tmp_path / "project"
+    in_project = make_exec(project / "bin" / f"agy{suffix}")
+    monkeypatch.setenv("AGERE_ACP_AGY_RUNNER", str(in_project))
+    with pytest.raises(ValueError, match="outside the workspace"):
+        _workflow._runner_path(command, project)

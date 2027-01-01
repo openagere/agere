@@ -1194,7 +1194,18 @@ purposes = ["plan", "review"]
   `delete`, `move`, `switch_mode`) are denied via `reject_once` so the turn can
   continue. The host uses only one-shot ACP options, never an adapter's
   permanent allow or reject. Choose **Allow once** or **Deny** for an
-  individual request. **Allow for this task** includes follow-up reviews for
+  individual request. The default prompt also offers **Allow for this task**
+  for eligible reads. Use `/agy permissions detailed` to expose session
+  choices on the next eligible prompt and `/agy permissions simple` to
+  hide them again. Changing the view preserves existing grants.
+  `/agy permissions` shows the live approval policy, workspace and executors.
+  Ask and Accept Edits keep external planning read-only. Smart Approve
+  classifies eligible shell inspections through the host. Auto Approve covers
+  eligible reads and simple fetches without a second session grant. Host
+  denials and protected scopes still apply. Disabling automatic approval also
+  disables external Allow all. Agere implements and tests under its native
+  tool policy after the user confirms the handoff.
+  **Allow for this task** includes follow-up reviews for
   the same eligible reader or web origin. **Allow this site for session** is
   scoped to one origin. Web permissions treat hostnames case-insensitively
   and match explicit and omitted default ports (HTTP 80, HTTPS 443).
@@ -1203,15 +1214,28 @@ purposes = ["plan", "review"]
   origin and takes priority over broader task and session grants. The same
   command text retains its decision across equivalent command fields, root
   directory spellings and safe location metadata.
-  **Allow all for this session** covers subsequent
-  eligible web fetches. For eligible read-only commands, **Allow this command
+  **Allow all for this session** covers verified read-only commands and
+  simple GET or HEAD fetches without extra inputs. Requests that still need
+  approval explain why. Denials still win across equivalent command fields
+  and validated display or timeout metadata. For eligible read-only commands, **Allow this command
   for session** remembers the exact command, and **Allow this reader for
   session** covers the same reader with different arguments. The host checks
   options, workspace paths and sensitive patterns on every request. Arbitrary
   scripts, unknown tools and sensitive or outside reads still require a decision.
-  A title alone cannot authorize a command. Automatic approval and saved
-  grants require an unambiguous command with no extra inputs and a working
-  directory that defaults to or resolves to the workspace root.
+  A title alone cannot authorize a command. The host requires an unambiguous
+  command with no unknown inputs. Automatic checks and reader grants use
+  the workspace root. Selected pairs of Git inspections at the root, quoted
+  rg searches and simple reads in verified subdirectories can be authorized
+  for an exact command and directory without granting the whole reader.
+  Use double quotes for these search expressions on Windows.
+- Use `/agy model` to choose the external model and thinking level. A
+  single-model adapter can still offer thinking levels. Switching directly
+  with `/agy model <model>` clears the previous model's thinking preference.
+  `/agy model refresh` discards cached choices and probes again.
+  `/agy model reset` clears preferences and cached choices. The response
+  reports the effective settings and where they were saved. The
+  `[acp_adapters.agy]` fields `model` and `thought_level` use the adapter's
+  option values. Enforced configuration takes precedence.
 - Use `/agy permissions` to see decisions, `/agy permissions revoke <id>` to remove one, and `/agy permissions reset` to clear
   them. Grants are in memory for this session, workspace, plugin and launcher.
   Closing, rewinding or changing that binding clears them.

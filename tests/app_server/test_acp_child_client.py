@@ -1727,3 +1727,166 @@ async def test_run_prompt_probe_and_apply_model_via_config_options(
     assert run_result.status == "completed"
     assert run_result.applied_model == "claude-opus-5-5"
     assert run_result.applied_thought_level == "low"
+
+
+@pytest.mark.asyncio
+async def test_probe_all_models_collects_each_models_thought_levels_in_one_session(
+    tmp_path: Path,
+) -> None:
+    model_opt = {
+        "id": "model",
+        "category": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": "gemini-4-neon",
+        "options": [
+            {"value": "gemini-4-neon", "name": "Gemini Neon"},
+            {"value": "orchestrator", "name": "Orchestrator"},
+            {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+        ],
+    }
+    neon_thought = {
+        "id": "thought_level",
+        "category": "thought_level",
+        "name": "Thinking Level",
+        "type": "select",
+        "currentValue": "high",
+        "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}],
+    }
+    opus_thought = {
+        "id": "thought_level",
+        "category": "thought_level",
+        "name": "Thinking Level",
+        "type": "select",
+        "currentValue": "medium",
+        "options": [
+            {"value": "minimal", "name": "Minimal"},
+            {"value": "medium", "name": "Medium"},
+            {"value": "deep", "name": "Deep"},
+        ],
+    }
+    base = _launch(
+        tmp_path,
+        {
+            "configOptions": [_mode("plan"), model_opt, neon_thought],
+            "applied": [_mode("plan"), model_opt, neon_thought],
+            "appliedByValue": {
+                "model:orchestrator": [
+                    {**model_opt, "currentValue": "orchestrator"},
+                    _mode("plan"),
+                ],
+                "model:claude-opus-5-5": [
+                    {**model_opt, "currentValue": "claude-opus-5-5"},
+                    opus_thought,
+                    _mode("plan"),
+                ],
+            },
+        },
+    )
+    result = await run_prompt(
+        AcpLaunch(
+            provider=base.provider,
+            program=base.program,
+            arguments=base.arguments,
+            cwd=base.cwd,
+            env=base.env,
+            probe_only=True,
+            probe_all_models=True,
+        ),
+        message="",
+        plan_mode="plan",
+        on_update=_ignore,
+        on_permission=_deny,
+    )
+    assert result.status == "completed"
+    by_model = dict(result.model_choices)
+    assert set(by_model) == {"gemini-4-neon", "orchestrator", "claude-opus-5-5"}
+    neon_levels = next(
+        c for c in by_model["gemini-4-neon"] if c.category == "thought_level"
+    )
+    assert [o.value for o in neon_levels.options] == ["low", "high"]
+    assert not any(c.category == "thought_level" for c in by_model["orchestrator"])
+    opus_levels = next(
+        c for c in by_model["claude-opus-5-5"] if c.category == "thought_level"
+    )
+    assert [o.value for o in opus_levels.options] == ["minimal", "medium", "deep"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drift", ["model", "thought_level", "missing_mode", "changed_model"]
+)
+async def test_config_change_rechecks_mode_and_model_before_prompt(
+    tmp_path: Path, drift: str
+) -> None:
+    from dataclasses import replace
+
+    def option(category: str, value: str) -> dict[str, Any]:
+        return {
+            "id": category,
+            "category": category,
+            "type": "select",
+            "name": category,
+            "currentValue": value,
+            "options": [{"name": v, "value": v} for v in ("a", "b")],
+        }
+
+    initial = [_mode("plan"), option("model", "a"), option("thought_level", "a")]
+    model = [option("model", "b"), option("thought_level", "a")]
+    if drift != "missing_mode":
+        model.append(_mode("ask" if drift == "model" else "plan"))
+    thought = [
+        _mode("ask" if drift == "thought_level" else "plan"),
+        option("model", "a" if drift == "changed_model" else "b"),
+        option("thought_level", "b"),
+    ]
+    log = tmp_path / "messages"
+    launch = _launch(
+        tmp_path,
+        {
+            "configOptions": initial,
+            "appliedById": {
+                "policy": initial,
+                "model": model,
+                "thought_level": thought,
+            },
+        },
+        log=log,
+    )
+    result = await run_prompt(
+        replace(launch, model="b", thought_level="b"),
+        message="test",
+        plan_mode="plan",
+        on_update=_ignore,
+        on_permission=_deny,
+    )
+    assert result.status == "failed"
+    assert "session/prompt" not in _methods(log)
+    assert _methods(log).count("session/set_config_option") == (
+        2 if drift in {"model", "missing_mode"} else 3
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_dispatch_never_sends_prompt(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    log = tmp_path / "messages"
+    cancel = asyncio.Event()
+
+    async def cancel_when_ready(text: str) -> None:
+        if text.startswith("Waiting for "):
+            cancel.set()
+
+    launch = replace(_launch(tmp_path, {}, log=log), on_status=cancel_when_ready)
+    result = await run_prompt(
+        launch,
+        message="test",
+        plan_mode="plan",
+        on_update=_ignore,
+        on_permission=_deny,
+        cancel=cancel,
+    )
+    assert result.status == "cancelled"
+    assert "session/set_mode" in _methods(log)
+    assert "session/prompt" not in _methods(log)

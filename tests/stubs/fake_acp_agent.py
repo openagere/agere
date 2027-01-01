@@ -89,7 +89,15 @@ def main() -> int:
         elif method == "session/close":
             _reply(message["id"], {})
         elif method == "session/set_config_option":
-            _reply(message["id"], {"configOptions": scenario.get("applied", [])})
+            config_id = message["params"]["configId"]
+            value = str(message["params"].get("value", ""))
+            applied = scenario.get("appliedByValue", {}).get(
+                f"{config_id}:{value}",
+                scenario.get("appliedById", {}).get(
+                    config_id, scenario.get("applied", [])
+                ),
+            )
+            _reply(message["id"], {"configOptions": applied})
         elif method in {"session/new", "session/load"}:
             if method == "session/load":
                 _updates(session_id, list(scenario.get("replay", [])))

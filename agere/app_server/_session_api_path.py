@@ -100,7 +100,7 @@ from agere.app_server._unified_scheduled_loops import unified_session_dir
 from agere.app_server.approvals import ApprovalGate, SessionMode
 from agere.app_server.approvals._rules import ResolverApprovalRules
 from agere.app_server.approvals._tools import ToolMode
-from agere.app_server.approvals.policy import ConversationFacts
+from agere.app_server.approvals.policy import ConversationFacts, ToolCallPolicy
 from agere.app_server.approvals.session_api import open_approval
 from agere.app_server.events import HistoryEntryAdded, unchanged_prefix
 from agere.app_server.models import (
@@ -2391,26 +2391,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                     ),
                     record=_noop_approval_recorder,
                     facts=self._conversation_facts,
-                    policy=smart_approve_policy(
-                        routes=adapter._context.classifier_routes,
-                        sessions=adapter._context.smart_approve_sessions,
-                        telemetry=lambda _report: None,
-                        session_id=lambda: adapter.session_id,
-                        fallback_route=_missing_classifier_route,
-                        metadata=lambda: (
-                            adapter._completion_attribution("classify", 0)
-                            if adapter._completion_attribution is not None
-                            else {}
-                        ),
-                        affinity_id=adapter._completion_affinity_id,
-                        request_sent=lambda report: (
-                            adapter._context.request_sent.record(report)
-                        ),
-                        budget=lambda: adapter._context.completion_budget.budget,
-                        record=lambda call, record: adapter._record_smart_approve(
-                            call.session_id, call.tool_call_id, record
-                        ),
-                    ),
+                    policy=self.approval_classifier(record_calls=True),
                     timeouts=adapter._approval_timeout_state,
                     opened_at_lookup=self._callback_opened_at,
                 )
@@ -2425,6 +2406,31 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 await self._gate.attach()
             else:
                 await self._attach_gate()
+
+    def approval_classifier(self, *, record_calls: bool = False) -> ToolCallPolicy:
+        adapter = self._adapter
+        return smart_approve_policy(
+            routes=adapter._context.classifier_routes,
+            sessions=adapter._context.smart_approve_sessions,
+            telemetry=lambda _report: None,
+            session_id=lambda: adapter.session_id,
+            fallback_route=_missing_classifier_route,
+            metadata=lambda: (
+                adapter._completion_attribution("classify", 0)
+                if adapter._completion_attribution is not None
+                else {}
+            ),
+            affinity_id=adapter._completion_affinity_id,
+            request_sent=lambda report: adapter._context.request_sent.record(report),
+            budget=lambda: adapter._context.completion_budget.budget,
+            record=(
+                lambda call, record: adapter._record_smart_approve(
+                    call.session_id, call.tool_call_id, record
+                )
+            )
+            if record_calls
+            else None,
+        )
 
     def _approval_roots(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         context = self._adapter._context

@@ -52,9 +52,10 @@ flowchart LR
 
 ## 3. ACP 外部子代理的只读门禁与隔离
 
-当用户通过 `/agy` 等插件命令驱动外部 ACP 适配器时，宿主在 `_acp_children/_permissions.py` 施加比普通会话更严格的只读防线：
+外部规划和审查沿用主会话实时策略，实施经确认后由 Agere 原生工具执行。`_acp_children/_approval.py` 将已识别的请求交给宿主权限解析器，结合 `_acp_children/_permissions.py` 的只读检查裁决。分类器只评估可验证的未决 Shell 检查。具体范围见 [ACP 审批策略](acp-approval-design.md)。
+
 - **硬拒绝写操作**：`edit`、`delete`、`move`、`switch_mode` 直接回复 `reject_once`，既守住只读边界又允许分析回合继续。
-- **严防命令注入与越界读取**：复用 `analyze_shell_command_policy`，拒绝 PowerShell `{}`/`()` 脚本块、管道链 `;`/`&&`/`||`/重定向、递归读取参数、`git` 写操作与本地配置可执行辅助程序；命令标题仅作展示，绝不作为放行依据。
+- **命令与路径检查**：复用 `analyze_shell_command_policy`，拒绝 PowerShell `{}`/`()` 脚本块、管道链 `;`/`&&`/`||`/重定向、递归读取参数、`git` 写操作与本地配置可执行辅助程序；仅对[限定的 Git 双命令和带引号的搜索表达式](acp-children.md)提供经校验的例外授权。命令标题仅作展示，绝不作为放行依据。
 - **会话内存授权隔离**：ACP 审批记忆仅驻留宿主内存（可通过 `/agy permissions` 查看、单条撤销或重置），关闭会话、回退、切换工作区或更换启动器后立即清空。
 - **环境与 Git 基线保护**：仅透传白名单环境变量（宿主 API Key 绝不传入外部进程）；进入实施交接前强制锁定 Git index 快照（含 staged OID、mode、merge stage），详见 [ACP 子代理执行与原生交接](acp-children.md)。
 

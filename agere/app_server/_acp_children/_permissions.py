@@ -41,50 +41,6 @@ _BENIGN_EXECUTE_META_FIELDS = frozenset({
     "SafeToAutoRun",
     "safe_to_auto_run",
 })
-_COMPOUND_OPERATOR_SPLIT_RE = re.compile(r"[|;&(){}<\r\n]+")
-_EMBEDDED_SENSITIVE_SPLIT_RE = re.compile(r"[\s='\",;:()\[\]{}]+")
-_MUTATING_SHELL_COMMANDS = frozenset({
-    "ac",
-    "add-content",
-    "chgrp",
-    "chmod",
-    "chown",
-    "clc",
-    "clear-content",
-    "copy",
-    "copy-item",
-    "cp",
-    "cpi",
-    "dd",
-    "del",
-    "erase",
-    "install",
-    "ln",
-    "md",
-    "mi",
-    "mkdir",
-    "mktemp",
-    "move",
-    "move-item",
-    "mv",
-    "new-item",
-    "ni",
-    "out-file",
-    "patch",
-    "remove-item",
-    "rename-item",
-    "ri",
-    "rm",
-    "rmdir",
-    "rni",
-    "robocopy",
-    "sc",
-    "set-content",
-    "tee",
-    "touch",
-    "truncate",
-    "xcopy",
-})
 _MUTATING_TOOL_KINDS = frozenset({"edit", "delete", "move", "switch_mode"})
 _MIN_GIT_TOKENS = 2
 
@@ -324,131 +280,30 @@ def explicit_command(raw: object) -> str | None:
     return command
 
 
-def _extract_execute_command_for_display(raw: object) -> str | None:
-    """Return a command string when only command, cwd, and benign display/timeout keys exist."""
-    if isinstance(raw, str):
-        return raw if raw.strip() else None
-    if not isinstance(raw, dict):
-        return None
-    if raw.keys() - _COMMAND_FIELDS - _CWD_FIELDS - _BENIGN_EXECUTE_META_FIELDS:
-        return None
-    commands = _COMMAND_FIELDS.intersection(raw)
-    directories = _CWD_FIELDS.intersection(raw)
-    if len(commands) != 1 or len(directories) > 1:
-        return None
-    command = raw[next(iter(commands))]
-    if not isinstance(command, str) or not command.strip():
-        return None
-    return command
-
-
 def display_command(raw: object) -> str | None:
-    """Return an explicit command for user display, allowing benign metadata keys."""
-    return explicit_command(raw) or _extract_execute_command_for_display(raw)
-
-
-def _extract_execute_command_for_session_all(
-    raw: object, workspace: Path, patterns: list[str]
-) -> str | None:
-    command = _extract_execute_command_for_display(raw)
-    if command is None:
-        return None
     if isinstance(raw, dict):
-        for key in _CWD_FIELDS.intersection(raw):
-            cwd_val = raw[key]
-            if not isinstance(cwd_val, str) or not _is_safe_path(
-                cwd_val, workspace, patterns
-            ):
-                return None
-        for key in _BENIGN_EXECUTE_META_FIELDS.intersection(raw):
-            val = raw[key]
-            if val is not None and not isinstance(val, (str, int, float, bool)):
-                return None
-            if isinstance(val, str) and not _string_value_safe(
-                val, workspace, patterns
-            ):
-                return None
-    return command
+        raw = {k: v for k, v in raw.items() if k not in _BENIGN_EXECUTE_META_FIELDS}
+    return explicit_command(raw)
 
 
-def _has_output_redirection(command: str) -> bool:
-    """Return True when an unquoted ``>`` appears anywhere in ``command``."""
-    quote: str | None = None
-    escaped = False
-    for ch in command:
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and quote != "'":
-            escaped = True
-            continue
-        if quote is not None:
-            if ch == quote:
-                quote = None
-            continue
-        if ch in {"'", '"'}:
-            quote = ch
-        elif ch == ">":
-            return True
-    return False
-
-
-def _token_fragments_safe(token: str, workspace: Path, patterns: list[str]) -> bool:
-    if not _string_value_safe(token, workspace, patterns):
-        return False
-    return all(
-        _string_value_safe(fragment, workspace, patterns)
-        for fragment in _EMBEDDED_SENSITIVE_SPLIT_RE.split(token)
-        if fragment
-    )
-
-
-def _segment_safe_for_session_all(
-    segment: str, workspace: Path, patterns: list[str]
-) -> bool:
-    try:
-        raw_tokens = shlex.split(segment, posix=not is_windows())
-    except ValueError:
-        raw_tokens = segment.split()
-    if not raw_tokens:
-        return True
-    tokens = [_strip_quotes(tok) for tok in raw_tokens]
-    cmd = tokens[0].lower().removesuffix(".exe")
-    args = tokens[1:]
-    if cmd in _MUTATING_SHELL_COMMANDS:
-        return False
-    if cmd == "git" and (
-        not _is_safe_git_command(tokens)
-        or git_repository_requires_approval(tokens, cwd=workspace)
+def _without_display_metadata(
+    request: PermissionRequest, workspace: Path, patterns: list[str]
+) -> PermissionRequest:
+    raw = request.raw_input
+    if not isinstance(raw, dict):
+        return request
+    metadata = _BENIGN_EXECUTE_META_FIELDS.intersection(raw)
+    if not metadata or any(
+        (value is not None and not isinstance(value, (str, int, float, bool)))
+        or (
+            isinstance(value, str)
+            and not _string_value_safe(value, workspace, patterns)
+        )
+        for value in (raw[key] for key in metadata)
     ):
-        return False
-    policy = analyze_shell_command_policy([cmd, *args])
-    if policy.requires_approval or not _option_paths_safe(
-        policy.option_path_values, workspace, patterns
-    ):
-        return False
-    return all(
-        _operand_is_safe(tok, workspace, patterns, cmd=cmd)
-        and _token_fragments_safe(tok, workspace, patterns)
-        for tok in tokens
-    )
-
-
-def _command_tokens_within_workspace_and_nonsensitive(
-    command: str, workspace: Path, patterns: list[str]
-) -> bool:
-    if any(ch in command for ch in "\r\n\x00\x0b\x0c") or _has_output_redirection(
-        command
-    ):
-        return False
-    segments = [
-        part.strip()
-        for part in _COMPOUND_OPERATOR_SPLIT_RE.split(command)
-        if part.strip()
-    ]
-    return bool(segments) and all(
-        _segment_safe_for_session_all(segment, workspace, patterns)
-        for segment in segments
+        return request
+    return replace(
+        request, raw_input={k: v for k, v in raw.items() if k not in metadata}
     )
 
 
@@ -608,18 +463,23 @@ def _has_unsafe_reader_flag(cmd: str, args: list[str]) -> bool:
 def _is_sensitive_operand(
     token: str, workspace: Path, sensitive_patterns: list[str]
 ) -> bool:
-    if not token or token == "-" or "\x00" in token:
+    if not token or token == "-":
         return False
+    if "\x00" in token:
+        return True
     try:
+        root = workspace.resolve()
         candidate = Path(token)
         resolved = (
             candidate.resolve()
             if candidate.is_absolute()
-            else (workspace.resolve() / candidate).resolve()
+            else (root / candidate).resolve()
         )
     except (OSError, RuntimeError, ValueError):
         return True
-    return matches_sensitive_pattern(str(resolved), sensitive_patterns)
+    return not resolved.is_relative_to(root) or matches_sensitive_pattern(
+        str(resolved), sensitive_patterns
+    )
 
 
 def _is_safe_windows_slash_flag(cmd: str, token: str) -> bool:
@@ -866,21 +726,103 @@ class SessionGrant:
     key: str
     reader: str | None = None
     origin: str | None = None
-    allow_session_all: bool = False
-
-    @property
-    def is_session_all_only(self) -> bool:
-        return self.key == SESSION_ALLOW_ALL_KEY
 
     @property
     def task_key(self) -> str:
         return self.origin or self.reader or self.key
 
     @property
-    def denial(self) -> str | None:
-        if self.is_session_all_only:
-            return None
+    def denial(self) -> str:
         return "deny:" + (self.origin or self.key)
+
+
+# Only these complete, literal forms can extend the default inspection rules.
+# No general shell unwrapping or splitting of untrusted command strings.
+_GIT_INSPECTION = r"git +(?:status(?: +(?:--short|--porcelain|-s))?|diff(?: +(?:--stat|--name-only|--cached|--staged|--check))*)"
+_GIT_PAIR = re.compile(rf"({_GIT_INSPECTION}) *(?:;|&&) *({_GIT_INSPECTION})")
+_LITERAL_PATH = r"(?:\./)?[a-zA-Z0-9_][a-zA-Z0-9_./-]*"
+_LITERAL_SEARCH = re.compile(
+    r"""rg +(?:-[niFsSw]+ +)*(?P<quote>['"])[a-zA-Z0-9_(][a-zA-Z0-9_ .()|+?-]*(?P=quote)"""
+    rf" +(?P<path>{_LITERAL_PATH}|\.)"
+)
+_SUBDIR_INSPECTION = re.compile(
+    rf"{_GIT_INSPECTION}|(?:cat|Get-Content|Get-ChildItem) +(?P<path>{_LITERAL_PATH})"
+)
+
+
+def _inspection_directory(
+    raw: object, workspace: Path, patterns: list[str]
+) -> Path | None:
+    if not isinstance(raw, dict) or not (fields := _CWD_FIELDS.intersection(raw)):
+        return workspace
+    directory = raw[next(iter(fields))]
+    if (
+        not isinstance(directory, str)
+        or not directory.strip()
+        or directory.startswith(("//", "\\"))
+        or ".." in Path(directory).parts
+    ):
+        return None
+    try:
+        root = workspace.resolve(strict=True)
+        path = Path(directory)
+        if path.drive and not path.is_absolute():
+            return None
+        candidate = root / path
+        relative = candidate.relative_to(root)
+        resolved = candidate.resolve(strict=True)
+        if (
+            any(part.startswith(".") for part in relative.parts)
+            or resolved != candidate
+            or not candidate.is_dir()
+            or not _is_safe_path(str(relative), root, patterns)
+        ):
+            return None
+        return resolved if relative.parts else workspace
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _inspection_segments(text: str, *, subdirectory: bool) -> tuple[str, ...]:
+    if not subdirectory and (pair := _GIT_PAIR.fullmatch(text)):
+        return pair[1], pair[2]
+    if search := _LITERAL_SEARCH.fullmatch(text):
+        # cmd.exe does not quote operators with apostrophes. ACP does not
+        # name the shell, so use a spelling common to both Windows shells.
+        if is_windows() and search["quote"] != '"':
+            return ()
+        path = search["path"]
+    elif subdirectory and (inspection := _SUBDIR_INSPECTION.fullmatch(text)):
+        path = inspection["path"]
+    else:
+        return ()
+    if path and any(part.startswith(".") for part in Path(path).parts):
+        return ()
+    return (text,)
+
+
+def _inspection_grant(
+    request: PermissionRequest, workspace: Path, patterns: list[str]
+) -> SessionGrant | None:
+    raw = explicit_command(request.raw_input)
+    if not raw or not raw.isprintable() or _POWERSHELL_INVOKE_RE.search(raw):
+        return None
+    cwd = _inspection_directory(request.raw_input, workspace, patterns)
+    if cwd is None or (
+        cwd != workspace and not _locations_safe(request.locations, cwd, patterns)
+    ):
+        return None
+    segments = _inspection_segments(raw.strip(" "), subdirectory=cwd != workspace)
+    if not segments or not all(
+        _is_safe_readonly_segment(
+            segment, allow_filters=False, workspace=cwd, sensitive_patterns=patterns
+        )
+        for segment in segments
+    ):
+        return None
+    # Never turn a specific inspection into a reader-wide grant.
+    identity = raw if cwd == workspace else f"{cwd}\0{raw}"
+    return SessionGrant("execute:" + hashlib.sha256(identity.encode()).hexdigest())
 
 
 def _command_grant(
@@ -944,58 +886,13 @@ def fetch_target(request: PermissionRequest) -> str:
     return target.origin + urlsplit(target.url).path
 
 
-def _resolve_session_grant(
-    request: PermissionRequest,
-    kind: str,
-    workspace: Path,
-    patterns: list[str],
-    *,
-    locations_safe: bool,
-) -> SessionGrant | None:
-    if not locations_safe:
-        return None
-    grant: SessionGrant | None = None
-    if kind == "execute":
-        narrow = _command_grant(request, workspace, patterns)
-        if narrow is not None:
-            grant = replace(narrow, allow_session_all=True)
-        else:
-            cmd_text = _extract_execute_command_for_session_all(
-                request.raw_input, workspace, patterns
-            )
-            if (
-                cmd_text is not None
-                and _command_tokens_within_workspace_and_nonsensitive(
-                    cmd_text, workspace, patterns
-                )
-            ):
-                grant = SessionGrant(SESSION_ALLOW_ALL_KEY, allow_session_all=True)
-    elif kind == "fetch":
-        target = _validated_fetch_url(request)
-        if target and _raw_input_strings_safe(
-            request.raw_input if isinstance(request.raw_input, dict) else None,
-            workspace,
-            patterns,
-            skip_keys=frozenset({"url"}),
-        ):
-            grant = SessionGrant("fetch", origin=target.origin, allow_session_all=True)
-    else:
-        raw = request.raw_input
-        cwd_ok = not isinstance(raw, dict) or all(
-            isinstance(raw[key], str) and _is_safe_path(raw[key], workspace, patterns)
-            for key in _CWD_FIELDS.intersection(raw)
-        )
-        if cwd_ok and _raw_input_strings_safe(raw, workspace, patterns):
-            grant = SessionGrant(SESSION_ALLOW_ALL_KEY, allow_session_all=True)
-    return grant
-
-
-def _grant_allows(grant: SessionGrant | None, allowed_kinds: set[str]) -> bool:
-    if grant is None:
-        return False
-    if grant.key in allowed_kinds or grant.task_key in allowed_kinds:
+def _simple_fetch(raw: object) -> bool:
+    if isinstance(raw, str):
         return True
-    return grant.allow_session_all and SESSION_ALLOW_ALL_KEY in allowed_kinds
+    if not isinstance(raw, dict) or raw.keys() - {"url", "method"}:
+        return False
+    method = raw.get("method", "GET")
+    return isinstance(method, str) and method.upper() in {"GET", "HEAD"}
 
 
 def classify_with_grant(
@@ -1025,14 +922,30 @@ def classify_with_grant(
             )
         )
         return ("allow" if safe else "ask"), None
-    if kind == "execute" and _is_safe_readonly_command(request, workspace, patterns):
-        return "allow", None
-    grant = _resolve_session_grant(
-        request, kind, workspace, patterns, locations_safe=locations_safe
-    )
-    if grant and grant.denial and grant.denial in allowed_kinds:
+    if kind == "execute":
+        request = _without_display_metadata(request, workspace, patterns)
+        if _is_safe_readonly_command(request, workspace, patterns):
+            return "allow", None
+    grant = None
+    if kind == "execute" and locations_safe:
+        grant = _command_grant(request, workspace, patterns) or _inspection_grant(
+            request, workspace, patterns
+        )
+    if kind == "fetch" and (target := _validated_fetch_url(request)):
+        grant = SessionGrant("fetch", origin=target.origin)
+    # Honor site denials even when extra inputs rule out remembered approval.
+    if grant and grant.denial in allowed_kinds:
         return "deny", None
-    if _grant_allows(grant, allowed_kinds) or (not read_only and auto_approve):
+    if kind == "fetch" and not (locations_safe and _simple_fetch(request.raw_input)):
+        grant = None
+    if grant and (
+        auto_approve
+        or allowed_kinds.intersection({
+            grant.key,
+            grant.task_key,
+            SESSION_ALLOW_ALL_KEY,
+        })
+    ):
         return "allow", None
     if grant and len(allowed_kinds) >= _MAX_SESSION_COMMANDS:
         grant = None

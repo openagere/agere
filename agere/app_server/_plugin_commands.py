@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from agere.app_server.protocol import CommandView
+from agere.app_server.protocol import CommandSubcommandView, CommandView
 from agere.core.builtin_commands import RESERVED_BUILTIN_COMMANDS
 from agere.core.plugins._native import PluginAgentDefinition, PluginDescriptor
 
@@ -71,6 +71,7 @@ class TypedCommand:
         "doctor",
         "model",
     ] = "auto"
+    permission_view: Literal["simple", "detailed"] | None = None
     grant_id: str | None = None
     model_arg: str | None = None
 
@@ -142,6 +143,73 @@ def plugin_commands(
     return tuple(commands), tuple(issues)
 
 
+def _subcommand_views(command: PluginCommand) -> list[CommandSubcommandView]:
+    items: list[CommandSubcommandView] = []
+    if command.plan_subword:
+        items.append(
+            CommandSubcommandView(
+                name=command.plan_subword,
+                description="Read-only plan only (no implementation prompt)",
+                input_hint="<task>",
+            )
+        )
+    if command.review_subword:
+        items.append(
+            CommandSubcommandView(
+                name=command.review_subword,
+                description="Read-only code review (defaults to diff vs main)",
+                input_hint="[scope]",
+            )
+        )
+    items.extend([
+        CommandSubcommandView(
+            name="ask",
+            description="Read-only answer without implementation prompt",
+            input_hint="<task>",
+        ),
+        CommandSubcommandView(
+            name="implement",
+            description="Plan and offer implementation options",
+            input_hint="<task>",
+        ),
+        CommandSubcommandView(
+            name="model",
+            description="Choose model and thinking level",
+            input_hint="[refresh | reset | <model>]",
+        ),
+        CommandSubcommandView(
+            name="permissions",
+            description="Show or manage session approvals",
+            input_hint="[simple | detailed | reset | revoke <id>]",
+        ),
+        CommandSubcommandView(
+            name="continue",
+            description="Follow up on recent replies in this session",
+            input_hint="<task>",
+        ),
+        CommandSubcommandView(
+            name="resume",
+            description="Load the adapter's previous session in read-only mode",
+            input_hint="<task>",
+        ),
+        CommandSubcommandView(
+            name="refine",
+            description="Revise the previous plan before implementing",
+            input_hint="<task>",
+        ),
+        CommandSubcommandView(
+            name="retry", description="Repeat the last failed or incomplete request"
+        ),
+        CommandSubcommandView(
+            name="reset", description="Forget follow-up context and session permissions"
+        ),
+        CommandSubcommandView(
+            name="doctor", description="Check launcher, protocol, and adapter status"
+        ),
+    ])
+    return items
+
+
 def command_views(commands: Sequence[PluginCommand]) -> list[CommandView]:
     views: list[CommandView] = []
     for command in commands:
@@ -155,8 +223,8 @@ def command_views(commands: Sequence[PluginCommand]) -> list[CommandView]:
         hints.extend([
             "ask <task>",
             "implement <task>",
-            "model [refresh | reset]",
-            "permissions [reset | revoke <id>]",
+            "model [refresh | reset | <model>]",
+            "permissions [simple | detailed | reset | revoke <id>]",
             "continue <task>",
             "resume <task>",
             "refine <task>",
@@ -171,6 +239,7 @@ def command_views(commands: Sequence[PluginCommand]) -> list[CommandView]:
                 input_hint=" | ".join(hints),
                 command_id=command.command_id,
                 revision=command.revision,
+                subcommands=_subcommand_views(command),
             )
         )
     return views
@@ -193,6 +262,10 @@ def _permission_command(command: PluginCommand, arguments: str) -> TypedCommand:
             return TypedCommand(command, False, "", action="permissions")
         case ["reset"]:
             return TypedCommand(command, False, "", action="revoke")
+        case ["simple" | "detailed" as view]:
+            return TypedCommand(
+                command, False, "", action="permissions", permission_view=view
+            )
         case ["revoke", grant_id]:
             return TypedCommand(command, False, "", action="revoke", grant_id=grant_id)
         case _:

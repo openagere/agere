@@ -21,6 +21,17 @@ Define a `[[models]]` entry with the provider's exact model `name`, its
 `provider` and a local `alias` to select another model. The built-in model
 facts are applied locally. No OpenAgere model catalog is queried.
 
+## External ACP adapters
+
+Each adapter has its own `[acp_adapters.<adapter>]` table. Both `model` and
+`thought_level` are optional strings containing values advertised by that
+adapter. An omitted value follows the adapter's default unless another
+configuration layer supplies it. The native implementation model is independent.
+
+Use `/agy model` to choose from the available values for AGY. The command
+reports the effective preferences and the actual save destination. Session
+overrides still respect enforced policy. See [ACP commands](../acp-children.md).
+
 ## Current layer stack
 
 The effective order starts with the defaults and ends with enforced policy.
