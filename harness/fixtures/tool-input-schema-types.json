@@ -1,0 +1,74 @@
+{
+  "object": [
+    {},
+    {
+      "type": "object"
+    },
+    {
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": [
+        "object"
+      ]
+    },
+    {
+      "anyOf": [
+        {
+          "type": "object"
+        },
+        {
+          "type": "object"
+        }
+      ]
+    }
+  ],
+  "not_object": [
+    {
+      "type": "integer"
+    },
+    {
+      "type": "array"
+    },
+    {
+      "type": "boolean"
+    },
+    {
+      "type": "string"
+    },
+    {
+      "type": "null"
+    },
+    {
+      "type": "number"
+    },
+    {
+      "type": [
+        "string",
+        "object"
+      ]
+    },
+    {
+      "oneOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "object"
+        }
+      ]
+    },
+    {
+      "$defs": {
+        "s": {
+          "type": "array"
+        }
+      },
+      "$ref": "#/$defs/s"
+    }
+  ]
+}

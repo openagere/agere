@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: OpenAgere
+    url: https://openagere.com
+    about: Visit the project website
+  - name: Read the docs
+    url: https://github.com/openagere/agere#readme
+    about: Read the Agere documentation for more information

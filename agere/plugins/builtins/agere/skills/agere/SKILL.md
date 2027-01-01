@@ -1,0 +1,1545 @@
+---
+name: "agere"
+description: "Use when asked about Agere, its setup, behavior, settings, providers, sessions, tools, permissions, agents, skills, plugins, hooks, MCP or troubleshooting."
+user-invocable: false
+---
+
+# Agere
+
+Agere is an open-source coding assistant from [OpenAgere](https://openagere.com).
+The CLI and ACP editors use a local app server. Sessions and settings are local.
+The selected model provider receives requests, and explicitly configured tools
+and MCP servers can use the network. An OpenAgere account is not required.
+
+Use local plugins, skills and hooks. The marketplace, registry, sync, cloud
+projects, remote sessions, hosted connectors, voice and feedback are unavailable
+in this build. Do not suggest enabling them through hidden settings.
+
+## AGERE_HOME
+
+The user's Agere home directory defaults to `~/.agere` but can be overridden via
+the `AGERE_HOME` environment variable. All user-level configuration, skills, tools,
+agents, prompts, logs, and session data live here.
+
+### Directory Structure
+
+```
+~/.agere/
+  config.toml          # Optional user configuration, created on first saved setting
+  config.d/            # Optional read-only config fragments (*.toml), merged below config.toml
+  hooks.toml           # User-level hook definitions
+  .env                 # API keys and credentials (dotenv format)
+  agerehistory          # Command history
+  trusted_folders.toml # Trust database for project folders
+  agents/              # Custom agent profiles (*.toml)
+  prompts/             # Custom prompts (*.md)
+  skills/              # User-level skills (each skill is a subdirectory with SKILL.md)
+  tools/               # Former custom Python tools, no longer loaded (see below)
+  logs/
+    agere.log           # Main log file
+    session/           # Session log files
+
+~/.agents/
+  skills/              # Additional user-level skills directory
+```
+
+### Project-Local Configuration
+
+When in a trusted folder, Agere also looks for project-local configuration:
+- `.agere/config.toml` - Project-specific config (overrides user config)
+- `.agere/hooks.toml` - Project-specific hooks (requires trusted folder)
+- `.agere/skills/` - Project-specific skills
+- `.agere/tools/` - Former project-specific custom Python tools, no longer loaded (see below)
+- `.agere/agents/` - Project-specific agents
+- `.agere/prompts/` - Project-specific prompts
+- `.agents/skills/` - Standard agent skills directory
+
+Custom Python tools are no longer supported: Agere does not load the `.py` files
+in `~/.agere/tools/` or `.agere/tools/`, and reports each one as a config issue.
+At startup Agere also removes the former `tool_paths` setting from
+`config.toml`; the folders it listed stay on disk. Recommend skills for new
+extensions. When a user asks for migration help, inspect the custom tool's
+behavior and replace it with an equivalent skill.
+
+### AGENTS.md Discovery
+
+`AGENTS.md` files provide directory-scoped instructions to the model. At startup,
+Agere loads `~/.agere/AGENTS.md` and every `AGENTS.md` from the project root up
+through the trust chain. `AGENTS.md` files in subdirectories are discovered
+lazily: when `read_file` reads a file below the project root, any `AGENTS.md`
+between the file's parent and the project root is injected into
+context.
+
+## Sessions
+
+### Session titles
+
+Each session has a `title` stored in `meta.json` (with `title_source`: `auto` or
+`manual`). A session stays untitled until a background LLM call generates a
+concise descriptive title (the Sessions page shows a message preview until
+then). The app server generates titles for the sessions of interactive clients:
+the CLI and ACP clients such as the VS Code extension. Headless
+runs (`agere -p`, the `programmatic` entrypoint) and subagents get none. The
+title call runs on the model `utility_models.title` names, or else on the
+session's active model, with thinking turned off when the model allows it. The
+first title comes when the opening turn ends, after 3 model steps, or after a
+compaction, whichever is first. One confirmation call follows 6 model steps
+later and keeps or sharpens the title, with the previous title fed back; then
+the title is final. A failed call still counts, so a session makes 2 title
+calls at most. When a user `pre_agent` hook is set, the title model reads the
+assistant's replies and tool calls but not the user's messages, which the hook
+may have rewritten for the model. `/rename <title>` sets a `manual` title that
+generation never overwrites, even a title call already in progress. A session
+reopened with a title is never retitled. `title_prompt_id` swaps the title prompt. Set
+`session_logging.generate_titles = false` to turn automatic titles off (the
+Sessions page and tab then use the message preview). The current title also
+drives the terminal tab/window title (OSC), updated on rename, auto-title
+changes, and resume; it never blocks a turn.
+
+### Compacting the context
+
+When the user explicitly asks you to compact the context and you have a
+`compact_context` tool, call it: it compacts once your turn ends, so say so
+and stop. Without the tool (headless runs, some sessions), tell the user to
+type `/compact`.
+
+### Session storage & folder scoping
+
+Local sessions are written under `~/.agere/logs/session/` (override with
+`session_logging.save_dir`). Each session records the `cwd` it ran in.
+`--continue` is **scoped to the current folder**: it picks among the sessions
+whose `cwd` matches where Agere is launched. The Sessions page lists **every**
+session, by project folder, with the current project first; `c` there keeps
+only the current folder. `--resume <SESSION_ID>` resolves the session by id
+regardless of which folder it ran in.
+
+The first user message pins the resolved model alias to the session. Resuming
+keeps that model even if the configured default changes. `/model` uses the same
+config persistence target as other settings and also updates an existing
+session override immediately; the session file is synchronized when the next
+user message is sent. An explicit persistent target selected through `/config`
+changes only that layer. `/clear` starts an unpinned conversation that follows
+the current config again. If a selected model is no longer configured, Agere
+falls back to the current default model.
+
+Each user message also pins the running agent and approval policy, including
+ones chosen with `--agent` or `--approval-policy`. Resuming or continuing keeps
+them, even if the configured defaults change or the flags name others; switch
+them in the session to change them. `--auto-approve` (`--yolo`) is the exception:
+it switches the resumed session to the `auto-approve` policy and saves it. If a pinned agent or policy no longer
+exists, Agere falls back to the flag or the default, and keeps that from then on.
+A session saved before agents and approval policies were split restores its
+mode as its approval policy.
+
+## Configuration (config.toml)
+
+The configuration file uses TOML format. When it does not exist, Agere uses its
+built-in defaults and creates a sparse file on the first persisted setting.
+Settings can also be overridden via environment variables with the `AGERE_`
+prefix (e.g., `AGERE_ACTIVE_MODEL=my-local-model`).
+
+Before you edit a Agere config file, follow
+[How to Modify Configuration](#how-to-modify-configuration).
+
+Custom prompt IDs are resolved from project-local `.agere/prompts/` first, then
+from `~/.agere/prompts/`, and finally from the built-in bundled prompts.
+
+### Managed configuration and hooks
+
+Agere reads administrator policy from `managed_config.toml` in `/etc/agere` on Linux, `/Library/Application Support/Agere` on macOS and the system ProgramData Agere directory on Windows. Managed settings override user, project and session choices. Managed hooks in `hooks.toml` and sorted `hooks.d/*.toml` files run before project and user hooks. Their names are reserved and the hooks editor displays them read-only.
+
+### Read-only config fragments (config.d)
+
+If the user already keeps `~/.agere/config.d/*.toml` files, they are read-only
+config fragments, merged in file-name order below `~/.agere/config.toml` with
+the same per-field rules as the rest of the config. Anything in `config.toml`
+wins, and Agere never writes to `config.d/`: settings saved from the UI keep
+going to `config.toml`. Outdated settings in a fragment are migrated in memory
+when loaded, with a warning asking the user to update the file by hand. Only
+the user directory is read; there is no project `.agere/config.d/`. Do not
+suggest splitting a config into fragments and do not create files there;
+treat the directory as the user's hand-maintained setup, and edit a fragment
+only when the user explicitly asks.
+
+### Settings Agere does not use
+
+Agere checks `~/.agere/config.toml`, each `~/.agere/config.d/*.toml` fragment, the
+trusted project `.agere/config.toml` and the active agent profile for settings it
+does not use: a misspelt key (with the
+closest setting name), a retired setting such as `include_model_info`, or a
+setting with no effect such as `[tools.grep]`. Each one is a warning at startup
+(`Settings in your config.toml that Agere ignores: …`, naming the file or the
+agent profile), and `agere -p` prints it on stderr.
+
+To refuse a config with such settings instead, set `strict_config = true` in
+`config.toml` or `AGERE_STRICT_CONFIG=1` in the environment; Agere then stops with
+the list. `AGERE_STRICT_CONFIG` takes a boolean: `1`, `true`, `yes` or `on` to
+refuse, `0`, `false`, `no` or `off` to warn; any other value is refused too.
+
+`agere config schema` prints a JSON schema of every setting, including each
+built-in tool's settings, for an editor to validate `config.toml` against.
+
+### Key Settings
+
+```toml
+# Model selection
+active_model = "deepseek-flash"
+
+# UI preferences
+theme = "auto"  # Follow terminal background, then OS light/dark preference
+disable_welcome_banner_animation = false
+disable_selection_animation = false  # Skip the light that sweeps across a copied selection (not shown on ANSI themes when the terminal does not report its palette)
+cursor_blink = true  # Blink the input cursor; false keeps it steady
+vim_keybindings = false  # Vim Normal and Insert modes in the prompt input
+autocopy_to_clipboard = true  # Enable automatic copying of selected text to clipboard
+enable_mouse_capture = true  # Capture the mouse for scrolling, clicks and selection; false keeps the terminal's native selection
+enable_sticky_prompt = true  # Pin the prompt of the section at the top of the transcript while scrolling
+enable_user_hints = true  # Show occasional tips about Agere CLI shortcuts and commands while waiting on a long turn or after a reply
+collapse_turn_details = false  # Collapse each settled turn's steps into a "Worked for" group above its final answer
+enable_file_autocomplete = true  # Offer @ file completion; off skips the file index entirely
+file_watcher_for_autocomplete = true  # Refresh @ suggestions and pick up skill changes after workspace changes
+ask_confirmation_on_exit = true  # Require a second Ctrl+D to quit (Ctrl+C always confirms)
+show_dangerous_directory_warning = true  # Warn at startup when launched from a risky folder (home, Documents, Downloads, system folders)
+log_level = "WARNING"  # Optional. DEBUG | INFO | WARNING | ERROR | CRITICAL — log level for ~/.agere/logs/agere.log
+```
+
+
+```toml
+# Behavior
+bypass_tool_permissions = false    # Skip tool approval prompts
+outside_workdir = "ask"            # Outside-workdir file/shell access: "ask" prompts, "deny" refuses with a tool error
+worktree_copy_on_write = true      # macOS/Linux: clone new worktrees of a trusted repo from a template checkout (APFS, Btrfs, XFS reflink); sets extensions.worktreeConfig in the repo
+enable_pr_monitoring = true        # Track the PRs/MRs the session or its subagents create or check out with gh/glab, or whose branch it continues in a worktree, and keep their status fresh; attach_pull_request can add a GitHub PR opened elsewhere. detach_pull_request removes it locally without changing GitHub auto-merge
+pr_auto_fix_new_prs = false        # Agere Desktop, with PR auto-fix offered: turn auto-fix on for each GitHub PR a session creates, or whose branch (opened by you) it continues, in its own linked git worktree, unless another session already auto-fixes it; applied once per PR, its own switch decides after
+pr_auto_merge_new_prs = false      # Same PRs and conditions: turn auto-merge on at GitHub, once the PR is ready for review (a draft waits); GitHub still decides, so a repository that does not allow auto-merge keeps it off
+pr_archive_on_merge_new_prs = false # Same PRs and conditions: turn "archive session after merge" on
+system_prompt_id = "cli"          # System prompt: "cli" or custom .md filename
+enable_telemetry = false
+enable_update_checks = true       # Daily update check (uv or PyPI); prompts on next launch when a newer release exists
+enable_notifications = true
+keep_awake = false                # Prevent idle sleep while a turn runs or waits for an approval/question (caffeinate, systemd-inhibit idle lock, SetThreadExecutionState); display sleep and lid close still apply; applies at once, mid-turn too; Agere Desktop sessions follow Desktop's own setting
+enable_system_trust_store = true   # Trust OS and bundled certificates for outbound HTTPS and update-time uv; false uses bundled only
+experimental_local_runtime_session_api = true  # Use the Session API for new local sessions. Set false to call the local runtime directly.
+experimental_shared_app_server = false  # Experimental, not active yet, CLI only: the interactive agere terminals of one install share one app server instead of starting one each. Only ~/.agere/config.toml (or a ~/.agere/config.d fragment) or the organization's config sets it (a project config or agent profile is ignored, with a warning); the CLI picks up a change one launch late. AGERE_EXPERIMENTAL_SHARED_APP_SERVER=1 or 0 wins over config.toml for one launch, never over the organization's config
+# client_cert = "~/certs/agere.pem"     # mTLS: PEM client certificate presented to servers that require one (model providers, MCP servers, Agere services); may also hold the key; env AGERE_CLIENT_CERT
+# client_key = "~/certs/agere.key"      # PEM private key of client_cert, when client_cert does not hold it; env AGERE_CLIENT_KEY
+# client_key_passphrase = "..."        # Passphrase of an encrypted client_key; prefer env AGERE_CLIENT_KEY_PASSPHRASE; redacted from /config views
+api_timeout = 720.0               # API request timeout in seconds
+api_retry_max_elapsed_time = 300.0  # Retry budget for retryable API failures in seconds
+api_stream_idle_timeout = 300.0   # Silence after the model starts answering that counts as a stall, in seconds; 0 allows api_timeout
+# auto_compact_threshold = 200000  # Fallback for models without a threshold
+compaction_reasoning_limit_tokens = 32000  # Reasoning after which a compaction summary is stopped and asked for once more, briefly, without tools and with reasoning off or lowest; 0 disables
+output_limit_retries = 6          # Answers cut off at the output limit that a turn retries with feedback; 0 ends the turn on the first
+agent_max_output_tokens = 0       # Output cap sent as max_tokens on every agent and subagent request, on any provider, held to the model's max output and to the window's room above the compaction threshold; 0 sends one only where the provider requires one (the model's max_output_tokens)
+compaction_max_output_tokens = 0  # Output cap sent as max_tokens on every compaction request, on any provider, held the same way; 0 sends one only where the provider requires one
+# max_goal_token_budget = 2000000 # Optional, > 0: highest token budget a /goal may set, and the budget of a goal set without one; unset allows any budget and a goal without one
+# approval_timeout_seconds = 300  # Optional, >= 0: seconds an unanswered tool approval prompt waits before auto-denying (env AGERE_APPROVAL_TIMEOUT_SECONDS); unset uses the mode default (300s in smart-approve, disabled in ask/accept-edits); 0 disables in every mode; any positive value applies in every mode; after 3 consecutive timeouts, subsequent prompts auto-deny immediately until you respond or send a message
+
+# Git commit behavior
+include_commit_signature = true   # Add "Co-Authored-By" to commits
+
+# System prompt composition
+include_project_context = true    # Include project context (git info, cwd) in system prompt
+
+```
+
+### OpenTelemetry tracing
+
+Tracing is off by default. To send traces to your own OTLP/HTTP collector,
+set both `enable_otel = true` and `otel_endpoint` to its base URL. The exporter
+appends `/v1/traces`. No collector endpoint or credential is inferred from
+your model provider. Review the data sent before enabling trace collection.
+
+### Providers and models
+
+The built-in provider `deepseek` uses `https://api.deepseek.com` with
+`api_style = "openai-responses"`. Use `DEEPSEEK_API_KEY`. The default
+`deepseek-flash` accepts images. Select the text model `deepseek-v4-pro`
+by setting `active_model = "deepseek-v4-pro"` at the top of config.toml.
+
+Built-in providers also include `openai`, `anthropic` and `llamacpp`.
+For another model, use its provider's real served ID and a distinct local alias.
+For example, replace the placeholder with the ID served by your local llama.cpp
+server at `http://127.0.0.1:8080/v1` before using this configuration.
+
+```toml
+active_model = "local"
+
+[[models]]
+name = "your-served-model-id"
+provider = "llamacpp"
+alias = "local"
+```
+
+An alias selects a route in Agere. The provider receives the model name.
+For an unknown model, configure its actual context length and image support.
+A provider can name a key environment variable or a credential command.
+Never put a secret into a model, prompt or project config.
+
+### Tool Configuration
+
+```toml
+# Enable only specific tools (glob and regex supported). Blank entries are
+# ignored with a warning, so `enabled_tools = [""]` filters nothing.
+enabled_tools = ["bash", "read_file"]
+
+# Disable specific tools after applying enabled_tools.
+disabled_tools = ["web_fetch"]
+
+# Per-tool configuration. `allowlist` replaces the tool's defaults;
+# `allowlist_extra` adds to them (or to `allowlist`), and is where
+# "Always allow" saves a command. A file that sets `allowlist` drops the
+# `allowlist_extra` of the files below it.
+[tools.bash]
+allowlist_extra = ["npm test", "uv run"]
+
+# Hardened local web_fetch configuration.
+# Use "local" for direct fetching, or "off" to disable it.
+# `denied_domains` always wins over `allowed_domains` and `allowlist`.
+[tools.web_fetch]
+source = "local"
+permission = "ask"
+allowed_domains = []
+denied_domains = []
+private_hosts = []
+allow_loopback = false
+allowed_ports = [80, 443]
+timeout_seconds = 30
+max_download_bytes = 10_000_000
+
+[tools.git_bash]
+permission = "ask"
+shell = "C:\Program Files\Git\bin\bash.exe"
+
+[tools.powershell]
+permission = "ask"
+shell = "powershell.exe"
+```
+
+Two tool settings have no effect, and Agere reports each as a config issue (in
+the startup Warnings box in the TUI, a warning in the `-p` export):
+
+- `[tools.grep]` (for example `exclude_patterns`): there is no `grep` tool. The
+  agent searches through the shell, so `rg` and `grep` commands follow the shell
+  tool's settings (`[tools.bash]` on POSIX).
+- A `prompts/task.md` in a tool directory (`.agere/tools/prompts/task.md`): it
+  overrode the description of the former `task` tool. Subagents are started
+  with the built-in `agents.spawn` tool, whose description cannot be
+  overridden; put delegation guidance in `AGENTS.md` or in the agent's
+  instructions instead.
+
+The `managed_shell_tools_enabled` setting controls the shell tools.
+The managed variant exposes OS-native shell tools:
+POSIX systems, including WSL where Agere runs as Linux, get managed `bash`,
+`bash_output`, `bash_stdin`, `bash_sessions`, and `bash_log_file`; native Windows
+gets `git_bash`, `git_bash_output`, `git_bash_stdin`, `git_bash_sessions`, and
+`git_bash_log_file` when Git Bash is available. If Git Bash is unavailable,
+native Windows falls back to `powershell`, `powershell_output`,
+`powershell_stdin`, `powershell_sessions`, and `powershell_log_file`.
+
+Managed shell sessions return a `session_id`, inline output, a cursor for polling
+more output, and a log path under `~/.agere/shell-tool/sessions/`. Long-running
+commands can be left alive with `background = true`, and interactive commands can
+be driven with the matching stdin tool.
+
+Commands Agere runs on the host (shell tools, background processes and `!`
+commands) get `AGERE_SESSION=1` in their environment, so a script can tell it
+runs under Agere. Commands in a sandbox use the sandbox's own environment.
+
+POSIX `bash` reads permissions, allowlists, and denylists from `[tools.bash]`.
+Allowlisted shell readers also apply `sensitive_file_patterns` (the `.env`
+family by default) and require file-scoped approval before reading a match.
+Wrappers such as `env`, `nice`, `nohup`, `stdbuf`, `time` and `timeout` are read
+through to the command they run. Recursive readers, dynamic, brace-expanded or
+unsupported-glob operands, opaque interpreters (`sh -c`, `xargs`), sensitive
+reads after a `cd` and reads after an opaque directory change require approval
+for the exact command. PowerShell readers distinguish wildcard `-Path` from
+literal `-LiteralPath`; ambiguous reader options, interpreter invocations and
+readers fed paths through a pipe also require exact command approval.
+Setting `sensitive_file_patterns = []` disables all of these checks.
+Native Windows `git_bash` reads them from `[tools.git_bash]`; native Windows
+`powershell` reads them from `[tools.powershell]`. Neither Windows tool reads
+`[tools.bash]`. Git Bash is preferred when Agere can resolve a usable `bash.exe`
+from PATH, Git for Windows, or standard Git install locations. If Git Bash is
+unavailable, the PowerShell resolution order is `pwsh.exe`, then
+`powershell.exe`. `cmd.exe` is not used by the managed Windows shell tools.
+Output polling uses byte offset cursors
+(`cursor` / `next_cursor`), `max_bytes` caps per-call inline output, and
+`max_inline_bytes` configures the default cap.
+
+**Special case — `find` command:** Even if `find` is in the bash allowlist,
+Agere detects `-exec`, `-execdir`, `-ok`, and `-okdir` predicates and will
+prompt for user permission before running the command.
+
+**Outside paths:** a shell command naming a path outside the working directory
+(`cat /etc/hosts`, `ls ../other`, or a workdir symlink pointing out such as
+`cat link`) asks for that path, even when the command is allowlisted or the
+shell is `permission = "always"`; `outside_workdir = "deny"` refuses it instead.
+`/dev/null` and the standard streams do not count.
+
+#### File Tool Permission Resolution
+
+File-based tools (`read`, `grep`, `write_file`, `edit`) resolve
+permissions in this order (first match wins):
+
+1. **Scratchpad** path → always allowed
+2. **denylist** glob match → always denied
+3. **allowlist** glob match → always allowed
+4. **sensitive_patterns** match → requires approval
+5. **Outside workdir** → requires approval, or denied if `permission = "never"`
+   or `outside_workdir = "deny"`
+6. **Default** → uses the tool's `permission` setting
+
+The **denylist** is checked before the allowlist — a path matching both lists
+is denied. Both are checked before the outside-workdir boundary, so the
+allowlist can still auto-approve access to directories outside the project.
+
+#### Outside-Workdir Access
+
+`outside_workdir` covers file and shell calls reaching outside the working
+directory and its `--add-dir` directories: `"ask"` (default) prompts, `"deny"`
+refuses with a tool error and the turn continues. Set it globally or per tool:
+
+```toml
+outside_workdir = "deny"
+
+[tools.read_file]
+outside_workdir = "ask"  # per-tool override
+allowlist = ["agere-path:directory_recursive:/abs/path/to/shared"]  # stays allowed
+```
+
+- Allowlisted paths, `--add-dir` directories and the scratchpad are never
+  refused. `permission = "always"` does not bypass the check.
+- Shells only check paths they can read statically, such as the arguments of
+  `cat`, `cp` or `ls`. Anything else (interpreter code, dynamic paths, relative
+  paths after a `cd` in the same command, such as `cd sub && cat link` with
+  `link` pointing out) follows the shell's normal permission, so a shell that
+  must stay inside should not be `always`.
+- On Windows a call is refused if any shell tool denies it: override both
+  `git_bash` and `powershell`. PowerShell treats `/dev/null` as a path; use
+  `$null`.
+- Auto-approve skips the check, like the denylists.
+
+### Skill Configuration
+
+```toml
+# Additional skill search paths
+skill_paths = ["/path/to/custom/skills"]
+
+# Enable only specific skills
+enabled_skills = ["agere", "custom-*"]
+
+# Disable specific skills
+disabled_skills = ["experimental-*"]
+```
+
+### Agent Configuration
+
+```toml
+# Additional agent search paths
+agent_paths = ["/path/to/custom/agents"]
+
+# Enable/disable agents and approval policies by name. An enabled_agents list
+# that names no agent keeps the "default" agent; one that names agents allows
+# only those. A list that names agents but no policy allows only "ask".
+enabled_agents = ["ask", "accept-edits"]
+disabled_agents = ["auto-approve"]
+
+# Forbid the auto-approve (YOLO) mode entirely: hides the "auto-approve" policy
+# (and any custom policy with safety = "yolo") and ignores --auto-approve/--yolo.
+# Per-tool permissions still apply.
+# Intended for admin-managed (enterprise) config.
+enable_auto_approve = false
+
+# Agent to use when --agent is not passed (default: "default", Agere's own
+# instructions and tools). Valid values: "default" or any custom agent name from
+# ~/.agere/agents/ or .agere/agents/. Subagents (e.g. "explore") are rejected. A policy name here
+# ("ask", "auto-approve", ...) still works and sets default_approval_policy.
+default_agent = "default"
+
+# Approval policy to use when --approval-policy is not passed, whatever the
+# agent (default: "accept-edits"). Valid values: "ask", "accept-edits",
+# "smart-approve", "auto-approve". Applies in both interactive and programmatic
+# (-p/--prompt) mode.
+default_approval_policy = "ask"
+```
+
+### MCP Servers
+
+Remote MCP servers can be added non-interactively from the shell:
+
+```bash
+agere mcp add linear \
+  --url https://mcp.linear.app/mcp
+
+agere mcp remove linear
+```
+
+Static auth is selected when `--api-key-env` or `--header` is provided.
+Otherwise the server uses OAuth and starts browser login by default. Pass
+`--no-login` to only persist the OAuth configuration. Run
+`agere mcp add --help` for all supported authentication and timeout options.
+Use `agere mcp remove <name>` to remove a server from the user configuration;
+stored OAuth credentials are deleted when available.
+
+`agere mcp add NAME --url URL` adds remote servers, including static
+authentication with `--api-key-env`, `--api-key-header`, `--api-key-format`,
+and repeatable `--header NAME=VALUE`.
+Add local standard input/output (stdio) servers with
+`agere mcp add NAME --transport stdio --command COMMAND`, repeatable
+`--arg VALUE` (use `--arg=-y` for flags), and `--env NAME=VALUE`.
+A string stdio `command` is split into words like a shell line; on native
+Windows a backslash is a path separator, not an escape, so quote a path that
+contains spaces: `command = '"C:\Program Files\tool\tool.exe" --stdio'`.
+Set `--startup-timeout-sec` and `--tool-timeout-sec` for either transport.
+The legacy `agere mcp add URL --name NAME` form is also accepted.
+Shell `add` and `remove NAME` update user config without a chat session;
+`remove` is not a slash command.
+
+Hosted OAuth MCP servers can also be added from inside Agere:
+
+```text
+/mcp add https://mcp.linear.app/mcp
+/mcp add https://mcp.example.com/mcp --name docs --scope read --transport http --no-login
+```
+
+`/mcp add` is OAuth-only. It writes `auth.type = "oauth"` with optional
+scopes and starts login by default. It uses `transport = "streamable-http"`
+unless you pass `--transport http`. Pass `--no-login` to add the server without
+starting OAuth login. The shortcut supports `streamable-http` and `http`
+transports.
+
+```toml
+[[mcp_servers]]
+name = "my-server"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@my/mcp-server"]
+
+[[mcp_servers]]
+name = "remote-server"
+transport = "http"
+url = "https://mcp.example.com"
+
+[mcp_servers.auth]
+type = "static"
+api_key_env = "MCP_API_KEY"
+api_key_header = "Authorization"
+api_key_format = "Bearer {token}"
+
+[[mcp_servers]]
+name = "linear"
+transport = "streamable-http"
+url = "https://mcp.linear.app/mcp"
+
+[mcp_servers.auth]
+type = "oauth"
+scopes = ["read", "write"]
+# Optional: client_id = "pre-registered-public-client"
+# Optional: client_metadata_url = "https://example.com/client-metadata.json"
+# Optional: redirect_port = 47823
+```
+
+HTTP MCP servers can use either static auth or OAuth:
+
+- Static auth: legacy `api_key_env` / `headers` keys still work and are
+  promoted to `auth.type = "static"` internally.
+- OAuth auth: use `auth.type = "oauth"`. `scopes` is optional: login requests
+  those scopes, plus any scope a server's `insufficient_scope` challenge asks
+  for; list `offline_access` if the server needs it to issue refresh tokens.
+  Empty or omitted requests the server's default scopes. Agere stores tokens
+  under `mcp-oauth:<alias>:tokens`, dynamic client info under
+  `mcp-oauth:<alias>:client_info`, and config drift fingerprints under
+  `mcp-oauth:<alias>:fingerprint` in the OS keyring when a usable backend is
+  available.
+- On headless environments without a usable OS keyring (including disabled or
+  null backends), Agere automatically falls back to a `0600` JSON file under
+  `$AGERE_HOME/mcp_oauth_tokens.json` (in a `0700` `$AGERE_HOME`). Override with
+  `AGERE_TOKEN_STORE=keyring|file|memory`, or use static auth via `api_key_env`.
+- For SSH/remote browser callbacks, forward the loopback port:
+  `ssh -L 47823:127.0.0.1:47823 <host>`.
+
+MCP sampling is disabled by default. It requires an explicit per-server opt-in
+and a host-provided sampling completion. Agere's app server does not currently
+provide that completion, so it does not advertise or service sampling requests.
+
+### Session Logging
+
+```toml
+[session_logging]
+enabled = true
+save_dir = ""                     # Defaults to ~/.agere/logs/session
+session_prefix = "session"
+generate_titles = true            # Background LLM session titles; false uses the message preview
+```
+
+### Provider credentials
+
+Set the active provider's key in the shell or the user-owned
+`$AGERE_HOME/.env`. Use `/status` for a redacted view of the credential
+source. MCP authorization is managed separately.
+
+### Hooks
+
+Hooks let users run shell commands automatically at lifecycle events. They
+are always available — no flag is required; dropping a `hooks.toml` in place
+is enough.
+
+#### Config and hook types
+
+Hooks live in `hooks.toml` files (separate from `config.toml`), discovered in
+this order:
+
+1. `<project>/.agere/hooks.toml` — loaded first, only when the folder is
+   trusted.
+2. `~/.agere/hooks.toml` — loaded second.
+
+Hooks shipped by native Agere plugins (`com.openagere.app/hooks.toml`) run too.
+For one event, hooks run in this order: project `hooks.toml`, project plugins,
+`~/.agere/hooks.toml`, then user plugins. A plugin hook runs in the session's
+read-only copy of its plugin with `PLUGIN_ROOT` and `PLUGIN_DATA` set, like the
+plugin's MCP servers; its payload's `cwd` is still the session folder. Hooks imported from Claude Code or Kimi plugins do
+not run yet: Agere reports them as a config issue.
+
+In the CLI, `/hooks` lists these files and the plugin hooks, and adds, edits
+or deletes the hooks of the two `hooks.toml` files (see `agere-cli:cli`).
+
+A duplicate `name` across the two files is reported as a config issue and the
+project entry wins. Load errors surface in the TUI as warnings: invalid TOML
+or an invalid top level (`hooks = "x"`) skips every hook of that file, and a
+hook with a missing or invalid field is skipped alone.
+
+```toml
+[[hooks]]
+name = "lint"                       # Required: unique within the file.
+type = "post_agent"                 # Required: see the table below.
+command = "eslint --quiet ."        # Required: shell command run in cwd.
+timeout = 60.0                      # Default: 60s for all hooks.
+description = "Run ESLint"          # Optional.
+
+[[hooks]]
+name = "build-after-reviewer"
+type = "post_agent"
+match = "reviewer"                  # Agent matcher on post_agent (default "*").
+command = "make check"
+
+[[hooks]]
+name = "deny-rm-rf"
+type = "pre_tool"
+match = "re:bash|process_start"     # Tool-name matcher on tool hooks (default "*").
+strict = true                       # pre_tool, post_tool, pre_agent, pre_llm, post_llm: escalate any failure to block.
+command = "uv run python /path/to/guard-bash"
+
+[[hooks]]
+name = "add-branch"
+type = "pre_agent"
+match = "main"                      # Agent matcher, as on post_agent.
+command = "~/.agere/hooks/add-branch.sh"
+
+[[hooks]]
+name = "notify-me"
+type = "notification"
+match = "re:approval_requested|turn_completed"  # Notification-type matcher.
+command = "~/.agere/hooks/notify.sh"
+
+[[hooks]]
+name = "load-context"
+type = "session_start"
+match = "startup"                   # Source matcher: startup | resume | clear | fork.
+command = "jq -Rs '{hook_specific_output: {additional_context: .}}' .agere/context.md"
+
+[[hooks]]
+name = "export-transcript"
+type = "session_end"
+match = "exit"                      # Reason matcher: exit | clear | other.
+command = "~/.agere/hooks/export.sh"
+```
+
+| Type | When it runs |
+|---|---|
+| `pre_agent` | Once per turn, after the user sends a message and before the model reads it. |
+| `pre_llm` | Before each call to the model. A turn that uses tools calls the model several times, so it runs several times per turn: keep it fast. |
+| `post_llm` | After each model response, before Agere acts on it (before its tools run, or before the answer is final), including responses that only call tools. `post_agent` still runs afterwards on the final answer. The response streams while it runs. |
+| `post_agent` | Once per turn, after the agent finishes responding (no pending tool calls). |
+| `pre_tool` | Per tool call, before the user permission prompt. |
+| `post_tool` | Per tool call, **iff the tool body actually ran**. `tool_status` is `success` or `failure`; a shell command that exits non-zero is still `success` (read `tool_output.returncode`). Does not fire when the tool never executed (`pre_tool` denial, user denial at the approval prompt, permission `NEVER`, or cancellation before the body started). |
+| `notification` | When Agere needs the user or a turn ends: `approval_requested` (a tool call from any agent waits for approval), `question_asked`, `turn_completed` (the main agent's turn ended, including when a hook stopped it; with queued messages, only once the queue is empty), `turn_failed`. Never on an interrupt, nor when a turn ends while an approval or a question is still open. Runs in the background: Agere never waits for it, its output is ignored, and it cannot approve anything. |
+| `session_start` | When a main session opens. `source`: `startup` (a new session; a session Agere opened ahead of time counts once its first message is sent), `resume`, `clear` (after `/clear`), `fork` (including a rewind). It runs once the replaced session's `session_end` hooks are done. The user can type at once; the first message waits for the hooks before it reaches the model. Never for subagents. |
+| `session_end` | When a main session closes. `reason`: `exit` (Agere quits, or Agere Desktop archives the session or releases it while idle), `clear` (`/clear`), `other` (another session replaced it, or it was deleted). Runs in the background, output ignored, after the session's own `session_start` hooks are stopped if they still run. Not after a crash or a kill. |
+
+**Closing.** When Agere quits (`/exit`, end of a `agere -p` run, Agere Desktop
+quitting), it stops the `session_start` hooks still running at once (their
+session is over), then waits for the `session_end` and `notification` hooks
+still running, 2 s at most in all, then stops them. Switching session (`/new`,
+`/resume`, a rewind) does not stop the running hooks; the new session's first
+message waits for the old session's `session_end` hooks.
+
+**Matcher syntax** (same as `enabled_tools`): fnmatch glob by default
+(`"bash"`, `"read_*"`, case-insensitive), or a regex full-match when the
+pattern starts with `re:` (`"re:(read_file|write_file)"`).
+
+**Agent matching on `post_agent`.** `post_agent` fires after the main agent's
+turns and after every subagent's turns. Its `match` selects the agent that
+finished its turn, by agent configuration name: the main session's current
+agent (`default` or a custom agent file name; never an approval policy), a subagent's
+`config_name` (e.g. `reviewer`, or `<plugin-name>:<name>` for a plugin agent), or,
+for a subagent spawned without one, its parent's agent. The reserved alias `main`
+matches the main session (root or fork) whatever its agent, and never a
+subagent; no agent may be named `main`. An agent name also matches the
+subagents that inherit it, so use `match = "main"` to run only after the main agent.
+Without `match` (or with `"*"`), a `post_agent` hook runs for every agent. A
+hook that does not match is skipped silently. `pre_agent`, `pre_llm` and
+`post_llm` match agents the same way, for the agent whose turn it is.
+
+**Tool name conventions** for matchers:
+- `match` accepts a tool's short name (`bash`, `read_file`, `process_start`, …)
+  or its qualified name (`file_system.bash`). The `tool_name` field in the
+  payload is always the qualified name (`file_system.bash`, `mcp_<server>.<tool>`
+  for MCP tools), so scripts that read it must expect that form.
+- Commands the agent starts in the background go through `process_start`,
+  which `match = "bash"` does not catch. Shell guards should use
+  `match = "re:bash|process_start"`.
+- MCP tools: `mcp_{server}.{tool}`, with characters other than letters,
+  digits, `_` and `$` replaced by `_` in both parts (e.g. `mcp_linear.create_issue`
+  for the `create-issue` tool of the `linear` server). Match it as
+  `mcp_linear.create_issue`, `mcp_linear_create_issue`, the bare `create_issue`,
+  or a glob such as `mcp_linear.*`.
+- Connector tools: `connector_{normalized-name}_{remote-tool-name}` (e.g.
+  `connector_Google_Drive_search_files`).
+- There is no `task` tool. Subagents are spawned through `agents_spawn`
+  (`agents.spawn` in the payload). Match with `match = "agents_spawn"` and read
+  `tool_input.config_name` (absent for a generic subagent) to discriminate by
+  subagent.
+
+Subagent invocations inherit the parent's hook config. Their hook events are
+logged to the subagent's session log and don't propagate to the parent's UI.
+
+#### Wire protocol
+
+Every hook is spawned in `cwd` and receives a JSON object on **stdin**
+discriminated by `hook_event_name`:
+
+```json
+// pre_agent
+{"hook_event_name": "pre_agent", "session_id": "...",
+ "parent_session_id": null, "transcript_path": "...", "cwd": "...",
+ "agent_name": "default", "turn_id": "turn-...",
+ "prompt": "fix the bug"}          // the text the user typed; attachments are not included
+
+// pre_llm
+{"hook_event_name": "pre_llm", "session_id": "...",
+ "parent_session_id": null, "transcript_path": "...", "cwd": "...",
+ "agent_name": "default", "turn_id": "turn-...",
+ "model": "deepseek-flash"}    // active model alias, or the model name when it has none
+
+// post_llm
+{"hook_event_name": "post_llm", "session_id": "...",
+ "parent_session_id": null, "transcript_path": "...", "cwd": "...",
+ "agent_name": "default", "turn_id": "turn-...",
+ "response_text": "Let me check.",
+ "tool_calls": [{"tool_name": "file_system.read_file", "tool_call_id": "call_1",
+                 "tool_input": {"file_path": "a.txt"}}],
+   // Builtins by their qualified name; other tools by the name the model called
+   // (an MCP or connector tool's own name, without its group). tool_input is null,
+   // and tool_input_raw holds the text, when the model's arguments are not a JSON object.
+ "finish_reason": "tool_call",     // stop | tool_call | length | content_filter | other
+ "usage": {"input_tokens": 1200, "output_tokens": 80, "total_tokens": 1280,
+           "cached_input_tokens": 1000, "cache_write_tokens": 0,
+           "reasoning_tokens": 0}}  // null when the provider reports none
+
+// post_agent
+{"hook_event_name": "post_agent", "session_id": "...",
+ "parent_session_id": null, "transcript_path": "...", "cwd": "...",
+ "agent_name": "default",         // agent configuration name; null when unknown
+ "turn_id": "turn-...",
+ "response_text": "Done."}        // the final answer; transcript_path records it only once every post_agent hook accepts it
+
+// notification
+{"hook_event_name": "notification", "session_id": "...",
+ "parent_session_id": null, "transcript_path": "...", "cwd": "...",
+ "notification_type": "approval_requested",  // | question_asked | turn_completed | turn_failed
+ "message": "Agere needs your approval to run file_system.bash",
+ "agent_name": "default",
+ "tool_name": "file_system.bash"}  // approval_requested only
+
+// session_start
+{"hook_event_name": "session_start", "session_id": "...",
+ "parent_session_id": null, "transcript_path": "...", "cwd": "...",
+ "source": "startup",              // | resume | clear | fork
+ "agent_name": "default", "model": "deepseek-flash"}  // active model alias
+
+// session_end
+{"hook_event_name": "session_end", "session_id": "...",
+ "parent_session_id": null, "transcript_path": "...", "cwd": "...",
+ "reason": "exit"}                 // | clear | other
+
+// pre_tool
+{"hook_event_name": "pre_tool", "session_id": "...", "parent_session_id": null,
+ "transcript_path": "...", "cwd": "...",
+ "tool_name": "file_system.bash", "tool_call_id": "call_42",
+ "tool_input": {"command": "ls"}}
+
+// post_tool
+{"hook_event_name": "post_tool", "session_id": "...", "parent_session_id": null,
+ "transcript_path": "...", "cwd": "...",
+ "tool_name": "file_system.bash", "tool_call_id": "call_42",
+ "tool_input": {"command": "ls"},
+ "tool_status": "success",         // success | failure; a non-zero exit code is still success
+ "tool_output": {"command": "ls", "stdout": "...", "stderr": "", "returncode": 0,
+                 "was_truncated": false, "timed_out": false},  // structured result on success; null on failure
+ "tool_output_text": "...",         // current text the LLM will see; mutable by prior hooks
+ "tool_error": null,                // populated on failure
+ "duration_ms": 0}                  // not reported yet: always 0
+```
+
+`parent_session_id` is set when running inside a subagent. Exceeding
+`timeout` kills the whole process tree.
+
+A hook signals back via its **exit code** and **stdout** (stderr is reserved
+for diagnostics — Agere never parses it for control):
+
+| Exit | Stdout | Behavior |
+|---|---|---|
+| `0` | empty | Pass through (no action). |
+| `0` | valid structured-response JSON object (schema below) | Act per the JSON fields. |
+| `0` | anything else (free-form text, broken JSON, scalar/array, schema mismatch) | Failure path (see below). The parse error is in the message. |
+| non-zero / timeout / spawn failure | — | Failure path. Reason taken from stderr, then stdout, then the exit code. |
+
+Structured-response schema:
+
+```json
+{
+  "decision": "allow" | "deny",          // optional; default "allow"
+  "reason": "string",                     // required when decision == "deny"
+  "system_message": "string",             // optional UI note
+  "hook_specific_output": {
+    "tool_input": { ... },                // pre_tool only
+    "prompt": "string",                   // pre_agent only
+    "hide_message": true,                 // pre_agent only, with decision == "deny"
+    "additional_context": "string"        // post_tool, pre_agent and session_start only
+  }
+}
+```
+
+`notification` and `session_end` hooks' stdout is ignored. A `session_start`
+hook reads only `additional_context` and `system_message`: it cannot block the
+session.
+
+- `hook_specific_output.additional_context` (`session_start`): text added, out
+  of the user's sight, to the session's next user message, for the model. With
+  several `session_start` hooks, their texts are joined in run order. If a
+  `pre_agent` hook blocks that message, the text waits for the next one.
+- `system_message` (`session_start`): shown as the hook's line in the
+  conversation (`✓ [hook-name] message`), not among the startup warnings.
+
+Unknown fields are tolerated at every level. Fields that aren't meaningful
+for the current hook type are silently ignored.
+
+**Don't self-name in `system_message` or `reason`** — the UI prefixes
+hook-end-event content with `[hook-name]` automatically, and `pre_tool`
+denials are wrapped as ``Tool 'X' was denied by hook 'Y': {reason}`` before
+the LLM sees them. A hook that writes ``"reason": "guard: refused..."``
+will produce ``hook 'guard': guard: refused...`` downstream.
+
+`decision: "deny"` per hook type:
+
+| Hook | Effect of `decision: "deny"` |
+|---|---|
+| `pre_agent` | Block the message: the turn ends, the model never sees it, and the hook's line shows `Blocked the message: <reason>` (or the hook's `system_message`). The message stays in the conversation, marked blocked, unless the hook also sets `hide_message`. First deny short-circuits the remaining `pre_agent` hooks. |
+| `pre_tool` | Deny the tool call; `reason` is the tool error returned to the LLM. First deny short-circuits the remaining `pre_tool` hooks for this call. |
+| `post_tool` | Replace `tool_output_text` with `reason`. Pipeline continues; subsequent hooks see the replacement. |
+| `pre_llm` | Do not call the model: the turn ends, `reason` is its answer (what `agere -p` prints), and the hook's line shows `Stopped the turn: <reason>` (or the hook's `system_message`). First deny short-circuits the remaining `pre_llm` hooks. |
+| `post_llm` | Throw the response away (its tools do not run) and ask the model to try again, with `reason` as feedback. First deny short-circuits the remaining `post_llm` hooks. |
+| `post_agent` | Inject `reason` as a retry user message. First deny short-circuits the remaining `post_agent` hooks. |
+
+`post_llm` and `post_agent` share one budget of 3 retries per turn; past it, the
+response is accepted. A retry the turn has no step left for (`--max-turns`)
+fails the turn instead, with a message naming the hook and its reason.
+
+Event-specific payloads:
+
+- `hook_specific_output.tool_input` (`pre_tool`): full replacement of the
+  model's arguments. Agere re-validates against the tool's schema **after each
+  rewriting hook** — the first invalid rewrite aborts the chain and
+  synthesizes a denial attributing the failure to that hook. Rewrites
+  compose: hook N receives `tool_input` as rewritten by hooks 1..N-1.
+- `hook_specific_output.additional_context` (`post_tool`): text appended
+  (with `
+`) to the current `tool_output_text`. Composes with a same-hook
+  `decision: "deny"`: deny replaces first, then `additional_context` is
+  appended to the replacement.
+- `hook_specific_output.prompt` (`pre_agent`): replaces the text the user
+  typed; attachments are kept. The model sees the new text; the user's
+  transcript still shows what they typed. Rewrites compose: hook N receives
+  the `prompt` as rewritten by hooks 1..N-1.
+- `hook_specific_output.additional_context` (`pre_agent`): text added after
+  the user's message, for the model only. It stays in the conversation for
+  the following turns. With `prompt` in the same response, the text is
+  replaced first, then the context is added.
+- `hook_specific_output.hide_message` (`pre_agent`): `true` with
+  `decision: "deny"` blocks the message without a trace on screen in the CLI:
+  it leaves the conversation, the session's public history (resume, rewind,
+  fork) and the session list preview, and no `pre_agent` hook line of that
+  turn shows, the earlier hooks' included; the hiding hook's
+  `system_message` is ignored. Agere Desktop does not support it
+  yet: it still shows the message. On the target runtime
+  (`experimental_target_runtime`) it acts as a plain deny: the message stays,
+  marked blocked, with the hook's line. Ignored without a deny, and on a turn that
+  no user's message started. The message and the hook's `reason`
+  stay in the session's files under `$AGERE_HOME/logs/session/` (its journal,
+  and the turn's `skipReason`), and the message in the CLI's input history
+  (`$AGERE_HOME/agerehistory`): hiding it does not keep a secret off disk.
+
+When a `pre_agent` hook rewrites the message or adds context, its line in the
+transcript previews what the model gets instead (one line, cut at 80
+characters), unless the hook returns its own `system_message`. The session
+title is generated from what the model got as well: rewritten-away text and
+blocked messages never reach the title model. A message steered into the turn
+while its `pre_agent` hooks run waits for them to finish.
+
+**Failure path.** Any failure (non-zero exit, timeout, spawn failure,
+non-conforming stdout) emits a UI warning and lets the gated action proceed
+(fail open). With `strict = true`:
+
+| Hook | Strict failure escalates to |
+|---|---|
+| `pre_agent` | Block the message. |
+| `pre_llm` | Do not call the model: the turn ends. |
+| `post_llm` | Reject the response: the turn ends, its tools do not run, and nothing retries, so a broken hook cannot loop. |
+| `pre_tool` | Deny the tool call with the failure reason. |
+| `post_tool` | Clear `tool_output_text` (replace with empty). |
+
+`strict` is forbidden on `post_agent`, `notification`, `session_start` and
+`session_end`. A failing `session_start` hook shows a warning and the session
+goes on without its context.
+
+#### Execution semantics
+
+- A hook `command` is a shell line, run in the session working directory. On
+  macOS and Linux it runs in `/bin/sh`. On native Windows it runs in the same
+  shell as the `bash` tool: Git Bash when it is installed, otherwise
+  PowerShell. Write Windows hooks in that shell's syntax.
+- On macOS and Linux, what a hook starts in the background (`cmd &`) is killed
+  when the hook exits. A hook that must leave work running has to move it to a
+  new session itself: `setsid cmd &` on Linux; macOS has no `setsid` command,
+  so use `perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' cmd &`.
+- Hooks of the same type fire sequentially in load order (project file first,
+  then user file; declaration order within each file). `notification` and
+  `session_end` hooks are the exception: they start together, in the
+  background.
+- Tool calls within a single LLM turn run **concurrently**; each call's hook
+  chain runs serially but the chains run in parallel across calls. Hooks
+  that touch shared state (filesystem, env) must coordinate themselves.
+- `pre_tool` rewrites take effect everywhere downstream: the user
+  permission prompt sees the rewritten arguments, the tool runs with them,
+  and the assistant message is patched so subsequent LLM turns reflect what
+  actually ran.
+
+### Pattern Matching
+
+Tool, skill, and agent names support three matching modes:
+- **Exact**: `"bash"`, `"read_file"`
+- **Glob**: `"bash*"`, `"mcp_*"`
+- **Regex**: `"re:^serena_.*$"` (full match, case-insensitive)
+
+## Approval Policies and Built-in Agents
+
+Every session runs one agent and one approval policy, chosen independently:
+- The **approval policy** decides which tool calls run without asking. Select it
+  with `--approval-policy`, `default_approval_policy`, or `Shift+Tab` (which
+  cycles policies only).
+- The **agent** decides what the session is: instructions, model, tools and
+  system prompt. Select it with `--agent`, `default_agent`, or `/agent`.
+- **Subagents** are model-facing: the model can spawn them autonomously to delegate
+  subtasks (e.g. exploring the codebase). Users cannot select subagents directly.
+
+### Approval policies
+
+- **ask**: Requests approval for tool executions
+- **accept-edits**: Default policy; auto-approves file edits but asks for other tools
+- **smart-approve**: A classifier auto-runs the calls it judges safe and asks for
+  the risky ones (shown once your account has it, or when chosen explicitly)
+  On its prompt, "Allow for remainder of this session" remembers the class of
+  call it names, e.g. reading files under a folder or commands starting with
+  `grep`. Risky calls, such as writes to protected files and force pushes,
+  still ask every time.
+- **auto-approve**: Auto-approves all tool calls
+
+A file in `~/.agere/agents/` (or an org-managed agents directory) named after a
+policy (`accept-edits.toml`, ...) overrides that policy. A project's
+`.agere/agents/` cannot: such a file is ignored and reported as a config issue.
+
+### Agents
+
+- **default**: Agere's own instructions, model and tools
+
+The built-in `lean` agent was removed. A config whose `default_agent` is still
+`lean` starts on `default` with a warning, unless a custom agent is named `lean`;
+`installed_agents` is ignored.
+
+An agent never picks or implies an approval policy: a session runs the policy
+you choose, else `default_approval_policy`. An agent file may set only what the
+agent is: `instructions`, `display_name`, `description`, its model
+(`active_model`, `models`, `providers`, `allowed_models`, `compaction_model`,
+`vision_model`, `auto_compact_threshold`), `enabled_tools`/`disabled_tools`,
+skills (`enabled_skills`, `disabled_skills`, `skill_paths`), `system_prompt_id`
+and `system_prompt_behavior`, and per tool the shell timeouts
+(`default_timeout`, `max_timeout_seconds`) and a `permission` of `ask` or
+`never`. Any other setting (`safety`, `approval_policy`,
+`bypass_tool_permissions`, `permission = "always"`, `allowlist`, `denylist`,
+`sensitive_patterns`, `enabled_agents`, `enable_auto_approve`, ...) is ignored
+and reported as a config issue naming the agent and the key. A policy never
+loosens a tool the agent sets to `ask` or `never`. Subagents
+(`agent_type = "subagent"`) keep their per-tool rules, which only narrow the
+session's.
+
+### Subagents
+
+- **explore**: Read-only codebase exploration subagent with grep, file reading,
+  and skill loading. Spawned by the model, not selectable by the user.
+
+Custom agents are TOML files in `~/.agere/agents/NAME.toml`. One with
+`agent_type = "subagent"` is a custom subagent the model can spawn. It can load
+every skill the parent session has, unless its file sets `enabled_skills` or
+`disabled_skills`; these accept the same patterns as in `config.toml`.
+
+A custom subagent (`agent_type = "subagent"`) runs with the session's hooks.
+Each of its tool calls must pass both the session's rules and its own
+`[tools.NAME]` rules (`permission`, `allowlist`, `denylist`): a profile can
+refuse or prompt for what the session allows, never allow what the session
+refuses or prompts for. `enabled_tools`/`disabled_tools` likewise only narrow
+the session's tools. Approvals given to a subagent's prompts apply to the whole
+session. Under `--auto-approve`, a subagent's calls run without consulting
+allowlists or denylists, like the main agent's; a tool its profile sets to
+`never` stays refused.
+The model sees the name and `description` of each custom subagent from
+`~/.agere/agents/` or `.agere/agents/` in its system prompt, and can list every
+subagent, plugin ones included, with `agents.list_configs`. A precise
+`description` is what makes it delegate unprompted. The system prompt lists at
+most 30 subagents, by name, each description cut to 200 characters on one line,
+and leaves out a name over 100 characters; `agents.list_configs` returns them
+all, in full. The list is set when the session starts: a subagent added or
+changed later shows up in a new session. A session started with no custom or
+plugin subagent, or created before this was available, has neither the list
+nor `agents.list_configs`; start a new session to get them. An older Agere still
+opens sessions created with the list, without it; a session it saves stays
+without it.
+To use a custom subagent, the model must spawn it by its agent type
+(`config_name`); a subagent spawned with only a name inherits the main agent's
+configuration.
+
+A subagent's instructions (`instructions`, or the prompt `system_prompt_id`
+names) are limited to 65,536 characters; the primary agent's prompt has no such
+limit. An agent file that cannot be used (invalid TOML, an unknown `safety` or
+`agent_type`, an invalid setting, a missing prompt, instructions over the limit,
+no `description`) is not offered to the model. Agere reports it as a config issue
+naming the file and the failing field: in the startup Warnings box in the TUI,
+a stderr line and an export warning with `-p`. Spawning that type fails with
+`subagent_type_rejected` and the same reason.
+
+An agent file can set `thinking` alongside `active_model`. Agere reports and ignores a level that the model does not offer or that has no model specified.
+
+A custom subagent runs on the session's model unless its file sets
+`active_model` to an alias from `[[models]]`; its children then run on that
+model (name, temperature, thinking, provider, and the model's context window,
+compaction threshold and image support). The provider's endpoint and
+credentials always come from the session's `[[providers]]`: a provider the
+agent file redefines is ignored for routing. An alias that is unknown, excluded
+by `allowed_models`, or served by a provider the session does not define
+rejects the agent file like the cases above; Agere never falls back to the
+session's model.
+
+## Plugins
+
+Plugins are bundled extension packages that can contribute skills, MCP servers,
+hooks, agents, knowledge, connectors, and tool libraries to a session. They are
+discovered from two locations:
+
+- `~/.agere/plugins/` — user scope (global, available in every project)
+- `.agere/plugins/` — project scope (requires trusted folder; overrides
+  user scope on name collisions)
+
+Each subdirectory inside a plugins directory is a single plugin root.
+
+To turn a plugin off without uninstalling it, list its manifest `name` in
+`disabled_plugins` in `config.toml` (e.g. `disabled_plugins = ["my-plugin"]`).
+A plugin whose `com.openagere.app` extension sets `"defaultEnabled": false` is
+off until its name is in `enabled_plugins`. The highest config layer that
+lists a plugin in either list decides it (admin, then `AGERE_*` environment,
+then the project's `.agere/config.toml`, then the user's), and within one layer
+`disabled_plugins` wins: a project can turn on a plugin its user turned off.
+A plugin no layer lists keeps its default. An off plugin contributes nothing
+to sessions.
+Agere's own plugins stay on whatever these lists say: `agere`, and the app's
+own built-ins, when present.
+
+### Plugin Manifest (`plugin.json`)
+
+Every plugin has a `plugin.json` manifest following the **Agent Plugins 1.0**
+schema (`https://agent-plugins.org/schemas/1.0.0/plugin.schema.json`):
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "my-plugin",
+  "version": "1.0.0",
+  "description": "Optional description",
+  "author": { "name": "Author", "email": "a@b.com", "url": "https://..." },
+  "homepage": "https://...",
+  "repository": "https://...",
+  "license": "MIT",
+  "keywords": ["tag1"],
+  "extensions": {
+    "com.openagere.app": {
+      "schemaVersion": 1,
+      "displayName": "My Plugin",
+      "toolNamespace": "myNs",
+      "toolOverrides": {
+        "tool-name": { "name": "renamedTool", "exposure": "programmatic" }
+      }
+    }
+  }
+}
+```
+
+The `com.openagere.app` extension is optional but gates all Agere-specific
+components (hooks, knowledge, agents). `toolNamespace` is a
+TypeScript-identifier-safe string used to prefix all component names
+(e.g. `myNs:my-skill`). If omitted, it is derived from the plugin name.
+`displayName` is an optional title of 1 to 100 characters; the plugin `name`
+stays its identity.
+
+An unknown top-level `plugin.json` field, or an unknown key in the extension, is
+ignored with a warning and the rest loads. An invalid value for a known
+extension key drops the whole extension.
+
+Reserved namespaces (rejected): `file_system`, `self`, `process`, `skill`,
+`subagent`, `agere`.
+
+### Plugin Contents
+
+A plugin tree may contain any combination of:
+
+| Component | Location | Notes |
+|---|---|---|
+| Skills | `skills/<name>/SKILL.md` | Standard skill format |
+| MCP servers | `mcp.json` | `$schema` + `mcpServers` dict; stdio, streamable-http, sse |
+| Hooks | `com.openagere.app/hooks.toml` | Max 128 hooks, 64 KiB |
+| Knowledge | `com.openagere.app/knowledge/<name>/KNOWLEDGE.md` | Max 100 entries |
+| Agents | `com.openagere.app/agents/*.toml` | One TOML per subagent |
+| Libraries | `libraries.json` | Node and Python library path aliases |
+| Connectors | `connectors.json` | Connector tool mappings |
+
+Environment variables `PLUGIN_ROOT` and `PLUGIN_DATA` are injected
+automatically into MCP server and hook processes and are reserved. Plugin
+hooks run in the plugin directory. `PLUGIN_DATA` is the plugin's own data
+folder under `~/.agere/plugin-data`: one per install path for a local plugin
+(another project's plugin of the same name has its own, and a plugin moved
+elsewhere starts afresh), one per account for a library plugin. It is kept
+between sessions, restarts and updates, and when the plugin is turned off or
+removed or the user signs out. Sessions running at the same time share it.
+
+### Plugin Agent Execution Bindings (ACP children)
+
+An agent TOML may declare an optional `[execution]` table, which turns that
+subagent into a command the host runs in an external adapter instead of a
+model:
+
+```toml
+schema_version = 1
+agent_type = "subagent"
+display_name = "AGY"
+description = "Plans from Agere's verified context, and reviews read-only"
+
+[execution]
+kind = "acp"
+adapter = "agy"
+command = "agy"
+plan_mode = "plan"
+purposes = ["plan", "review"]
+```
+
+- `adapter` names an approved adapter of the host, never a program of its own:
+  the host resolves it to the program and fixed arguments it may start (today
+  `agy` → `agy acp --sandbox --disable-telemetry`). `command` is the entry word, without its slash; the host
+  registers `/<command>`, `/<command> plan`, and (when `"review"` is in
+  `purposes`) `/<command> review` for the session and lists them in
+  `commands/list` and the local runtime's `pluginCommands` menu with a
+  `commandId` and a `revision` (the plugin's content digest). A command is only
+  started from the user's own typed text or a matching client reference, never
+  from injected messages, quotes or code blocks.
+- The local Session API handles explicit text commands and preserves the plugin
+  ID and revision on queued prompts. Only an approved adapter can run. The
+  host excludes execution-bound agents from the model's delegation list.
+- Configure `AGERE_ACP_AGY_RUNNER` before starting the server. It names the
+  absolute path to an isolated launcher outside the workspace (on Windows
+  `.exe`, `.cmd`, or `.bat`; on POSIX executable with `X_OK`). The host passes
+  the fixed `acp --sandbox --disable-telemetry` arguments and starts the
+  adapter directly in the workspace (`cwd = workspace`) in read-only mode with
+  an allowlisted environment (system, locale, terminal, proxy, CA roots and
+  `XDG_*`; host API keys and other secrets stay in the host — a launcher that
+  needs more sets it itself). The launcher is responsible for process
+  isolation.
+- Bare `/agy` prints a status and usage card without starting the adapter and
+  does not require a runnable native model. `/agy <task>`, `/agy plan <task>`,
+  and `/agy review [scope]` run directly in read-only mode with no upfront
+  share modal, emit a native `SubagentEffectDetail` row (`acp.delegate`) in
+  Main (with live `→ <tool>` progress, `Enter`-to-open-child navigation, and
+  `Worked for` folding on completion), stream standard Markdown directly into
+  Main (no custom banner or spinner style), and mirror live thoughts and typed
+  tool calls into the ACP child transcript. Safe read-only operations (`read`,
+  `search`, `think`, safe read-only `git`/inspection commands within the
+  workspace and outside sensitive patterns, and pure read-only pipelines without
+  PowerShell script blocks) are auto-approved; mutating tools (`edit`,
+  `delete`, `move`, `switch_mode`) are denied via `reject_once` so the turn can
+  continue. The host uses only one-shot ACP options, never an adapter's
+  permanent allow or reject. Choose **Allow once** or **Deny** for an
+  individual request. **Allow for this task** includes follow-up reviews for
+  the same eligible reader or web origin. **Allow this site for session** is
+  scoped to one origin. Web permissions treat hostnames case-insensitively
+  and match explicit and omitted default ports (HTTP 80, HTTPS 443).
+  Different schemes, subdomains and non-default ports remain separate.
+  **Deny for session** remembers the exact command or
+  origin and takes priority over broader task and session grants. The same
+  command text retains its decision across equivalent command fields, root
+  directory spellings and safe location metadata.
+  **Allow all for this session** covers subsequent
+  eligible web fetches. For eligible read-only commands, **Allow this command
+  for session** remembers the exact command, and **Allow this reader for
+  session** covers the same reader with different arguments. The host checks
+  options, workspace paths and sensitive patterns on every request. Arbitrary
+  scripts, unknown tools and sensitive or outside reads still require a decision.
+  A title alone cannot authorize a command. Automatic approval and saved
+  grants require an unambiguous command with no extra inputs and a working
+  directory that defaults to or resolves to the workspace root.
+- Use `/agy permissions` to see decisions, `/agy permissions revoke <id>` to remove one, and `/agy permissions reset` to clear
+  them. Grants are in memory for this session, workspace, plugin and launcher.
+  Closing, rewinding or changing that binding clears them.
+- `/agy ask <task>` forces a read-only answer. `/agy implement <task>` asks for
+  a plan and implementation choices. `/agy continue <task>` asks a read-only
+  follow-up in a fresh session with the initial public question and answer
+  plus the last two pairs (2,048 and 8,192 characters per pair respectively).
+  `/agy resume <task>` requests native session loading when supported, with
+  the read-only mode checked again. `/agy refine <task>` revises the plan
+  before asking about implementation. `/agy retry` repeats an incomplete or
+  failed read-only request up to 64 KiB without initiating implementation.
+  Repeated retries preserve the original question and follow-up context.
+  Retrying an automated review leaves ordinary chat and resume history intact.
+  `/agy reset` forgets that context and grants without deleting history.
+  `/agy doctor` checks session creation, protocol, mode and native model
+  availability without sending a task or starting interactive sign-in.
+- If session creation requires sign-in, select an advertised agent login method
+  or cancel. The host retries session creation once after authentication.
+  Terminal login commands are unsupported. Reaching the adapter request limit
+  leaves a partial answer and skips implementation and further review.
+- The child transcript includes plan updates, token usage and inline images.
+  Session logging keeps at most 256 tool summaries, excluding raw reasoning,
+  commands, arguments and output from the saved activity. Wildcards, shell expansions
+  and recursive PowerShell inspection require approval.
+- The user can cancel the ACP child. `/agy plan`, `/agy review`, and pure
+  read-only analysis/question tasks end after displaying the response.
+  For explicit change/fix/implement tasks, the host offers **Implement once**
+  (recommended first) and **Done**. When review is enabled, **Implement and
+  review** asks before fixing blockers. **Implement, review and fix** requires
+  a reliable Git baseline and approves
+  this task once, including at most one native fix of verified blockers and
+  one final review. Normal tool approvals still apply. The host checks the
+  model, workspace, command and resolved launcher before implementation
+  (16 KiB plan limit, 64 KiB review limit). A changed or unavailable
+  launcher stops the handoff. Approval also binds the workspace's Git
+  index, including staged object IDs, modes, merge stages and whether an\n  empty file is marked intent-to-add or actually staged. Each review
+  takes a fresh index snapshot after implementation and checks it again
+  before any manual or automatic fix. Follow-ups require an idle session and the previous
+  successful turn. Both reviews consider cumulative task writes.
+  Automatic fixes require a change from the Git baseline and file contents
+  matching the last verified native write. Staged changes alone cannot
+  trigger a fix. Restored files, external overwrites
+  and files with missing write evidence remain read-only.
+  A final pass requires explicit resolution of
+  each previous blocker. Interrupted delegations do not
+  restart automatically. Disable the plugin and reload to remove its entry.
+
+### Foreign Plugin Formats
+
+Agere also adapts non-native plugin formats:
+
+| Format | Detection marker |
+|---|---|
+| Claude Code | `.claude-plugin/plugin.json` |
+| Codex | `.codex-plugin/plugin.json` |
+| Kimi Code | `kimi.plugin.json` or `.kimi-plugin/plugin.json` |
+| OpenCode | `.opencode/plugins/`, `.opencode/skills/*/SKILL.md`, `opencode.json` |
+
+A plugin folder with markers for several of these formats (Superpowers ships
+Claude Code, Codex, Kimi and OpenCode ones) loads as the first one in the table
+order; only that format's manifest is read. `/plugins` lists it as loaded and
+shows the format used in its detail (`Format: claude_code`).
+
+Adapted plugins can only contribute **skills** and **MCP servers** — hooks,
+knowledge, agents, libraries, and connectors are native-only. Executable code
+in foreign plugins (`.js`, `.ts`) is refused and reported as unsupported.
+
+### Plugin Pinning and Reload
+
+On session start, discovered plugins are resolved into a `ResolvedPluginSnapshot`
+— a portable, host-path-free, secret-free representation pinned to the session.
+This ensures resume/rewind reproducibility even if files change on disk.
+
+`/reload-plugins` re-discovers plugins from disk, builds a fresh snapshot, and
+prints a diff (`+` added, `-` removed, `~` updated). Tools that are no longer
+present after a reload are retained as unavailable routes so conversation
+history stays valid. Drift detection flags tools whose schema fingerprint changed
+between pin and live source.
+
+### Example Plugin Tree
+
+```
+my-plugin/
+├── plugin.json
+├── mcp.json
+├── skills/
+│   └── my-skill/
+│       └── SKILL.md
+└── com.openagere.app/
+    ├── hooks.toml
+    ├── knowledge/
+    │   └── my-knowledge/
+    │       └── KNOWLEDGE.md
+    └── agents/
+        └── my-agent.toml
+```
+
+## Skills System
+
+Skills are specialized instruction sets the model can load on demand.
+Each skill is a directory containing a `SKILL.md` file with YAML frontmatter.
+
+### Skill File Format
+
+```markdown
+---
+name: my-skill
+description: What this skill does and when to use it.
+user-invocable: true
+allowed-tools: bash read
+---
+
+# Skill Instructions
+
+Detailed instructions for the model...
+```
+
+### Skill Search Order (first match wins)
+
+1. `skill_paths` from config.toml
+2. `.agere/skills/` in trusted project directory
+3. `.agents/skills/` in trusted project directory
+4. `~/.agere/skills/` (user global)
+5. `~/.agents/skills/` (user global, Agent Skills standard)
+
+### Invoking Skills
+
+Two entry points:
+- The model loads a skill on demand via the `skill` tool.
+- The user invokes a `user-invocable` skill by typing `/skill-name` (optionally
+  followed by extra instructions). The user turn stays the literal `/skill-name`
+  text; the skill is loaded programmatically and appears to the model as a
+  synthetic `skill` tool call and result immediately after that turn — the model
+  does not call the tool itself.
+
+Skills with `user-invocable: false` are model-only: they are hidden from the
+slash menu and `/skill-name` will not resolve them (it is treated as a plain
+prompt). The model can still load them via the `skill` tool.
+
+Skills with `disable-model-invocation: true` stay in the slash menu but are
+hidden from the model and cannot be loaded through the `skill` tool. Skills
+using OpenAI's `agents/openai.yaml` convention can set
+`policy.allow_implicit_invocation: false` for the same provider-independent behavior.
+
+A `/` at the very start of the input opens the slash menu (commands and skills).
+A skill row's description starts with its scope in the theme's primary color,
+whether it is a local or plugin skill: `project · …` (this project
+only), `user · …` (the user's, in every project), `agere · …` (shipped with
+Agere), or `skill · …` when an older server does not say; a plugin skill also
+shows its plugin in its `plugin:name`. Rows without one are built-in commands.
+A built-in command wins over a skill with the same name, so such a skill is
+left out of the slash menu; it can still be mentioned mid-prompt.
+A `/word` typed mid-prompt (not the first word) instead opens a completion popup
+of matching user-invocable skills, with the same scope prefix.
+
+## Environment Variables
+
+- `AGERE_HOME` - Override the Agere home directory (default: `~/.agere`)
+- `AGERE_MUSL_THREAD_STACK_SIZE` - On musl Python interpreters, set the stack
+  size for future Python worker threads at app-server/ACP startup, before
+  workers start. Unset defaults to `1048576` bytes (1 MiB), preserving an
+  existing larger stack-size policy. Explicit values are ASCII decimal byte
+  counts: positive values of at least `32768` are honored; `0` is a no-op and
+  does not reset the existing policy. Invalid values and values Python rejects
+  when setting the policy fail startup with a stderr diagnostic. Rejection of
+  the default also fails startup; set `AGERE_MUSL_THREAD_STACK_SIZE=0` to leave
+  the existing policy unchanged. An accepted policy does not guarantee later
+  thread allocation: very large sizes or resource limits can still prevent
+  workers from starting. Non-musl interpreters ignore the variable, including
+  invalid values. Set it in the launching environment: values loaded later from
+  `$AGERE_HOME/.env` do not control this policy. No `config.toml` setting or CLI flag.
+- `DEEPSEEK_API_KEY` - Key for the default DeepSeek provider
+- `AGERE_ACTIVE_MODEL` - Override active model
+- `AGERE_*` - Any config field can be overridden with the `AGERE_` prefix
+- `LOG_LEVEL` - Overrides `log_level` config for `$AGERE_HOME/logs/agere.log`.
+  One of `DEBUG`, `INFO`, `WARNING` (default), `ERROR`, `CRITICAL`. Invalid values
+  fall back to `WARNING`. Use `/log-level` to change at runtime.
+- `LOG_MAX_BYTES` - Max size in bytes of `agere.log` before rotation
+  (default: `10485760`, i.e. 10 MiB).
+- `DEBUG_MODE` - When `true`, forces `DEBUG`-level logging.
+- `AGERE_TYPING_GRACE_PERIOD_MS` - Milliseconds the agent waits for a typing
+  pause before showing tool-approval / ask-user-question dialogs (default:
+  `1000`). Set to `0` to disable. Negative or non-numeric values fall back
+  to the default.
+
+## API Keys (.env file)
+
+The `.env` file in AGERE_HOME stores API keys in dotenv format:
+
+```
+DEEPSEEK_API_KEY=your-key-here
+```
+
+This file is loaded on startup and its values are injected into the environment.
+API keys are also read from it as it is at each model call, so a key setup
+writes or removes there applies at once, in every running session. A key the
+shell exported wins over it; the OS keyring comes after it.
+
+## Trusted Folders
+
+Agere uses a trust system to prevent executing project-local config from untrusted
+directories. The trust database is stored in `~/.agere/trusted_folders.toml`.
+A running app server reads it again whenever the file changes, so a folder
+trusted or revoked elsewhere (another terminal or an edit by hand)
+applies to its sessions without a restart.
+Project-local config (`.agere/` directory) is only loaded when the current
+directory is explicitly trusted.
+
+Interactive mode prompts to trust unknown folders. The prompt targets the
+closest ancestor of the cwd (the cwd itself included) containing a `.git`
+entry; the search excludes the user's home directory and the filesystem
+root, and falls back to the cwd if no qualifying ancestor is found.
+Programmatic mode (`-p`/`--prompt`) never prompts: the folder is untrusted.
+Use `--trust` to trust cwd for the current invocation only (not persisted).
+`--trust` and `--worktree` both skip the prompt: they grant the workspace trust
+for the session, so there is no decision left to ask about. Without this a
+`--worktree` run would prompt on every launch, since each worktree is a
+directory the trust database has never seen.
+
+`/trusted-folders` lists the stored decisions, moves or forgets them, and
+trusts new folders; a change applies to the next trust check of every running
+session, which keeps the project config it already loaded.
+
+## Sensitive Files — DO NOT READ OR EDIT
+
+NEVER read, display, or edit any of these files:
+- `~/.agere/.env` (or `$AGERE_HOME/.env`) — contains API keys and secrets
+- Any `.env`, `.env.*` file in the project or AGERE_HOME
+
+If the user asks to set or change an API key, instruct them to edit the `.env`
+file themselves. Do not offer to read it, write it, or display its contents.
+Do not use tools (read, write_file, bash cat/echo, etc.) to access these files.
+
+## How to Modify Configuration
+
+These steps apply to every Agere config file you edit: `config.toml`,
+`hooks.toml`, agent TOML files, `trusted_folders.toml`, in `AGERE_HOME`
+(`~/.agere` by default) or in a project's `.agere/`. A project's files apply only
+when the folder that holds its `.agere/`, or one of that folder's parents, is
+trusted: trusting a subfolder such as `web/` is not enough. What Agere does
+with a file it cannot use:
+
+| File | Effect |
+|---|---|
+| `config.toml`, yours or a trusted project's | New and resumed sessions fail with `Cannot load the Agere config. …` until the user repairs the file by hand. An unknown `default_agent` or `default_approval_policy` stops new sessions the same way, and so does any setting Agere does not use when `strict_config` is on. |
+| Agent file | Reported as a config issue. Choosing it, or starting a session when it is the `default_agent`, fails. A broken override of a built-in agent (`default.toml`) or approval policy (`accept-edits.toml`) is ignored, and the built-in applies. |
+| `hooks.toml` | Hooks are dropped, the whole file or one hook (see Hooks). |
+| `trusted_folders.toml` | Ignored: every folder is untrusted, and new trust decisions are not saved. |
+
+The session you edit from rereads only the `[tools.*]` permission settings,
+at its next tool call, and never shows you the errors above: step 4 is how you
+find them.
+
+1. **Read the file**, for example `$AGERE_HOME/config.toml`; when it is
+   missing, Agere runs on built-in defaults. For a project setting, Agere reads
+   the nearest `.agere/config.toml` from the session folder up through its
+   parents: edit that one, since a new file closer to the session folder
+   replaces it whole. When there is none, only the user's config applies;
+   create one in the project's root folder (the git root). Put only the
+   settings the user asked for in a new file.
+2. **Back up once, before any edit**: copy an existing file next to itself as
+   `<name>.bak` (`config.toml.bak`), or `<name>.bak.2`, `<name>.bak.3` … when
+   that name is taken, before your first change to it in the conversation.
+   Make the copy in a step of its own and edit only once it has finished: tool
+   calls sent together run at the same time, and a copy made after the edit
+   holds your change, not the user's file. Keep that copy through your later
+   edits. Unless the session auto-approves tools, writes to these files ask
+   for the user's approval, the copy included. When the user declines only
+   the copy, ask whether to edit without one: step 5's undo then has nothing
+   to compare with. When the edit is declined, refused
+   (`outside_workdir = "deny"`) or cannot be asked (`agere -p`), give the user
+   the exact lines to change instead.
+3. **Edit only the lines of the setting**, with the edit tool, so the user's
+   comments, order and other settings stay as they are. Place each key by
+   TOML's table rule:
+   - A key belongs to the closest `[table]` or `[[table]]` header above it. Put
+     a top-level setting such as `active_model` above the first header: a key
+     appended at the end of the file lands in the last table
+     (`tools.bash.active_model`), and Agere ignores it, or refuses the file
+     when `strict_config` is on.
+   - Add keys to an existing table under its header. A header or a key written
+     twice makes the file unreadable.
+   - Write each entry of a list of tables as its own block under the list's
+     `[[...]]` header (`[[models]]`, `[[providers]]`, `[[mcp_servers]]`,
+     `[[hooks]]`). When the file already holds that list as an inline array
+     (`models = [...]`), add the entry to the array instead: both forms for
+     one list make the file unreadable.
+   - A value that names something must name one that exists: an agent, an
+     approval policy, a model alias from `[[models]]`, a provider. Take the
+     name from this skill or from the user's config.
+   - In an agent file, set only the keys listed under Agents.
+   - In `trusted_folders.toml`, write each folder as its absolute path with
+     symlinks resolved, without `~` or a trailing `/` (on macOS and Linux, the
+     output of `pwd -P` in that folder): Agere matches entries as written, so
+     any other form trusts nothing. On Windows, the form is `C:\Users\me\proj`.
+     In the CLI, `/trusted-folders` does this for you.
+   - Write a Windows path between single quotes (`'C:\Users\me\proj'`): between
+     double quotes, a backslash starts an escape and `"C:\Users"` makes the
+     file unreadable. When the path holds a `'`, use double quotes and double
+     each backslash (`"C:\\Users\\O'Brien"`).
+   - Explain the change in your reply, not in a TOML comment: Agere drops
+     the comments of `config.toml` when it saves a setting itself (`/model`,
+     `/config`, "Always allow").
+4. **Check the file**: read it back whole against the rules of step 3. When
+   the shell is bash or zsh and `python3` is 3.11 or later, also parse each
+   file you edited, replacing `~/.agere/config.toml` with each file's path:
+   `python3 -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' ~/.agere/config.toml`.
+   Only a `TOMLDecodeError` means the file is broken; when the command fails
+   otherwise (`No module named 'tomllib'`, `command not found`), skip it. Fix
+   what you find before telling the user the change is done.
+5. **Say how the change applies**:
+   - `config.toml` and agent files: `/reload` in the CLI or in an editor
+     through ACP (such as VS Code), a new editor session. When
+     `/reload` answers `Failed to reload config: …`, the session keeps its
+     old settings: fix the file.
+   - `hooks.toml`: a new session (`/clear` in the CLI, a new conversation in
+     an editor).
+   - `trusted_folders.toml`: once Agere restarts.
+   - An editor through ACP does not show the warning for ignored settings
+     (see Settings Agere does not use): check each key's name against this
+     skill.
+   - Give the path of the backup, and offer to delete it once the user
+     confirms the change works; a project's backup sits in the repository.
+   - When the user reports `Cannot load the Agere config.`, compare the file
+     with the backup (`diff`) and undo your lines. Copy the backup back whole
+     only when the diff holds nothing but your changes: the user or Agere may
+     have saved other settings since.
+
+Do not split a user config into `~/.agere/config.d/` fragments on your own
+initiative, and do not edit files there unless the user explicitly asks for
+a change in a specific fragment; apply config edits to `config.toml`.

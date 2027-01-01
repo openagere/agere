@@ -1,0 +1,32 @@
+{
+  "pending_action": {
+    "type": "runtime_builtin_tool_call",
+    "action_id": "d96dc0d2-bb77-5803-8fdc-b911cb9554bc",
+    "turn_id": "old-agent",
+    "call_id": "typescript:3:program:0:tool:0",
+    "call": {
+      "type": "runtime_builtin",
+      "name": "subagent.spawn",
+      "arguments": {
+        "name": "child",
+        "message": "work",
+        "instructions": "Work."
+      }
+    },
+    "parent_call_id": "program"
+  },
+  "completed_action": {
+    "type": "runtime_builtin_tool_call",
+    "action_id": "e412cedb-cd11-5e35-9d29-239d82bdf014",
+    "turn_id": "old-agent",
+    "call_id": "typescript:3:program:1:tool:1",
+    "call": {
+      "type": "runtime_builtin",
+      "name": "self.sleep",
+      "arguments": {
+        "seconds": 1
+      }
+    },
+    "parent_call_id": "program"
+  }
+}

@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
+import io
+import os
+from pathlib import Path
+from typing import cast
+
+import pexpect
+import pytest
+
+from tests import TESTS_ROOT
+from tests.e2e.common import (
+    RUST_CLI_ENV,
+    TERMINAL_COLUMNS,
+    TERMINAL_ROWS,
+    write_e2e_config,
+)
+from tests.e2e.mock_server import ChunkFactory, StreamingMockServer
+from tests.offline import keep_offline
+
+
+@pytest.fixture(autouse=True)
+def _offline(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the CLI and app servers every test spawns off the internet; a test
+    marked `online_setup` calls `keep_offline` itself once its build and install
+    steps are done.
+    """
+    if request.node.get_closest_marker("online_setup") is None:
+        keep_offline(monkeypatch)
+
+
+@pytest.fixture
+def streaming_mock_server(
+    request: pytest.FixtureRequest,
+) -> Iterator[StreamingMockServer]:
+    chunk_factory = cast(ChunkFactory | None, getattr(request, "param", None))
+    server = StreamingMockServer(chunk_factory=chunk_factory)
+    server.start()
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+@pytest.fixture
+def setup_e2e_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streaming_mock_server: StreamingMockServer,
+) -> None:
+    # One letter: a Windows host without long paths caps a whole path at 260
+    # characters, and the store's chunk temporaries nest deepest under the home.
+    agere_home = tmp_path / "h"
+    write_e2e_config(agere_home, streaming_mock_server.api_base)
+    monkeypatch.setenv("AGERE_API_KEY", "fake-key")
+    monkeypatch.setenv("AGERE_HOME", str(agere_home))
+    monkeypatch.setenv("AGERE_TEST_DISABLE_KEYRING", "1")
+    monkeypatch.setenv("AGERE_TEST_DISABLE_AUTO_TITLE", "1")
+    monkeypatch.setenv("AGERE_TEST_DISABLE_MODEL_PROBE", "1")
+    # Tests send keys only once a dialog shows, so they need no stray-key guards.
+    monkeypatch.setenv("AGERE_INPUT_GRACE_PERIOD_MS", "50")
+    monkeypatch.setenv("AGERE_TYPING_GRACE_PERIOD_MS", "50")
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+
+@pytest.fixture
+def e2e_workdir(tmp_path: Path) -> Path:
+    workdir = tmp_path / "workdir"
+    workdir.mkdir()
+    return workdir
+
+
+type SpawnedAgereContext = Iterator[tuple[pexpect.spawn, io.StringIO]]
+type SpawnedAgereContextManager = AbstractContextManager[
+    tuple[pexpect.spawn, io.StringIO]
+]
+type SpawnedAgereFactory = Callable[
+    [Path, Sequence[str] | None], SpawnedAgereContextManager
+]
+
+
+@pytest.fixture
+def spawned_agere_process(request: pytest.FixtureRequest) -> SpawnedAgereFactory:
+    pytest.importorskip("pty")
+
+    @contextmanager
+    def spawn(
+        workdir: Path, extra_args: Sequence[str] | None = None
+    ) -> SpawnedAgereContext:
+        captured = io.StringIO()
+        env = os.environ.copy()
+        env["AGERE_TEST_DISABLE_KEYRING"] = "1"
+        env["AGERE_TEST_DISABLE_AUTO_TITLE"] = "1"
+        env["AGERE_TEST_DISABLE_MODEL_PROBE"] = "1"
+        arguments = ["--workdir", str(workdir), *(extra_args or [])]
+        child = pexpect.spawn(
+            "uv",
+            ["run", "--no-sync", "agere", *arguments],
+            cwd=str(TESTS_ROOT.parent),
+            env=cast("os._Environ[str]", env),
+            encoding="utf-8",
+            timeout=30,
+            dimensions=(TERMINAL_ROWS, TERMINAL_COLUMNS),
+        )
+        child.logfile_read = captured
+
+        try:
+            yield child, captured
+        finally:
+            if child.isalive():
+                child.terminate(force=True)
+            if not child.closed:
+                child.close()
+
+    return spawn
+
+
+_RUST_CLI_NAME = "agere-tui.exe" if os.name == "nt" else "agere-tui"
+_RELEASE_RUST_CLI = (
+    TESTS_ROOT.parent.parent / "agere-tui" / "target" / "release" / _RUST_CLI_NAME
+)
+
+
+@pytest.fixture(scope="session")
+def rust_cli_executable() -> Path:
+    if configured := os.environ.get("AGERE_TUI_BIN"):
+        executable = Path(configured).resolve()
+        if not executable.is_file():
+            pytest.fail(f"AGERE_TUI_BIN does not exist: {executable}")
+        return executable
+    if _RELEASE_RUST_CLI.is_file():
+        return _RELEASE_RUST_CLI
+    pytest.skip("Set AGERE_TUI_BIN or run make tui")
+
+
+@pytest.fixture
+def rust_cli(rust_cli_executable: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Make `run_rust_agere` run the Rust CLI."""
+    monkeypatch.setenv(RUST_CLI_ENV, str(rust_cli_executable))
+    return rust_cli_executable

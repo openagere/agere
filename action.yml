@@ -1,0 +1,76 @@
+---
+name: Agere
+description: "Download, install, and run Agere"
+author: OpenAgere
+
+inputs:
+  prompt:
+    description: The prompt to pass to the agent
+    required: true
+    default: |
+      You are a helpful assistant
+  DEEPSEEK_API_KEY:
+    description: API key for the default DeepSeek provider. Other providers use their configured environment variables.
+    required: false
+  install_python:
+    description: |
+      Whether or not to install Python
+    required: true
+    default: "true"
+  python_version:
+    description: |
+      Version of Python to install. Warning: Unsupported.
+    required: false
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Required Python Version
+      if: inputs.install_python == 'true' && !inputs.python_version
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      with:
+        python-version-file: ${{ github.action_path }}/.python-version
+
+    - name: Install Requested Python Version
+      if: inputs.install_python == 'true' && inputs.python_version
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      with:
+        python-version: ${{ inputs.python_version }}
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+
+    - name: Install Agere
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        uv sync --locked --all-extras --dev
+
+    - name: Prepare the terminal client
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: |
+        if [[ -n "${AGERE_TUI_BIN:-}" ]] || command -v agere-tui >/dev/null 2>&1; then
+          exit 0
+        fi
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) platform=linux-x64 ;;
+          macOS-ARM64) platform=darwin-arm64 ;;
+          Windows-X64) platform=win32-x64 ;;
+          *) echo "Set AGERE_TUI_BIN for $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        dest="$RUNNER_TEMP/agere-client/agere-tui"
+        if [[ "$RUNNER_OS" == Windows ]]; then dest="$dest.exe"; fi
+        bash scripts/ci/download-tui.sh "$platform" "$dest"
+        echo "AGERE_TUI_BIN=$dest" >> "$GITHUB_ENV"
+
+    - name: Run Agere
+      id: run-agere
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        DEEPSEEK_API_KEY: "${{ inputs.DEEPSEEK_API_KEY || env.DEEPSEEK_API_KEY }}"
+        PROMPT_INPUT: "${{ inputs.prompt }}"
+      run: |
+        cd "$GITHUB_WORKSPACE"
+        uv run --project "$GITHUB_ACTION_PATH" --no-sync agere -p "$PROMPT_INPUT"

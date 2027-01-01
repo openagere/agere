@@ -1,0 +1,91 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": [
+      {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "edit"
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0,
+        "turn_id": "old-edit"
+      },
+      {
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_call",
+              "id": "call-edit",
+              "name": "edit",
+              "arguments": {
+                "type": "json",
+                "raw": "{\"file_path\":\"notes.txt\",\"old_string\":\"draft\",\"new_string\":\"final\"}",
+                "value": {
+                  "file_path": "notes.txt",
+                  "old_string": "draft",
+                  "new_string": "final"
+                }
+              }
+            }
+          ]
+        },
+        "source": "history",
+        "turn_index": 0,
+        "turn_id": "old-edit"
+      }
+    ]
+  },
+  "compaction_count": 0,
+  "committed_token_usage": {
+    "input_tokens": 0,
+    "output_tokens": 20,
+    "cached_input_tokens": 0
+  },
+  "turn_token_usage": {
+    "input_tokens": 0,
+    "output_tokens": 20,
+    "cached_input_tokens": 0
+  },
+  "turn": {
+    "type": "active",
+    "turn_id": "old-edit",
+    "iterations": 1,
+    "phase": {
+      "type": "awaiting_tool_batch",
+      "batch": {
+        "executions": [
+          {
+            "type": "direct_pending",
+            "call": {
+              "type": "runtime_builtin",
+              "name": "file_system.search_replace",
+              "arguments": {
+                "file_path": "notes.txt",
+                "content": [
+                  {
+                    "old_str": "draft",
+                    "new_str": "final",
+                    "replace_all": false
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "queued": {
+      "type": "empty"
+    },
+    "pending_steer": [],
+    "model_input_ready": false
+  },
+  "notifications": []
+}

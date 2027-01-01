@@ -1,0 +1,11 @@
+{
+  "checkpoint_version": 1,
+  "context": {
+    "messages": []
+  },
+  "compaction_count": 0,
+  "turn": {
+    "type": "idle"
+  },
+  "notifications": []
+}

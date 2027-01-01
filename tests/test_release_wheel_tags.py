@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+import yaml
+
+_WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+_PLATFORMS = [
+    "manylinux_2_28_x86_64",
+    "manylinux_2_28_aarch64",
+    "musllinux_1_2_x86_64",
+    "macosx_11_0_x86_64",
+    "macosx_11_0_arm64",
+    "win_amd64",
+]
+
+
+@pytest.mark.parametrize(
+    "replacement,accepted",
+    [
+        (None, True),
+        ("cp312-abi3-linux_x86_64", False),
+        ("cp312-abi3-manylinux_2_35_x86_64", False),
+        ("cp312-cp312-manylinux_2_28_x86_64", False),
+        ("py3-none-any", False),
+    ],
+)
+def test_release_rejects_unexpected_wheel_tags(
+    tmp_path: Path, replacement: str | None, accepted: bool
+) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    for index, platform in enumerate(_PLATFORMS):
+        tag = replacement if index == 0 and replacement else f"cp312-abi3-{platform}"
+        (dist / f"agere-1.0.0-{tag}.whl").touch()
+    (dist / "agere-1.0.0.tar.gz").touch()
+    validation_directory = tmp_path / "scripts" / "ci"
+    validation_directory.mkdir(parents=True)
+    shutil.copy2(
+        _WORKFLOW.parents[2] / "scripts" / "ci" / "validate-release-tags.py",
+        validation_directory,
+    )
+    workflow = yaml.safe_load(_WORKFLOW.read_text())
+    steps = workflow["jobs"]["release-pypi"]["steps"]
+    validation = next(
+        (step["run"] for step in steps if step["name"] == "List distributions"), None
+    )
+    assert validation is not None, "List distributions step missing from release.yml"
+
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", validation],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert (result.returncode == 0) == accepted, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("mutation", ["missing-musl", "extra", "wrong-version"])
+def test_release_rejects_incomplete_or_mixed_version_set(
+    tmp_path: Path, mutation: str
+) -> None:
+    script = _WORKFLOW.parents[2] / "scripts" / "ci" / "validate-release-tags.py"
+    spec = importlib.util.spec_from_file_location("release_tags", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for platform in _PLATFORMS:
+        version = (
+            "2.0.0"
+            if mutation == "wrong-version" and platform == "musllinux_1_2_x86_64"
+            else "1.0.0"
+        )
+        if mutation == "missing-musl" and platform == "musllinux_1_2_x86_64":
+            continue
+        (tmp_path / f"agere-{version}-cp312-abi3-{platform}.whl").touch()
+    if mutation == "extra":
+        (tmp_path / "agere-1.0.0-cp312-abi3-linux_x86_64.whl").touch()
+    (tmp_path / "agere-1.0.0.tar.gz").touch()
+    with pytest.raises(ValueError):
+        module.validate(tmp_path, sdist=True)
+
+
+def test_public_release_cannot_select_legacy_wheel_policy(tmp_path: Path) -> None:
+    script = _WORKFLOW.parents[2] / "scripts" / "ci" / "validate-release-tags.py"
+    result = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--no-project",
+            "python",
+            str(script),
+            str(tmp_path),
+            "--no-musl",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+    assert (
+        "--no-musl is only supported for historical internal wheel releases"
+        in result.stderr
+    )
